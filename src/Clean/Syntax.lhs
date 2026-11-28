@@ -7,6 +7,7 @@ Lean の型と証明を同じ項として表す。束縛変数の番号は、出
 局所変数は輸出形式には現れない。
 
 ```haskell
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE DeriveFunctor #-}
 module Clean.Syntax
@@ -15,7 +16,7 @@ module Clean.Syntax
   , loose, hasLocal, delayed, share, forget, atSource, SourceGraph, sourceGraph, shareSource
   , Telescope, Result, Failure(..), Safety(..), QuotKind(..)
   , Header(..), Family(..), Constructor(..), Rule(..), Recursor(..), Decl(..), Kind(..)
-  , apps, spine, under, liftBy, instantiate, instantiateMany, openLocals
+  , apps, spine, children, stringLiteralNames, under, liftBy, instantiate, instantiateMany, openLocals
   , abstract, bind, pis, lams, at, require, found, around
   ) where
 
@@ -29,7 +30,13 @@ data Name = Anonymous | Segment Name Text | Number Name Natural
   deriving (Eq, Ord, Show)
 
 named :: Text -> Name
-named = foldl Segment Anonymous . T.splitOn (T.pack ".")
+named = foldl' Segment Anonymous . T.splitOn "."
+
+stringLiteralNames :: Text -> [Name]
+stringLiteralNames text = if T.null text then empty else nonempty
+  where
+    empty = map named ["String", "String.ofList", "List.nil"]
+    nonempty = empty ++ map named ["List.cons", "Char.ofNat"]
 
 data Level = Zero | Succ Level | Max Level Level | IMax Level Level | Param Name
   deriving (Eq, Ord, Show)
@@ -247,13 +254,10 @@ openLocals graph locals = open 0
     count = fromIntegral (length locals)
     open d e
       | loose e <= fromIntegral d = e
-      | Just table <- at d tables
-      , Just (i, weight) <- source e, weight >= 8
-      , Just result <- lookupTrie i table = result
+      | Just reuse <- at d replacements = reuse e
       | otherwise = replace d e
-    tables = case graph of
-      Just (SourceGraph nodes) ->
-        [trie (\i -> replace d <$> M.lookup i nodes) | d <- [0..]]
+    replacements = case graph of
+      Just _ -> [shareSource graph (replace d) | d <- [0..]]
       Nothing -> []
     replace d (Bound i)
       | i < fromIntegral d + count

@@ -5,6 +5,7 @@
 宣言の名前と宇宙引数は、型を読む前に検査する。定義や証明は、
 宣言した型を持つことを確かめて初めて環境に入れる。
 定理の型が命題かどうかは、型の検査で求めた宇宙レベルから分かる。
+定数の出現は、対象の名前を見つけた時点で判定できる。
 依存グラフの頂点には宣言の番号を置く。検査する宣言を保留中の表から
 取り除くと、環境に残す必要のない証明本体は回収できる。
 
@@ -34,19 +35,16 @@ entries decl = case decl of
   Inductive fs cs rs -> [h | Family h _ _ _ _ _ _ _ <- fs] ++
     [h | Constructor h _ _ _ _ <- cs] ++ [h | Recursor h _ _ _ _ _ _ _ <- rs]
 
-constants :: Expr -> S.Set Name
-constants expr = case expr of
-  Const n _ -> S.singleton n
-  App f a -> constants f <> constants a
-  Pi a b -> constants a <> constants b
-  Lam a b -> constants a <> constants b
-  Let a b t -> constants a <> constants b <> constants t
-  Proj n _ a -> S.insert n (constants a)
-  NatLit _ -> S.singleton (named "Nat")
-  StrLit value -> S.fromList (map named
-    (["String","String.ofList","List.nil"] ++
-     (if T.null value then [] else ["List.cons","Char.ofNat"])))
-  _ -> S.empty
+referencesAny :: S.Set Name -> Expr -> Bool
+referencesAny names = mentions
+  where
+    included = (`S.member` names)
+    mentions expr = case expr of
+      Const n _ -> included n
+      Proj n _ target -> included n || mentions target
+      NatLit _ -> included (named "Nat")
+      StrLit value -> any included (stringLiteralNames value)
+      _ -> any mentions (children expr)
 
 unique :: Ord a => [a] -> Bool
 unique xs = S.size (S.fromList xs) == length xs
@@ -96,9 +94,9 @@ addDecl env d = case d of
   Opaque h value -> single h Sealed
     (headerSort env h *> bodyOK env h { safety = Safe } value)
   Definition h value -> single h kind
-    (headerSort env h { safety = if safety h == Unsafe then Unsafe else Safe } *>
-     bodyOK checking h { safety = if safety h == Unsafe then Unsafe else Safe } value)
+    (headerSort env checkedHeader *> bodyOK checking checkedHeader value)
     where
+      checkedHeader = h { safety = if safety h == Unsafe then Unsafe else Safe }
       kind = if safety h /= Safe then Sealed else Transparent (levelInstances h value)
       checking = if safety h == Unsafe then insert env [entry h Sealed] else env
   Mutual ds -> case traverse definition ds of
@@ -220,7 +218,7 @@ familyApp shapes ps us t = case spine t of
         names = S.fromList (map shapeName shapes)
     in (n, ix) <$ require "invalid recursive or constructor result application"
       (us == vs && ps == as && length ix == length indices &&
-        all (S.null . S.intersection names . constants) ix)
+        all (not . referencesAny names) ix)
   _ -> Left (Invalid "inductive application expected")
 
 checkIntro :: Env -> Context -> Context -> Telescope -> [Level] -> Level -> [Shape]
@@ -236,7 +234,7 @@ checkIntro env base cp ps us universe shapes family (i,h) =
         (Intro ctor <$> traverse (checkField cf) fs <*> pure ix))
   where
     names = S.fromList (map shapeName shapes)
-    mentions e = not (S.disjoint names (constants e))
+    mentions = referencesAny names
     checkField c (j,t) = sortOf env c t >>= \u ->
       require "constructor field universe is too large" (isZero universe || levelLE u universe) *>
       if not (mentions t) then Right (Field j t Nothing) else
@@ -250,13 +248,18 @@ checkIntro env base cp ps us universe shapes family (i,h) =
 
 各帰納型に、添字と対象の上の動機を置く。各コンストラクタの
 マイナー前提は、フィールドと再帰フィールドに対する帰納法の仮定から、
-そのコンストラクタにおける動機を示す。
+そのコンストラクタにおける動機を示す。同じブロックから生成する
+計算規則は、動機とマイナー前提の束縛を共有する。
 
 ```haskell
 generate :: Env -> Context -> Telescope -> Level -> [DataType] -> [Shape] -> [Intro]
          -> Result [Recursor Expr]
 generate env cp ps universe datatypes shapes intros = elimination >>= \(elim, k) ->
-  traverse (makeRecursor elim k) (zip targets motives)
+  let prefix = ps ++ motiveBinders elim
+      recursors minorTypes =
+        let binders = prefix ++ minorTypes
+        in map (makeRecursor elim k binders) motives
+  in recursors <$> traverse minorType minors
   where
     targets = [Shape h ix (apps (Const (name h) us) (vars ps ++ vars ix)) | Shape h ix _ <- shapes]
     names = map shapeName shapes
@@ -271,46 +274,47 @@ generate env cp ps universe datatypes shapes intros = elimination >>= \(elim, k)
       | otherwise = case (datatypes, intros) of
           ([_], []) -> Right (Param elimName, False)
           ([_], [Intro _ fields ix]) ->
-            let cf = foldl extend cp [ty | Field _ ty _ <- fields]
-                permitted (Field i ty _) = (isZero <$> sortOf env cf ty) >>= \p ->
-                  Right (p || Local i `elem` ix)
-            in traverse permitted fields >>= \bs ->
-                Right (if and bs then Param elimName else Zero, isZero universe && null fields)
+            let cf = foldl' extend cp [ty | Field _ ty _ <- fields]
+                permitted (Field i ty _) =
+                  (\u -> isZero u || Local i `elem` ix) <$> sortOf env cf ty
+                result allowed =
+                  (if and allowed then Param elimName else Zero, isZero universe && null fields)
+            in result <$> traverse permitted fields
           _ -> Right (Zero, False)
     motives = zip [-1,-2..] targets
     minors = zip [negate (length shapes + 1), negate (length shapes + 2)..] intros
     fieldBinders fields = [cleanBinder (i,t) | Field i t _ <- fields]
     motiveOf n = Local <$> found "missing motive" (lookup n [(shapeName sh,i) | (i,sh) <- motives])
-    makeRecursor elim k (Shape h indices target, (m, _)) =
+    makeRecursor elim k binders (m, Shape h indices target) =
       let recUs = case elim of
             Param u -> u : universes
             _ -> universes
           major = (length ps + length indices, target)
-          prefix = ps ++ motiveBinders elim
-          selected = [(j,intro) | (j,intro@(Intro (Constructor _ n _ _ _) _ _)) <- minors, n == name h]
-      in traverse minorType minors >>= \minorBinders ->
-        let binders = prefix ++ minorBinders
-            ty = pis (binders ++ map cleanBinder indices ++ [major]) (apps (Local m) (vars indices ++ [Local (fst major)]))
-            hd = Header (recName (name h)) recUs ty mode
-        in Recursor hd names (length ps) (length indices) (length motives) (length minors) k
-             <$> traverse (makeRule recUs binders) selected
+          ty = pis (binders ++ map cleanBinder indices ++ [major])
+            (apps (Local m) (vars indices ++ [Local (fst major)]))
+          hd = Header (recName (name h)) recUs ty mode
+          selected = [candidate | candidate@(_, Intro (Constructor _ n _ _ _) _ _) <- minors, n == name h]
+      in Recursor hd names (length ps) (length indices) (length motives) (length minors) k
+           (map (makeRule recUs binders) selected)
     motiveBinders elim =
       [(i,pis (map cleanBinder ix ++ [(length ps + length ix, target)]) (Sort elim)) |
         (i, Shape _ ix target) <- motives]
     minorType (j, Intro (Constructor h family _ _ _) fields ix) =
       let fs = fieldBinders fields
+          value = apps (Const (name h) us) (vars ps ++ vars fs)
           recursive = [(i, args, n, is) | Field i _ (Just (args,n,is)) <- fields]
-      in motiveOf family >>= \motive ->
-        traverse ih (zip [j - length minors, j - length minors - 1..] recursive) >>= \hypotheses ->
-        Right (j, pis (fs ++ hypotheses) (apps motive (ix ++ [apps (Const (name h) us) (vars ps ++ vars fs)])))
-    ih (j,(i,args,n,ix)) = motiveOf n >>= \m ->
-      Right (j, pis (map cleanBinder args) (apps m (ix ++ [apps (Local i) (vars args)])))
+          hypothesisIds = [j - length minors, j - length minors - 1..]
+          minor motive hypotheses = (j, pis (fs ++ hypotheses) (apps motive (ix ++ [value])))
+      in minor <$> motiveOf family <*> traverse ih (zip hypothesisIds recursive)
+    ih (j,(i,args,n,ix)) =
+      let hypothesis m = pis (map cleanBinder args) (apps m (ix ++ [apps (Local i) (vars args)]))
+      in (\m -> (j, hypothesis m)) <$> motiveOf n
     makeRule recUs bs (j, Intro (Constructor h _ _ _ nf) fields _) =
       let fs = fieldBinders fields
           call i args n ix = lams (map cleanBinder args)
             (apps (Const (recName n) (map Param recUs)) (vars bs ++ ix ++ [apps (Local i) (vars args)]))
           recCalls = [call i args n ix | Field i _ (Just (args,n,ix)) <- fields]
-      in Right (Rule (name h) nf (lams (bs ++ fs) (apps (Local j) (vars fs ++ recCalls))))
+      in Rule (name h) nf (lams (bs ++ fs) (apps (Local j) (vars fs ++ recCalls)))
 ```
 
 ## 照合してから公開する
@@ -329,7 +333,7 @@ addInductive env inputFamilies inputCtors inputRecs = case inputFamilies of
         names = [name h | Family h _ _ _ _ _ _ _ <- inputFamilies]
         (allParams, _, _) = telescope env base (typeOf first)
         ps = take np allParams
-        cp = foldl extend base (map snd ps)
+        cp = foldl' extend base (map snd ps)
         source (Family h n _ allNames cn _ _ _) =
           require "inconsistent inductive header" (np == n && levelParams h == levelParams first &&
             safety h == safety first && names == allNames) *>
@@ -452,7 +456,7 @@ expandNested env base ps original = walk [] original []
       (Const n levels, args)
         | Just (_, IsFamily (Family _ np _ group _ _ _ _)) <- M.lookup n env
         , let (as, ix) = splitAt np args, length as == np
-        , any (not . S.disjoint own . constants) as ->
+        , any (referencesAny own) as ->
           let key = apps (Const n levels) as
               apply a = apps (Const a us) (vars ps ++ ix)
           in require "nested parameters depend on a constructor field" (all (closedAt 0) as) *>
@@ -508,7 +512,8 @@ restore ps names aux fs cs rs = case names of
         mappings = [(a,key) | Aux a key _ <- aux] ++
           [(new,apps (Const old ls) args) |
             Aux _ key pairs <- aux, (Const _ ls,args) <- [spine key], (new,old) <- pairs]
-        originalCtor n = M.findWithDefault n n (M.fromList (concat [pairs | Aux _ _ pairs <- aux]))
+        ctorNames = M.fromList [pair | Aux _ _ pairs <- aux, pair <- pairs]
+        originalCtor n = M.findWithDefault n n ctorNames
         rewrite d e = case spine e of
           (Const n ls,args)
             | Just new <- lookup n recNames -> apps (Const new ls) (map (rewrite d) args)

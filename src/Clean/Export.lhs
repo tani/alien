@@ -84,16 +84,12 @@ parseRow tables@(Tables ns ls es) = withObject "export row" row
         <*> ordinary (x .: "idx") <*> expr x "struct") val
       "natVal" -> getCompose (uses (S.singleton (named "Nat")) *>
         (NatLit <$> ordinary (fromValue val >>= decimal)))
-      "strVal" -> (\str -> (stringReferences str, StrLit str)) <$> fromValue val
+      "strVal" -> (\str -> (S.fromList (stringLiteralNames str), StrLit str)) <$> fromValue val
       "mdata" -> withRefs (\x -> expr x "expr") val
       _ -> fail "unknown expression variant"
     expr x k = Compose (ref e x k)
     binder form x = form <$> expr x "type" <*> expr x "body"
 
-stringReferences :: T.Text -> S.Set Name
-stringReferences str = S.fromList (map named
-  (["String","String.ofList","List.nil"] ++
-   if T.null str then [] else ["List.cons","Char.ofNat"]))
 ```
 
 宣言に含まれる入力上の型や計算規則は、そのまま検査済み環境の情報に
