@@ -3,8 +3,9 @@
 # 型の推論と変換
 
 大域環境には検査済みの宣言を置く。局所文脈を一つ広げるときは、
-束縛の本体を新しい局所変数で開く。let の値も局所文脈に記録し、
-その変数の値が必要になったときに簡約する。
+束縛の番号と新しい局所変数の対応を記録し、必要になった項を開く。
+let の値も局所文脈に記録する。期待型が Π 型なら、λ 式の本体を
+その余域で直接検査する。let の本体は局所文脈を広げて直接検査する。
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
@@ -15,6 +16,7 @@ import Clean.Syntax
 import Data.Bits ((.&.), (.|.), xor, shiftL, shiftR)
 import Data.Char (ord)
 import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Numeric.Natural (Natural)
@@ -49,38 +51,67 @@ lookupConst env n = found ("undeclared constant " ++ show n) (M.lookup n env)
 適用では、関数の型を Π 型まで簡約する。引数の型が定義的に等しければ、
 余域の束縛を引数で置換できる。Π 型の宇宙は、余域が命題のとき
 命題になるため、最大値の代わりに imax を使う。
+同じ局所文脈で同じ輸出項を参照する箇所では、型合成の結果を共有する。
+射影では、局所文脈で合成した対象の型を使う。対象とコンストラクタの
+型は検査済みなので、命題かどうかの判定には型合成だけで足りる。
 
 ```haskell
 infer :: Env -> Context -> Expr -> Result Expr
 infer = inferWith True
 
 inferWith :: Bool -> Env -> Context -> Expr -> Result Expr
-inferWith verify env c@(Context mode _ locals _) expr = case expr of
-  Bound _ -> Left (Invalid "unbound de Bruijn index")
-  Local j -> found "unbound local variable" (lookup j locals)
-  Sort u -> Sort (Succ u) <$ require "undeclared universe parameter" (inScope c u)
-  Const n us -> lookupConst env n >>= \(h, _) ->
-    substituteLevels (levelParams h) us (typeOf h) <$
-      (require "wrong number of universe arguments" (length us == length (levelParams h)) *>
-       require "undeclared universe parameter" (all (inScope c) us) *>
-       require ("forbidden reference to " ++ show n)
-         (mode == Unsafe || safety h == Safe || (mode == Partial && safety h == Partial)))
-  App f a -> synth c f >>= \ft -> case whnf env c ft of
-    Pi t b -> instantiate a b <$ whenChecking (check env c a t)
-    _ -> Left (Invalid ("function expected in application to " ++ show (fst (spine f))))
-  Lam a b -> whenChecking (sort c a) *>
-    (Pi a . abstract i <$> synth (extend c a) (instantiate (Local i) b))
-  Pi a b -> Sort <$> (IMax <$> sort c a <*>
-    sort (extend c a) (instantiate (Local i) b))
-  Let a v b -> whenChecking (sort c a *> check env c v a) *>
-    (instantiate v . abstract i <$> synth (extendLet c a v) (instantiate (Local i) b))
-  Proj n j a -> projectionType verify env c n j a
-  NatLit _ -> constant "Nat" <$ lookupConst env (named "Nat")
-  StrLit _ -> constant "String" <$ lookupConst env (named "String")
+inferWith verify env c root = fst (typing verify env c root) root
+
+typing :: Bool -> Env -> Context -> Expr -> (Expr -> Result Expr, Expr -> Expr -> Result ())
+typing verify env c0 root = scope [] c0
   where
-    i = fresh c
-    synth = inferWith verify env
-    sort = sortOfWith verify env
+    graph = if verify then sourceGraph root else Nothing
+
+    scope vars c@(Context mode _ locals _) = (inferNode, judge)
+      where
+        inferNode = shareSource graph inferExpr
+        inferExpr expr = case expr of
+          Bound j
+            | j < fromIntegral (length vars), Just local <- at (fromIntegral j) vars ->
+                found "unbound local variable" (lookup local locals)
+            | otherwise -> Left (Invalid "unbound de Bruijn index")
+          Local j -> found "unbound local variable" (lookup j locals)
+          Sort u -> Sort (Succ u) <$ require "undeclared universe parameter" (inScope c u)
+          Const n us -> lookupConst env n >>= \(h, _) ->
+            substituteLevels (levelParams h) us (typeOf h) <$
+              (require "wrong number of universe arguments" (length us == length (levelParams h)) *>
+               require "undeclared universe parameter" (all (inScope c) us) *>
+               require ("forbidden reference to " ++ show n)
+                 (mode == Unsafe || safety h == Safe || (mode == Partial && safety h == Partial)))
+          App f a -> inferNode f >>= \ft -> case whnf env c ft of
+            Pi t b -> instantiate (opened a) b <$ whenChecking (judge a t)
+            _ -> Left (Invalid ("function expected in application to " ++ show (fst (spine f))))
+          Lam a b -> whenChecking (sort c inferNode a) *>
+            (Pi (opened a) . abstract i <$> fst (scope (i:vars) (extend c (opened a))) b)
+          Pi a b ->
+            let c' = extend c (opened a)
+            in Sort <$> (IMax <$> sort c inferNode a <*> sort c' (fst (scope (i:vars) c')) b)
+          Let a v b -> whenChecking (sort c inferNode a *> judge v (opened a)) *>
+            (instantiate (opened v) . abstract i <$>
+               fst (scope (i:vars) (extendLet c (opened a) (opened v))) b)
+          Proj n j a -> inferNode a >>= projectionTypeOf env c n j (opened a)
+          NatLit _ -> constant "Nat" <$ lookupConst env (named "Nat")
+          StrLit _ -> constant "String" <$ lookupConst env (named "String")
+        i = fresh c
+        opened = openLocals graph vars
+        judge (Lam a b) (Pi t p) =
+          let dom = opened a in
+          (() <$ sort c inferNode a) *> require "type mismatch" (defEq env c dom t) *>
+          snd (scope (i:vars) (extend c dom)) b (instantiate (Local i) p)
+        judge (Let a v b) expected =
+          let dom = opened a in
+          (() <$ sort c inferNode a) *> judge v dom *>
+          snd (scope (i:vars) (extendLet c dom (opened v))) b expected
+        judge argument expected = inferNode argument >>= \actual ->
+          require "type mismatch" (defEq env c actual expected)
+    sort c compute a = compute a >>= \t -> case whnf env c t of
+      Sort u -> Right u
+      _ -> Left (Invalid "type expected")
     whenChecking action = if verify then () <$ action else Right ()
 
 sortOf :: Env -> Context -> Expr -> Result Level
@@ -92,8 +123,7 @@ sortOfWith verify env c e = inferWith verify env c e >>= \t -> case whnf env c t
   _ -> Left (Invalid "type expected")
 
 check :: Env -> Context -> Expr -> Expr -> Result ()
-check env c e expected = infer env c e >>= \actual ->
-  require "type mismatch" (defEq env c actual expected)
+check env c e expected = snd (typing True env c e) e expected
 
 telescope :: Env -> Context -> Expr -> (Telescope, Expr, Context)
 telescope env c expr = case whnf env c expr of
@@ -103,15 +133,18 @@ telescope env c expr = case whnf env c expr of
   e -> ([], e, c)
 
 projectionType :: Bool -> Env -> Context -> Name -> Natural -> Expr -> Result Expr
-projectionType verify env c n j a = inferWith verify env c a >>= \ty ->
-  case spine (whnf env c ty) of
-    (Const m us, args) | m == n -> lookupConst env n >>= \(_, kind) -> case kind of
-      IsFamily (Family _ np ni _ [ctor] _ _ _) | length args == np + ni ->
-        lookupConst env ctor >>= \(h, _) ->
-          sortOfWith verify env c ty >>= \u ->
-            consume (take np args) (substituteLevels (levelParams h) us (typeOf h)) >>= field (isZero u) 0
-      _ -> Left (Invalid "projection requires a single constructor")
-    _ -> Left (Invalid "projection has the wrong structure type")
+projectionType verify env c n j a =
+  inferWith verify env c a >>= projectionTypeOf env c n j a
+
+projectionTypeOf :: Env -> Context -> Name -> Natural -> Expr -> Expr -> Result Expr
+projectionTypeOf env c n j a ty = case spine (whnf env c ty) of
+  (Const m us, args) | m == n -> lookupConst env n >>= \(_, kind) -> case kind of
+    IsFamily (Family _ np ni _ [ctor] _ _ _) | length args == np + ni ->
+      lookupConst env ctor >>= \(h, _) ->
+        sortOfWith False env c ty >>= \u ->
+          consume (take np args) (substituteLevels (levelParams h) us (typeOf h)) >>= field (isZero u) 0
+    _ -> Left (Invalid "projection requires a single constructor")
+  _ -> Left (Invalid "projection has the wrong structure type")
   where
     consume [] t = Right t
     consume (x : xs) t = case whnf env c t of
@@ -124,7 +157,7 @@ projectionType verify env c n j a = inferWith verify env c a >>= \ty ->
             field prop (i + 1) (instantiate (Proj n i a) body)
       _ -> Left (Invalid "projection index is out of range")
     permitted False _ = Right ()
-    permitted True ty = sortOfWith verify env c ty >>= require "projection out of Prop" . isZero
+    permitted True t = sortOfWith False env c t >>= require "projection out of Prop" . isZero
 
 mentionsBinder :: Natural -> Expr -> Bool
 mentionsBinder d expr = case expr of
@@ -139,69 +172,92 @@ mentionsBinder d expr = case expr of
 
 弱頭簡約は、先頭の関数、定数、射影、recursor が計算できる間だけ進む。
 帰納型の計算規則には、環境への追加時に導出した右辺を使う。変換中は
-すでに型付けされた項の型を合成し、引数の検査を繰り返さない。
+すでに型付けされた項から型を合成する。β 簡約と let の展開では、
+置換する引数に弱頭簡約の遅延計算を添える。複数の出現が同じ引数を
+参照するので、必要になった計算は一度で済む。遅延計算は現在の大域環境と
+局所文脈を閉じ込めるため、弱頭簡約の境界で項から取り除く。
+同じ部分項を指す箇所では、取り除いた後の項も共有する。
+連続する λ に適用する引数は、本体を一度たどってまとめて置換する。
+頭部で計算が一歩でも進んだ場合に、簡約結果を返す。
+変換と射影はこの結果を使って、次に調べる項を選ぶ。
 
 ```haskell
 whnf :: Env -> Context -> Expr -> Expr
-whnf env c e = maybe e (whnf env c) (headStep env c e)
+whnf env c e = fromMaybe (forget e) (whnfChanged env c e)
 
-headStep :: Env -> Context -> Expr -> Maybe Expr
-headStep env c@(Context _ _ _ defs) expr = case spine expr of
+whnfChanged :: Env -> Context -> Expr -> Maybe Expr
+whnfChanged env c = fmap forget . advance . forget
+  where
+    advance t = fromMaybe (compute t) (delayed t)
+    reduce t = fromMaybe t (advance t)
+    compute t = reduce <$> headStep (Just (advance, share compute)) env c t
+
+headStep :: Maybe (Expr -> Maybe Expr, Expr -> Expr) -> Env -> Context -> Expr -> Maybe Expr
+headStep evaluation env c@(Context _ _ _ defs) expr = case spine expr of
   (Local i, as) -> (\v -> apps v as) <$> lookup i defs
-  (Lam _ body, a : as) -> Just (apps (instantiate a body) as)
-  (Let _ v body, as) -> Just (apps (instantiate v body) as)
+  (Lam _ body, a : as)
+    | deep -> Just (beta [suspend a] body as)
+    | otherwise -> Just (apps (instantiate a body) as)
+  (Let _ v body, as) -> Just (apps (instantiate (suspend v) body) as)
   (Proj n i target, as) ->
-    let v = reduce target in case view v of
+    let target' = advance target in case view (fromMaybe target target') of
       (Const cn _, xs)
         | Just (_, IsConstructor (Constructor _ parent _ np _)) <- M.lookup cn env
         , parent == n, i < fromIntegral (length xs)
         , Just x <- at (np + fromIntegral i) xs -> Just (apps x as)
-      _ | v /= target -> Just (apps (Proj n i v) as)
-        | otherwise -> Nothing
-  (Const n us, as) -> M.lookup n env >>= \(h, kind) -> step n h kind us as
+      _ | deep -> (\v -> apps (Proj n i v) as) <$> target'
+        | otherwise -> (\t -> apps (Proj n i t) as) <$> shallow target
+  (Const n us, as) -> M.lookup n env >>= \(_, kind) -> step n kind us as
   _ -> Nothing
   where
-    reduce = whnf env c
-    view lit@(StrLit _) = let (fn, args) = constructorView lit in spine (reduce (apps fn args))
+    beta values (Lam _ body) (a : as) = beta (suspend a : values) body as
+    beta values body as = apps (instantiateMany values body) as
+    deep = isJust evaluation
+    (advance, suspend) = fromMaybe (const Nothing, id) evaluation
+    prepare = reduce
+    reduce t = fromMaybe t (advance t)
+    shallow t = if deep then Nothing else headStep Nothing env c t
+    view lit@(StrLit _) | deep = spine (reduce (uncurry apps (constructorView lit)))
     view e = constructorView e
-    step n h kind us as = case kind of
-      Transparent body -> case nativeNat reduce n as of
+    step n kind us as = case kind of
+      Transparent body -> case if deep then nativeNat reduce n as else Nothing of
         Just result -> Just result
-        Nothing -> Just (apps (substituteLevels (levelParams h) us body) as)
+        Nothing -> Just (apps (body us) as)
       IsRecursor (Recursor _ families np ni nm nb k rules) ->
         let prefix = np + nm + nb in case splitAt (prefix + ni) as of
           (xs, major : rest) ->
-            let (headExpr, fields) = view (reduce major)
+            let (headExpr, fields) = view (prepare major)
                 ruleFor cn = case [r | r@(Rule rn _ _) <- rules, rn == cn] of
                   [Rule _ nf rhs] | length fields >= nf ->
-                    Just (apps (substituteLevels (levelParams h) us rhs)
+                    Just (apps (rhs us)
                       (take prefix xs ++ drop (length fields - nf) fields ++ rest))
                   _ -> Nothing
             in case headExpr of
               Const cn _ | Just result <- ruleFor cn -> Just result
+              _ | not deep -> (\t -> apps (Const n us) (xs ++ (t : rest))) <$> shallow major
               _ | [Rule expected nf rhs] <- rules
                 , isStructureCtor env expected
                 , Right ty <- inferWith False env c major
                 , Just (cn, _, fs) <- structure env c ty major
                 , cn == expected, nf == length fs
                 , Right u <- sortOfWith False env c ty, not (isZero u) ->
-                  Just (apps (substituteLevels (levelParams h) us rhs) (take prefix xs ++ fs ++ rest))
+                  Just (apps (rhs us) (take prefix xs ++ fs ++ rest))
               _ | k, [Rule cn 0 rhs] <- rules
                 , Right ty <- inferWith False env c major
                 , (Const fam u, args) <- spine (reduce ty)
                 , fam `elem` families
                 , Right ctorTy <- inferWith False env c (apps (Const cn u) (take np args))
                 , defEq env c ty ctorTy ->
-                  Just (apps (substituteLevels (levelParams h) us rhs) (take prefix xs ++ rest))
+                  Just (apps (rhs us) (take prefix xs ++ rest))
               _ -> Nothing
           _ -> Nothing
-      IsConstructor _ | n == named "Nat.succ", [x] <- as -> NatLit . (+1) <$> numeral (reduce x)
+      IsConstructor _ | deep, n == named "Nat.succ", [x] <- as -> NatLit . (+1) <$> numeral (reduce x)
       IsQuot QLift -> quotient 5 3 as
       IsQuot QInd -> quotient 4 3 as
       _ -> Nothing
     quotient major fn as = case splitAt major as of
       (xs, target : rest)
-        | (Const n _, [_, _, a]) <- spine (reduce target)
+        | (Const n _, [_, _, a]) <- spine (prepare target)
         , n == named "Quot.mk", Just f <- at fn xs -> Just (apps (App f a) rest)
       _ -> Nothing
 
@@ -246,7 +302,15 @@ nativeNat reduce n xs
 ```
 
 変換は、頭部が同じ項の引数から比較する。形だけで決まらなければ
-頭部を簡約して比較する。証明無関係性は両方の型が同じ命題であることに依存する。
+頭が違う場合でも、短い展開で同じ項に到達することがある。まず
+片側の展開を少しずつ進め、もう一方と途中で一致するかを調べる。
+同じ定数に到達した場合は引数を比較する。局所変数を含まない
+引数は、その引数だけを簡約して比較できる。
+この試行で一致しなければ通常の弱頭簡約に移る。
+簡約で項が変わった場合に、構造をもう一度比較する。
+証明無関係性は両方の型が同じ命題であることに依存する。
+片側を簡約する途中で相手と同じ定義の適用に到達したら、
+その引数を比較する。この照合は途中の項を残さずに進む。
 
 ```haskell
 isStructureCtor :: Env -> Name -> Bool
@@ -266,12 +330,48 @@ structure env c ty term = case spine (whnf env c ty) of
   _ -> Nothing
 
 defEq :: Env -> Context -> Expr -> Expr -> Bool
-defEq env c a b =
-  congruent a b || congruent x y || eta x y || eta y x
-  || proofIrrelevant || structEta x y || structEta y x || unitEta
+defEq env c@(Context _ _ _ defs) a b
+  | a == b = True
+  | Local i <- a, Just t <- lookup i defs = eq t b
+  | Local i <- b, Just t <- lookup i defs = eq a t
+  | Pi t p <- a, Pi s q <- b = binder t p s q
+  | Lam t p <- a, Lam s q <- b = binder t p s q
+  | Sort u <- a, Sort v <- b = levelEq u v
+  | otherwise =
+      advanceTogether (24 :: Int) a b || congruent a b
+      || meets b a || meets a b || proofIrrelevant
+      || resolveApplication a b || resolveApplication b a
+      || ((isJust x' || isJust y') && congruent x y)
+      || eta x y || eta y x || structEta x y || structEta y x || unitEta
   where
-    x = whnf env c a
-    y = whnf env c b
+    advanceTogether 0 _ _ = False
+    advanceTogether fuel t s = case (headStep Nothing env c t, headStep Nothing env c s) of
+      (Nothing, Nothing) -> False
+      (a', b') ->
+        let u = fromMaybe t a'
+            v = fromMaybe s b'
+        in u == s || t == v || u == v || advanceTogether (fuel - 1) u v
+    resolveApplication expected t = case spine expected of
+      (f@(Const n _), _ : _)
+        | fst (spine t) /= f, Just (_, Transparent _) <- M.lookup n env ->
+            advances (384 :: Int) (\u -> fst (spine u) == f && congruent u expected) t
+      _ -> False
+    meets expected = advances (32 :: Int) reached
+      where
+        reached t = t == expected || case (spine t, spine expected) of
+          ((Const n us, as), (Const m vs, bs)) ->
+            n == m && us == vs && length as == length bs && and (zipWith close as bs)
+          _ -> False
+        close t s = t == s || advances (16 :: Int) (== s) t || advances (16 :: Int) (== t) s
+          || (not (hasLocal t) && not (hasLocal s) && congruent (whnf env c t) (whnf env c s))
+    advances 0 _ _ = False
+    advances fuel accept t = case headStep Nothing env c t of
+      Just t' -> accept t' || advances (fuel - 1) accept t'
+      Nothing -> False
+    x' = whnfChanged env c a
+    y' = whnfChanged env c b
+    x = fromMaybe (forget a) x'
+    y = fromMaybe (forget b) y'
     eq = defEq env c
     congruent t s | t == s = True
     congruent (Sort u) (Sort v) = levelEq u v

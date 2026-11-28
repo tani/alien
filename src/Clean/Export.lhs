@@ -4,7 +4,8 @@
 
 NDJSON の行が参照する番号は、名前・宇宙・項の三つの表で解決する。
 名前の匿名要素とゼロレベルは予約番号 0 で表す。表の番号は項に
-持ち込まず、各行を読んだ時点で解決する。
+持ち込まず、各行を読んだ時点で解決する。定数への依存も各行で一度
+計算し、同じ部分式を参照する行で共有する。
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
@@ -17,15 +18,33 @@ import Data.Aeson (Object, Value(Array, String), FromJSON(parseJSON), eitherDeco
 import Data.Aeson.Key (Key)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
+import Data.Functor.Compose (Compose(..))
 import qualified Data.ByteString.Lazy as B
 import qualified Data.ByteString.Lazy.Char8 as BC
 import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import qualified Data.Text as T
 import Numeric.Natural (Natural)
 
-data Tables = Tables (M.Map Natural Name) (M.Map Natural Level) (M.Map Natural Expr)
+type References a = (S.Set Name, a)
+type Referenced = Compose Parser ((,) (S.Set Name))
+
+data Tables = Tables (M.Map Natural Name) (M.Map Natural Level) (M.Map Natural (References Expr))
 data Row
-  = NameRow Natural Name | LevelRow Natural Level | ExprRow Natural Expr | DeclRow Decl
+  = NameRow Natural Name | LevelRow Natural Level | ExprRow Natural (References Expr)
+  | DeclRow (References Decl)
+
+ordinary :: Parser a -> Referenced a
+ordinary = Compose . fmap ((,) S.empty)
+
+uses :: S.Set Name -> Referenced ()
+uses names = Compose (pure (names, ()))
+
+namedReference :: Parser Name -> Referenced Name
+namedReference p = Compose ((\n -> (S.singleton n, n)) <$> p)
+
+withRefs :: (Object -> Referenced a) -> Value -> Parser (References a)
+withRefs f = withObject "record" (getCompose . f)
 
 parseRow :: Tables -> Value -> Parser Row
 parseRow tables@(Tables ns ls es) = withObject "export row" row
@@ -54,52 +73,66 @@ parseRow tables@(Tables ns ls es) = withObject "export row" row
       [a,b] -> f <$> l a <*> l b
       _ -> fail "expected two level IDs"
     exprRow key val = case key of
-      "bvar" -> Bound <$> fromValue val
-      "sort" -> Sort <$> (nat val >>= l)
-      "const" -> record (\x -> Const <$> ref n x "name" <*> refs l x "us") val
-      "app" -> record (\x -> App <$> ref e x "fn" <*> ref e x "arg") val
-      "lam" -> record (binder Lam) val
-      "forallE" -> record (binder Pi) val
-      "letE" -> record (\x -> Let <$> ref e x "type" <*> ref e x "value" <*> ref e x "body") val
-      "proj" -> record (\x -> Proj <$> ref n x "typeName" <*> x .: "idx" <*> ref e x "struct") val
-      "natVal" -> NatLit <$> (fromValue val >>= decimal)
-      "strVal" -> StrLit <$> fromValue val
-      "mdata" -> record (\x -> ref e x "expr") val
+      "bvar" -> getCompose (Bound <$> ordinary (fromValue val))
+      "sort" -> getCompose (Sort <$> ordinary (nat val >>= l))
+      "const" -> withRefs (\x -> Const <$> namedReference (ref n x "name") <*> ordinary (refs l x "us")) val
+      "app" -> withRefs (\x -> App <$> expr x "fn" <*> expr x "arg") val
+      "lam" -> withRefs (binder Lam) val
+      "forallE" -> withRefs (binder Pi) val
+      "letE" -> withRefs (\x -> Let <$> expr x "type" <*> expr x "value" <*> expr x "body") val
+      "proj" -> withRefs (\x -> Proj <$> namedReference (ref n x "typeName")
+        <*> ordinary (x .: "idx") <*> expr x "struct") val
+      "natVal" -> getCompose (uses (S.singleton (named "Nat")) *>
+        (NatLit <$> ordinary (fromValue val >>= decimal)))
+      "strVal" -> (\str -> (stringReferences str, StrLit str)) <$> fromValue val
+      "mdata" -> withRefs (\x -> expr x "expr") val
       _ -> fail "unknown expression variant"
-    binder form x = form <$> ref e x "type" <*> ref e x "body"
+    expr x k = Compose (ref e x k)
+    binder form x = form <$> expr x "type" <*> expr x "body"
+
+stringReferences :: T.Text -> S.Set Name
+stringReferences str = S.fromList (map named
+  (["String","String.ofList","List.nil"] ++
+   if T.null str then [] else ["List.cons","Char.ofNat"]))
 ```
 
 宣言に含まれる入力上の型や計算規則は、そのまま検査済み環境の情報に
 ならない。デコーダはこれらを型のあるレコードとして後段に渡す。
 
 ```haskell
-parseDeclaration :: Tables -> Key -> Value -> Parser Decl
+parseDeclaration :: Tables -> Key -> Value -> Parser (References Decl)
 parseDeclaration (Tables ns _ es) key val = case (key, val) of
-  ("def", Array vs) -> Mutual <$> traverse (record defn) (foldr (:) [] vs)
-  ("def", _) -> record defn val
-  ("axiom", _) -> record (fmap Axiom . header unsafeFlag) val
-  ("thm", _) -> record (\x -> Theorem <$> header (const (pure Safe)) x <*> ref e x "value") val
-  ("opaque", _) -> record (\x -> Opaque <$> header unsafeFlag x <*> ref e x "value") val
-  ("quot", _) -> record (\x -> singletonQuot <$> header (const (pure Safe)) x <*> (x .: "kind" >>= quotKind)) val
-  ("inductive", _) -> record (\x ->
-    Inductive <$> objects x "types" family <*> objects x "ctors" ctor <*> objects x "recs" recursor) val
+  ("def", Array vs) -> getCompose (Mutual <$> traverse (Compose . withRefs defn) (foldr (:) [] vs))
+  ("def", _) -> withRefs defn val
+  ("axiom", _) -> withRefs (fmap Axiom . header unsafeFlag) val
+  ("thm", _) -> withRefs (\x -> Theorem <$> header (const (pure Safe)) x <*> expr x "value") val
+  ("opaque", _) -> withRefs (\x -> Opaque <$> header unsafeFlag x <*> expr x "value") val
+  ("quot", _) -> withRefs (\x -> singletonQuot
+    <$> ordinary (snd <$> getCompose (header (const (pure Safe)) x))
+    <*> ordinary (x .: "kind" >>= quotKind)) val
+  ("inductive", _) -> withRefs (\x ->
+    Inductive <$> objectRefs x "types" family <*> objectRefs x "ctors" ctor
+      <*> objectRefs x "recs" recursor) val
   _ -> fail "unknown declaration variant"
   where
     n = tableEntry "name ID" ns
     e = tableEntry "expression ID" es
-    header flag o = Header <$> ref n o "name" <*> refs n o "levelParams" <*>
-      ref e o "type" <*> flag o
+    expr o k = Compose (ref e o k)
+    header flag o = Header <$> ordinary (ref n o "name") <*> ordinary (refs n o "levelParams")
+      <*> expr o "type" <*> ordinary (flag o)
     unsafeFlag o = (\b -> if b then Unsafe else Safe) <$> o .: "isUnsafe"
-    defn o = (o .: "hints" >>= hints) *>
-      (Definition <$> header (\x -> x .: "safety" >>= defSafety) o <*> ref e o "value")
-    family o = Family <$> header unsafeFlag o <*> size o "numParams" <*> size o "numIndices" <*>
-      refs n o "all" <*> refs n o "ctors" <*> size o "numNested" <*> o .: "isRec" <*> o .: "isReflexive"
-    ctor o = Constructor <$> header unsafeFlag o <*> ref n o "induct" <*> size o "cidx" <*>
-      size o "numParams" <*> size o "numFields"
-    recursor o = Recursor <$> header unsafeFlag o <*> refs n o "all" <*>
-      size o "numParams" <*> size o "numIndices" <*> size o "numMotives" <*> size o "numMinors" <*>
-      o .: "k" <*> objects o "rules" rule
-    rule o = Rule <$> ref n o "ctor" <*> size o "nfields" <*> ref e o "rhs"
+    defn o = ordinary (o .: "hints" >>= hints) *>
+      (Definition <$> header (\x -> x .: "safety" >>= defSafety) o <*> expr o "value")
+    family o = Family <$> header unsafeFlag o <*> ordinary (size o "numParams")
+      <*> ordinary (size o "numIndices") <*> ordinary (refs n o "all") <*> ordinary (refs n o "ctors")
+      <*> ordinary (size o "numNested") <*> ordinary (o .: "isRec") <*> ordinary (o .: "isReflexive")
+    ctor o = Constructor <$> header unsafeFlag o <*> ordinary (ref n o "induct")
+      <*> ordinary (size o "cidx") <*> ordinary (size o "numParams") <*> ordinary (size o "numFields")
+    recursor o = Recursor <$> header unsafeFlag o <*> ordinary (refs n o "all")
+      <*> ordinary (size o "numParams") <*> ordinary (size o "numIndices") <*> ordinary (size o "numMotives")
+      <*> ordinary (size o "numMinors") <*> ordinary (o .: "k") <*> ordinary (objects o "rules" rule)
+    rule o = Rule <$> ref n o "ctor" <*> size o "nfields" <*> (snd <$> ref e o "rhs")
+    objectRefs o k f = Compose (o .: k >>= getCompose . traverse (Compose . withRefs f))
 
 fromValue :: FromJSON a => Value -> Parser a
 fromValue = parseJSON
@@ -171,17 +204,19 @@ checkExport input = case BC.lines input of
         case result of
           NameRow i n -> (\new -> (Tables new ls es, ds)) <$> insert i n ns
           LevelRow i l -> (\new -> (Tables ns new es, ds)) <$> insert i l ls
-          ExprRow i e -> (\new -> (Tables ns ls new, ds)) <$> insert i e es
-          DeclRow d -> Right (tables, (line,d) : ds))
+          ExprRow i (names, expr) -> names `seq` expr `seq`
+            ((\new -> (Tables ns ls new, ds)) <$> insert i (names, atSource i expr) es)
+          DeclRow (names, d) -> Right (tables, (line, d, names) : ds))
     insert i value table = M.insert i value table <$ require "duplicate table ID" (M.notMember i table)
 
-groupQuotients :: [(Int, Decl)] -> [(Int, Decl)]
-groupQuotients ds = case [(i,q) | (i, Quotients qs) <- ds, q <- qs] of
+groupQuotients :: [(Int, Decl, S.Set Name)] -> [(Int, Decl, S.Set Name)]
+groupQuotients ds = case [(i,q) | (i, Quotients qs, _) <- ds, q <- qs] of
   [] -> ds
-  group@((line,_) : _) -> (line, Quotients (map snd group)) : [(i,d) | (i,d) <- ds, ordinary d]
+  group@((line,_) : _) -> (line, Quotients (map snd group), S.singleton (named "Eq")) :
+    [entry | entry@(_,d,_) <- ds, nonQuotient d]
   where
-    ordinary (Quotients _) = False
-    ordinary _ = True
+    nonQuotient (Quotients _) = False
+    nonQuotient _ = True
 ```
 
 <!-- vim: set filetype=markdown : -->

@@ -4,6 +4,9 @@
 
 宣言の名前と宇宙引数は、型を読む前に検査する。定義や証明は、
 宣言した型を持つことを確かめて初めて環境に入れる。
+定理の型が命題かどうかは、型の検査で求めた宇宙レベルから分かる。
+依存グラフの頂点には宣言の番号を置く。検査する宣言を保留中の表から
+取り除くと、環境に残す必要のない証明本体は回収できる。
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
@@ -14,6 +17,7 @@ import Clean.Level
 import Clean.Syntax
 import Control.Monad (foldM)
 import Data.Graph (SCC(..), stronglyConnComp)
+import qualified Data.IntMap.Strict as IM
 import Data.List (find)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
@@ -44,32 +48,28 @@ constants expr = case expr of
      (if T.null value then [] else ["List.cons","Char.ofNat"])))
   _ -> S.empty
 
-dependencies :: Decl -> S.Set Name
-dependencies decl = case decl of
-  Definition h body -> visible h <> constants body
-  Theorem h body -> visible h <> constants body
-  Opaque h body -> visible h <> constants body
-  Mutual ds -> S.unions (map dependencies ds)
-  Quotients _ -> S.singleton (named "Eq")
-  _ -> S.unions (map visible (entries decl))
-  where visible = constants . typeOf
-
 unique :: Ord a => [a] -> Bool
 unique xs = S.size (S.fromList xs) == length xs
 
-checkDeclarations :: [(Int, Decl)] -> Result ()
+checkDeclarations :: [(Int, Decl, S.Set Name)] -> Result ()
 checkDeclarations ds =
   require "duplicate declaration name" (unique names) *>
-  (() <$ foldM add M.empty (stronglyConnComp graph))
+  verify (stronglyConnComp graph) pending M.empty
   where
     indexed = zip [0 :: Int ..] ds
-    owners = M.fromList [(name h, key) | (key, (_, d)) <- indexed, h <- entries d]
-    names = [name h | (_, d) <- ds, h <- entries d]
-    graph = [(located, key, [other | n <- S.toList (dependencies d),
+    owners = M.fromList [(name h, key) | (key, (_, d, _)) <- indexed, h <- entries d]
+    names = [name h | (_, d, _) <- ds, h <- entries d]
+    graph = [(key, key, [other | n <- S.toList deps,
               Just other <- [M.lookup n owners], other /= key])
-            | (key, located@(_, d)) <- indexed]
-    add env (AcyclicSCC (line, d)) = around ("line " ++ show line) (addDecl env d)
-    add _ (CyclicSCC _) = Left (Invalid "cyclic declarations")
+            | (key, (_, _, deps)) <- indexed]
+    pending = IM.fromDistinctAscList [(key, (line, d)) | (key, (line, d, _)) <- indexed]
+    verify [] _ _ = Right ()
+    verify (CyclicSCC _ : _) _ _ = Left (Invalid "cyclic declarations")
+    verify (AcyclicSCC key : rest) remaining env =
+      case IM.updateLookupWithKey (\_ _ -> Nothing) key remaining of
+        (Just (line, d), next) ->
+          around ("line " ++ show line) (addDecl env d) >>= verify rest next
+        (Nothing, _) -> Left (Invalid "missing declaration in dependency graph")
 
 entry :: Header -> Kind -> (Name, (Header, Kind))
 entry h k = (name h, (h, k))
@@ -77,29 +77,29 @@ entry h k = (name h, (h, k))
 insert :: Env -> [(Name, (Header, Kind))] -> Env
 insert env xs = M.union (M.fromList xs) env
 
-headerOK :: Env -> Header -> Result ()
-headerOK env h =
+headerSort :: Env -> Header -> Result Level
+headerSort env h =
   require ("duplicate or anonymous name " ++ show (name h))
     (name h /= Anonymous && M.notMember (name h) env) *>
   require "duplicate universe parameter" (unique (levelParams h)) *>
-  (() <$ sortOf env (context h) (typeOf h))
+  sortOf env (context h) (typeOf h)
 
 bodyOK :: Env -> Header -> Expr -> Result ()
 bodyOK env h value = check env (context h) value (typeOf h)
 
 addDecl :: Env -> Decl -> Result Env
 addDecl env d = case d of
-  Axiom h -> single h Postulate (headerOK env h)
+  Axiom h -> single h Postulate (headerSort env h)
   Theorem h value -> single h Sealed
-    (headerOK env h *> (sortOf env (context h) (typeOf h) >>= require "theorem is not a proposition" . isZero)
-     *> bodyOK env h value)
+    ((headerSort env h >>= require "theorem is not a proposition" . isZero) *>
+     bodyOK env h value)
   Opaque h value -> single h Sealed
-    (headerOK env h *> bodyOK env h { safety = Safe } value)
+    (headerSort env h *> bodyOK env h { safety = Safe } value)
   Definition h value -> single h kind
-    (headerOK env h { safety = if safety h == Unsafe then Unsafe else Safe } *>
+    (headerSort env h { safety = if safety h == Unsafe then Unsafe else Safe } *>
      bodyOK checking h { safety = if safety h == Unsafe then Unsafe else Safe } value)
     where
-      kind = if safety h /= Safe then Sealed else Transparent value
+      kind = if safety h /= Safe then Sealed else Transparent (levelInstances h value)
       checking = if safety h == Unsafe then insert env [entry h Sealed] else env
   Mutual ds -> case traverse definition ds of
     Just pairs@((first, _) : _) ->
@@ -107,7 +107,7 @@ addDecl env d = case d of
       in group <$ (require "invalid mutual definition"
             (safety first /= Safe && all (\(h, _) -> safety h == safety first &&
               levelParams h == levelParams first) pairs) *>
-          traverse (headerOK env . fst) pairs *>
+          traverse (headerSort env . fst) pairs *>
           traverse (uncurry (bodyOK group)) pairs)
     _ -> Left (Invalid "empty or malformed mutual definition")
   Quotients xs -> addQuot env xs
@@ -167,7 +167,7 @@ addQuot env xs = lookupConst env (named "Eq") >>= \(eq, kind) ->
     _ -> Left (Invalid "Quot requires Eq")
   where
     result = insert env [entry h (IsQuot k) | (h,k) <- quotientHeaders]
-    checkHeader (h, _) = headerOK (M.delete (name h) result) h *>
+    checkHeader (h, _) = headerSort (M.delete (name h) result) h *>
       require "quotient name already exists" (M.notMember (name h) env)
     checkExported (h,k) = require "invalid quotient metadata" ((h,k) `elem` quotientHeaders)
 ```
@@ -254,7 +254,7 @@ checkIntro env base cp ps us universe shapes family (i,h) =
 
 ```haskell
 generate :: Env -> Context -> Telescope -> Level -> [DataType] -> [Shape] -> [Intro]
-         -> Result [Recursor]
+         -> Result [Recursor Expr]
 generate env cp ps universe datatypes shapes intros = elimination >>= \(elim, k) ->
   traverse (makeRecursor elim k) (zip targets motives)
   where
@@ -320,7 +320,7 @@ generate env cp ps universe datatypes shapes intros = elimination >>= \(elim, k)
 輸出データの冗長な部分が生成結果と一致するか調べる。
 
 ```haskell
-addInductive :: Env -> [Family] -> [Constructor] -> [Recursor] -> Result Env
+addInductive :: Env -> [Family] -> [Constructor] -> [Recursor Expr] -> Result Env
 addInductive env inputFamilies inputCtors inputRecs = case inputFamilies of
   [] -> Left (Invalid "empty inductive block")
   Family first np _ _ _ _ _ _ : _ ->
@@ -340,14 +340,14 @@ addInductive env inputFamilies inputCtors inputRecs = case inputFamilies of
          let familyEnv = insert env [entry h Sealed | DataType h _ <- original]
              checkConstructor h = checkUniform names us np (typeOf h) *>
                sortOf familyEnv base (typeOf h)
-         in traverse (\(DataType h hs) -> headerOK env h *> traverse checkConstructor hs) original *>
+         in traverse (\(DataType h hs) -> headerSort env h *> traverse checkConstructor hs) original *>
          expandNested env base ps original >>= \(types, aux) ->
            derive env base cp ps us types >>= \(families, ctors, recs) ->
              let (fs,cs,rs) = restore ps names aux families ctors recs
                  result = insert env
                    ([entry h (IsFamily f) | f@(Family h _ _ _ _ _ _ _) <- fs] ++
                     [entry h (IsConstructor c) | c@(Constructor h _ _ _ _) <- cs] ++
-                    [entry h (IsRecursor r) | r@(Recursor h _ _ _ _ _ _ _) <- rs])
+                    [entry h (IsRecursor (fmap (levelInstances h) r)) | r@(Recursor h _ _ _ _ _ _ _) <- rs])
              in result <$ (require "inductive metadata mismatch" (fs == inputFamilies) *>
                require "constructor metadata mismatch" (sameBy ctorName cs inputCtors) *>
                compareRecursors rs inputRecs *>
@@ -394,7 +394,7 @@ checkUniform families us np = visit 0
     reserved Anonymous = False
 
 derive :: Env -> Context -> Context -> Telescope -> [Level] -> [DataType]
-       -> Result ([Family],[Constructor],[Recursor])
+       -> Result ([Family],[Constructor],[Recursor Expr])
 derive env base cp ps us types =
   traverse shape types >>= \shapes ->
     case [u | Shape _ _ (Sort u) <- shapes] of
@@ -412,7 +412,7 @@ derive env base cp ps us types =
       _ -> Left (Invalid "missing inductive sort")
   where
     withTypes = insert env [entry h Sealed | DataType h _ <- types]
-    shape (DataType h _) = headerOK env h *>
+    shape (DataType h _) = headerSort env h *>
       (withParams env base ps (typeOf h) >>= \body ->
         case telescope env cp body of
           (ix, Sort u, _) -> Right (Shape h ix (Sort u))
@@ -497,8 +497,8 @@ expandNested env base ps original = walk [] original []
       Proj _ _ a -> closedAt d a
       _ -> True
 
-restore :: Telescope -> [Name] -> [Aux] -> [Family] -> [Constructor] -> [Recursor]
-        -> ([Family],[Constructor],[Recursor])
+restore :: Telescope -> [Name] -> [Aux] -> [Family] -> [Constructor] -> [Recursor Expr]
+        -> ([Family],[Constructor],[Recursor Expr])
 restore _ _ [] fs cs rs = (fs,cs,rs)
 restore ps names aux fs cs rs = case names of
   [] -> ([],[],[])

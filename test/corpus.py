@@ -103,9 +103,34 @@ def lean_files(bin_dir, env, profile):
         export(dest, [bin_dir / "lake", "env", bin_dir / "leanexport", "Mathlib"], env, repo)
         yield "Mathlib", dest, 0
         return
+    utf8 = "_private.Init.Data.String.Decode.0.ByteArray.utf8DecodeChar?.assemble₄._proof_3"
+    char_succ = "_private.Init.Data.Char.Ordinal.0.Char.succ?_eq._proof_1_9"
+    char_ordinal = "_private.Init.Data.Char.Ordinal.0.Char.ofOrdinal_ordinal._proof_1_5"
+    http_name = "_private.Std.Http.Data.Headers.Name.0.Std.Http.Header.Name.contentLength._proof_1"
+    http_date = "_private.Std.Http.Data.Headers.Name.0.Std.Http.Header.Name.ifModifiedSince._proof_1"
     for label, args in [
         ("Nat.add", ["Init.Prelude", "--", "Nat.add"]),
         ("Eq.rec", ["Init.Prelude", "--", "Eq.rec"]),
+        ("Int16.toBitVec_abs", ["Init", "--", "Int16.toBitVec_abs"]),
+        ("Int64.toBitVec_div", ["Init", "--", "Int64.toBitVec_div"]),
+        ("Int32.zero_div", ["Init", "--", "Int32.zero_div"]),
+        ("Rat.maybeNormalize.congr_simp", ["Std", "--", "Rat.maybeNormalize.congr_simp"]),
+        ("Rat.neg_normalize", ["Init", "--", "Rat.neg_normalize"]),
+        ("Rat.add_assoc", ["Init", "--", "Rat.add_assoc"]),
+        ("Rat.mul_assoc", ["Init", "--", "Rat.mul_assoc"]),
+        ("well-founded-partial-extrinsic", ["Init", "--", "WellFounded.partialExtrinsicFix₃_eq_partialExtrinsicFix"]),
+        ("Array.extract_append", ["Init", "--", "Array.extract_append"]),
+        ("bvdecide-blastAdd-go", ["Std", "--", "Std.Tactic.BVDecide.BVExpr.bitblast.blastAdd.go._unary"]),
+        ("bvdecide-blastAdd-go-eq", ["Std", "--", "Std.Tactic.BVDecide.BVExpr.bitblast.blastAdd.go._unary.eq_def"]),
+        ("bvdecide-blastAdd-go-denote", ["Std", "--",
+         "Std.Tactic.BVDecide.BVExpr.bitblast.blastAdd.go_denote_eq._unary"]),
+        ("bvdecide-blastUdiv-remainder", ["Std", "--",
+         "Std.Tactic.BVDecide.BVExpr.bitblast.blastUdiv.denote_blastDivSubtractShift_r"]),
+        ("utf8DecodeChar-assemble4-proof3", ["Init", "--", utf8]),
+        ("char-succ-ordinal", ["Init", "--", char_succ]),
+        ("char-ofOrdinal-ordinal", ["Init", "--", char_ordinal]),
+        ("http-content-length", ["Std", "--", http_name]),
+        ("http-if-modified-since", ["Std", "--", http_date]),
         ("Init", ["Init"]),
         ("Std", ["Std"]),
     ]:

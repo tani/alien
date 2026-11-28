@@ -10,6 +10,7 @@
 module Main (main) where
 
 import Clean.Export (checkExport)
+import Clean.Kernel (context, extendLet, infer, whnf, whnfChanged)
 import Clean.Level
 import Clean.Syntax
 import qualified Data.ByteString.Lazy.Char8 as B
@@ -25,6 +26,8 @@ scoped d expr = case expr of
   App f a -> scoped d f && scoped d a
   Lam a b -> scoped d a && scoped (d+1) b
   Pi a b -> scoped d a && scoped (d+1) b
+  Let a v b -> scoped d a && scoped d v && scoped (d+1) b
+  Proj _ _ a -> scoped d a
   _ -> True
 
 term :: Int -> Int -> Gen Expr
@@ -33,7 +36,8 @@ term d size = oneof (atoms ++ compounds)
     atoms = [pure (Sort Zero)] ++ [Bound . fromIntegral <$> chooseInt (0,d-1) | d > 0]
     sub n = term n (size `div` 2)
     compounds = [g | size > 0, g <- [App <$> sub d <*> sub d,
-                   Lam <$> sub d <*> sub (d+1), Pi <$> sub d <*> sub (d+1)]]
+                   Lam <$> sub d <*> sub (d+1), Pi <$> sub d <*> sub (d+1),
+                   Let <$> sub d <*> sub d <*> sub (d+1), Proj (named "S") 0 <$> sub d]]
 
 level :: Int -> Gen Level
 level size = oneof (atoms ++ [g | size > 0, g <- [Succ <$> sub, Max <$> sub <*> sub, IMax <$> sub <*> sub]])
@@ -45,6 +49,27 @@ substitution :: Property
 substitution =
   forAllShrink (sized (term 0)) (smallerTerm 0) $ \a ->
     forAllShrink (sized (term 1)) (smallerTerm 1) $ scoped 0 . instantiate a
+
+batchSubstitution :: Property
+batchSubstitution = forAll (chooseInt (0, 5)) $ \depth ->
+  forAll (chooseInt (0, 5)) $ \arity ->
+  forAll (sized (term (depth + arity))) $ \body ->
+  forAll (vectorOf arity (sized (term depth))) $ \arguments ->
+    let lambda = foldr (\_ -> Lam (Sort Zero)) body arguments
+        apply (Lam _ rest) argument = instantiate argument rest
+        apply f argument = App f argument
+    in instantiateMany (reverse arguments) body === foldl apply lambda arguments
+
+scopeRange :: Property
+scopeRange = forAll (chooseInt (0, 6)) $ \d ->
+  forAll (sized (term 6)) $ \t ->
+    (loose t <= fromIntegral d) === scoped d t
+
+opening :: Property
+opening = forAll (chooseInt (0, 6)) $ \n ->
+  forAll (sized (term 7)) $ \e ->
+    let locals = take n [12,11..]
+    in openLocals Nothing locals e === foldl (flip (instantiate . Local)) e locals
 
 smallerTerm :: Int -> Expr -> [Expr]
 smallerTerm d e = filter (scoped d) $ case e of
@@ -59,6 +84,16 @@ universes = forAllShrink (sized level) smallerLevel $ \a -> forAllShrink (sized 
       evaluates xs = let env n = M.findWithDefault 0 n (M.fromList xs)
                      in evalLevel env a <= evalLevel env b
   in levelLE a b === all evaluates assignments
+
+universeInstances :: Property
+universeInstances = forAll (chooseInt (0, 4)) $ \arity ->
+  forAll (vectorOf arity (sized level)) $ \arguments ->
+    let names = take arity (map named ["u", "v", "w", "x"])
+        e = Pi (Sort (foldr (Max . Param) Zero names)) (Const (named "T") (map Param names))
+        h = Header (named "test") names e Safe
+        instantiateAt = levelInstances h e
+        small = sequence (replicate arity [Zero, Succ Zero])
+    in conjoin [instantiateAt us === substituteLevels names us e | us <- arguments : small]
 
 smallerLevel :: Level -> [Level]
 smallerLevel (Succ a) = [a]
@@ -78,26 +113,78 @@ runExport xs = checkExport (B.unlines
 examples :: [(String, Bool)]
 examples =
   [ ("capture avoidance", instantiate (Bound 0) (Lam (Sort Zero) (Bound 1)) == Lam (Sort Zero) (Bound 1))
+  , ("weak-head sharing stays within a context", scopedSharing)
+  , ("weak-head progress through a projection", weakHeadProgress)
+  , ("proof field projection", project (Sort Zero) proofValue == Right field)
+  , ("proof field projection at an equivalent universe",
+      project (Sort (IMax (Succ Zero) Zero)) proofValue == Right field)
+  , ("data field projection from Prop",
+      project (Sort (Succ Zero)) proofValue == Left (Invalid "projection out of Prop"))
+  , ("ill-typed projection target",
+      project (Sort Zero) (App (Const ctor []) (Sort Zero)) == Left (Invalid "type mismatch"))
   , ("zero right imax", isZero (IMax (Succ Zero) Zero))
   , ("valid axiom", runExport [nm, ty, axiom] == Right ())
+  , ("forward declaration dependency", runExport [nm, nmB, ty, constA, axiomB, axiom] == Right ())
+  , ("cycle in declarations",
+      runExport [nm, nmB, constA, constB, axiomB, axiomAt 1 3] == Left (Invalid "cyclic declarations"))
+  , ("theorem of a non-proposition", rejected [nm, one, ty, type0, theorem])
   , ("duplicate name", rejected [nm,ty,axiom,axiom])
   , ("unknown expression", rejected [nm,axiom])
   , ("loose bound variable", rejected [nm,"{\"bvar\":0,\"ie\":1}",axiom])
   , ("malformed JSON", rejected ["{"])
   ]
   where
+    scopedSharing =
+      let nat = Const (named "Nat") []
+          c = context (Header (named "test") [] nat Safe)
+          local k = extendLet c nat (NatLit k)
+          termWithBinder = App (Lam nat (Lam nat (Bound 1))) (Local 0)
+      in case whnf M.empty (local 0) termWithBinder of
+        Lam _ body -> delayed body == Nothing && whnf M.empty (local 1) body == NatLit 1
+        _ -> False
+    weakHeadProgress =
+      let c = context (Header (named "test") [] (Sort Zero) Safe)
+          neutral = Local 0
+          proj = Proj (named "S") 0
+          redex = App (Lam (Sort Zero) (Bound 0)) neutral
+      in whnfChanged M.empty c (proj neutral) == Nothing &&
+         whnfChanged M.empty c (proj redex) == Just (proj neutral)
+    family = named "S"
+    ctor = named "S.mk"
+    witnessName = named "witness"
+    proofValue = Const witnessName []
+    field = Const (named "A") []
+    project sort value =
+      let h = Header family [] (Sort Zero) Safe
+          constructor = Header ctor [] (Pi field (Const family [])) Safe
+          env = M.fromList
+            [(family, (h, IsFamily (Family h 0 0 [family] [ctor] 0 False False))),
+             (ctor, (constructor, IsConstructor (Constructor constructor family 0 0 1))),
+             (named "A", (Header (named "A") [] sort Safe, Postulate)),
+             (witnessName, (Header witnessName [] (Const family []) Safe, Postulate))]
+      in infer env (context h) (Proj family 0 value)
     rejected xs = case runExport xs of
       Left (Invalid _) -> True
       _ -> False
     nm = "{\"str\":{\"pre\":0,\"str\":\"a\"},\"in\":1}"
     ty = "{\"sort\":0,\"ie\":1}"
-    axiom = "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":1,\"isUnsafe\":false}}"
+    one = "{\"succ\":0,\"il\":1}"
+    type0 = "{\"sort\":1,\"ie\":2}"
+    theorem = "{\"thm\":{\"name\":1,\"levelParams\":[],\"type\":2,\"value\":1}}"
+    nmB = "{\"str\":{\"pre\":0,\"str\":\"b\"},\"in\":2}"
+    constA = "{\"const\":{\"name\":1,\"us\":[]},\"ie\":2}"
+    constB = "{\"const\":{\"name\":2,\"us\":[]},\"ie\":3}"
+    axiom = axiomAt 1 1
+    axiomB = axiomAt 2 2
+    axiomAt :: Int -> Int -> B.ByteString
+    axiomAt n t = B.pack ("{\"axiom\":{\"name\":" ++ show n ++
+      ",\"levelParams\":[],\"type\":" ++ show t ++ ",\"isUnsafe\":false}}")
 
 main :: IO ()
 main =
   mapM_ assert examples >>
   traverse (quickCheckWithResult stdArgs { maxSuccess = 500, replay = Just (mkQCGen 41035, 0) })
-    [substitution,universes] >>= \results ->
+    [substitution,batchSubstitution,scopeRange,opening,universes,universeInstances] >>= \results ->
       if all isSuccess results then pure () else exitFailure
   where
     assert (description, ok) = if ok then pure () else putStrLn description >> exitFailure

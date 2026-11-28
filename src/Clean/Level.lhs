@@ -31,11 +31,38 @@ replaceLevel env level = case level of
   where go = replaceLevel env
 
 substituteLevels :: [Name] -> [Level] -> Expr -> Expr
-substituteLevels ns ls = go 0 where
-  f = replaceLevel (M.fromList (zip ns ls))
-  go _ (Sort u) = Sort (f u)
-  go _ (Const n us) = Const n (map f us)
-  go d e = under go d e
+substituteLevels ns ls
+  | null ns || map Param ns == ls = id
+  | otherwise = go 0
+  where
+    f = replaceLevel (M.fromList (zip ns ls))
+    go _ (Sort u) = Sort (f u)
+    go _ (Const n us) = Const n (map f us)
+    go d e = under go d e
+
+```
+
+透明な定義と recursor の計算規則では、宇宙代入後の右辺を共有する。
+宇宙引数が三つ以下なら、各引数が 0 または 1 の場合を遅延評価の二分木に置く。
+一般の宇宙引数には通常の置換を使う。
+
+```haskell
+data SmallInstances a = Instance a | Instances (SmallInstances a) (SmallInstances a)
+
+levelInstances :: Header -> Expr -> [Level] -> Expr
+levelInstances h e
+  | null names || length names > 3 = substitute
+  | otherwise = \levels -> maybe (substitute levels) id (atLevels levels table)
+  where
+    names = levelParams h
+    substitute levels = substituteLevels names levels e
+    table = build names []
+    build [] seen = Instance (substitute (reverse seen))
+    build (_:ns) seen = Instances (build ns (Zero:seen)) (build ns (Succ Zero:seen))
+    atLevels [] (Instance result) = Just result
+    atLevels (Zero:us) (Instances l _) = atLevels us l
+    atLevels (Succ Zero:us) (Instances _ r) = atLevels us r
+    atLevels _ _ = Nothing
 
 positive :: S.Set Name -> Level -> Bool
 positive _ Zero = False
