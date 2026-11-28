@@ -1,0 +1,31 @@
+cabal-version: 3.0
+name: clean
+version: 0.1.0.0
+build-type: Simple
+extra-source-files: NOTICE, licenses/Apache-2.0.txt, README.md, test/corpus.py
+
+common literate
+  default-language: Haskell2010
+  ghc-options: -Wall -pgmL markdown-unlit
+  build-tool-depends: markdown-unlit:markdown-unlit ==0.6.0
+  build-depends: base >=4.20 && <5
+
+library
+  import: literate
+  hs-source-dirs: src
+  exposed-modules: Clean.Export, Clean.Kernel, Clean.Level, Clean.Syntax
+  other-modules: Clean.Declaration
+  build-depends: containers, text, bytestring, aeson >=2.2.3.0 && <2.3
+
+executable clean
+  import: literate
+  main-is: Main.lhs
+  hs-source-dirs: app
+  build-depends: clean, bytestring
+
+test-suite kernel
+  import: literate
+  type: exitcode-stdio-1.0
+  main-is: Spec.lhs
+  hs-source-dirs: test
+  build-depends: clean, QuickCheck >=2.16 && <2.17, containers, text, bytestring

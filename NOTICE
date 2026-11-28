@@ -1,0 +1,40 @@
+clean — sources consulted
+
+Lean 4, v4.35.0 (eb6cafb7290e8bd5f2937522d8d804f58f02bafc)
+https://github.com/leanprover/lean4/tree/v4.35.0
+Apache-2.0. Copyright notices in the upstream files include Microsoft Corporation
+and the Lean contributors. The kernel rules and representation are based on
+src/kernel/{environment,expr,inductive,level,quot,type_checker}.cpp,
+src/kernel/inductive.h, src/util/name.cpp, src/Init/Meta/Defs.lean and
+src/Lean/Expr.lean. The export
+and replay contract follows src/LeanExport/Parse.lean and src/Lean/Replay.lean.
+
+eink0rn, ca5c1d24691011daba4c064f989f18d2d16cabd1
+https://github.com/Timeroot/eink0rn/tree/ca5c1d24691011daba4c064f989f18d2d16cabd1
+Apache-2.0. SPEC.md is consulted for the formulation of kernel judgments
+and inductive checking.
+
+tenet-hs, cbe7855013438519ee99ce933f9d57db896123a8
+https://github.com/keithadler/tenet-hs/tree/cbe7855013438519ee99ce933f9d57db896123a8
+Apache-2.0. Copyright (c) 2026 Keith Adler and the tenet-hs contributors.
+src/Tenet/{Export,Inductive}.hs are consulted for the handling
+of Lean's export format and inductive declaration metadata.
+
+lean4export, 5a9a355dc6c5fd82b69058d433e2ae2e8dfbf8fe
+https://github.com/leanprover/lean4export/tree/5a9a355dc6c5fd82b69058d433e2ae2e8dfbf8fe
+Apache-2.0. format_ndjson.md specifies the interchange format.
+
+Lean Kernel Arena, round-2026-09 (5d7ca987618f1136aaa296057b50a2c10c4ce77a)
+https://github.com/leanprover/lean-kernel-arena/releases/tag/round-2026-09
+Apache-2.0 for the Arena repository. The test runner downloads the published
+corpus separately. Individual sources retain their upstream notices.
+
+LiterateLean, SKILL.md (blob f489a2aceeba4868359c95873316001ea6643151)
+https://github.com/tani/literate-lean/blob/main/SKILL.md
+Unlicense. Copyright (c) 2025–2026 Taniguchi Masaya. The writing conventions
+are adapted for Literate Haskell.
+
+Direct package dependencies
+BSD-3-Clause: base, containers, bytestring, aeson, QuickCheck.
+BSD-2-Clause: text.
+MIT: markdown-unlit (build tool, copyright 2012–2021 Simon Hengel).
