@@ -118,6 +118,7 @@ examples =
   , ("source numbers are scoped to an export", sourceEquality)
   , ("weak-head sharing stays within a context", scopedSharing)
   , ("weak-head progress through a projection", weakHeadProgress)
+  , ("weak-head beta reduction preserves the remaining arguments", betaArguments)
   , ("definition hints survive decoding", definitionHints)
   , ("same definition can ignore unequal arguments", ignoredArgument)
   , ("definitional equality follows a long chain of aliases", longAlias)
@@ -161,6 +162,12 @@ examples =
           redex = App (Lam (Sort Zero) (Bound 0)) neutral
       in whnfChanged M.empty c (proj neutral) == Nothing &&
          whnfChanged M.empty c (proj redex) == Just (proj neutral)
+    betaArguments =
+      let nat = Const (named "Nat") []
+          f = Lam (Pi nat (Pi nat nat)) (App (Bound 0) (NatLit 17))
+          first = Lam nat (Lam nat (Bound 1))
+          h = Header (named "test") [] nat Safe
+      in whnf M.empty (context h) (apps f [first, NatLit 29]) == NatLit 17
     definitionHints = and
       [ checkExportWith (inspect hint) () (exportRows [nm, one, ty, type0, definitionRow encoded]) == Right ()
       | (encoded, hint) <- [("{\"regular\":42}", Regular 42), ("\"abbrev\"", Abbrev), ("\"opaque\"", OpaqueHint)]

@@ -194,6 +194,8 @@ mentionsBinder d expr = case expr of
 局所文脈を閉じ込めるため、弱頭簡約の境界で項から取り除く。
 同じ部分項を指す箇所では、取り除いた後の項も共有する。
 連続する λ に適用する引数は、本体を一度たどってまとめて置換する。
+続けて簡約するときは、頭部と残りの引数を持ち回る。
+次の簡約が止まったところで適用を組み立てる。
 頭部で計算が一歩でも進んだ場合に、簡約結果を返す。
 変換と射影はこの結果を使って、次に調べる項を選ぶ。
 
@@ -213,26 +215,30 @@ normalize mode env c = fmap forget . advance . forget
       | mode == Full = fromMaybe (compute t) (delayed t)
       | otherwise = compute t
     suspend = if mode == Full then share compute else id
-    compute t = (\u -> fromMaybe u (advance u)) <$> headStep mode (advance, suspend) env c t
+    step = headStep mode (advance, suspend) env c
+    compute t = finish <$> step (spine t)
+    finish (t, []) = fromMaybe t (advance t)
+    finish (t, args) = maybe (apps t args) finish (step (spineOnto args t))
 
-headStep :: Reduction -> (Expr -> Maybe Expr, Expr -> Expr) -> Env -> Context -> Expr -> Maybe Expr
-headStep mode (advance, suspend) env c@(Context _ _ _ defs) expr = case spine expr of
-  (Local i, as) -> (\v -> apps v as) <$> lookup i defs
+headStep :: Reduction -> (Expr -> Maybe Expr, Expr -> Expr) -> Env -> Context
+  -> (Expr, [Expr]) -> Maybe (Expr, [Expr])
+headStep mode (advance, suspend) env c@(Context _ _ _ defs) parts = case parts of
+  (Local i, as) -> (\v -> (v, as)) <$> lookup i defs
   (Lam _ body, a : as) -> Just (beta [suspend a] body as)
-  (Let _ v body, as) -> Just (apps (instantiate (suspend v) body) as)
+  (Let _ v body, as) -> Just (instantiate (suspend v) body, as)
   (Proj n i target, as) ->
     let target' = if mode == Projections then whnfChanged env c target else advance target
     in case view (fromMaybe target target') of
       (Const cn _, xs)
         | Just (_, IsConstructor (Constructor _ parent _ np _)) <- M.lookup cn env
         , parent == n, i < fromIntegral (length xs)
-        , Just x <- at (np + fromIntegral i) xs -> Just (apps x as)
-      _ -> (\v -> apps (Proj n i v) as) <$> target'
+        , Just x <- at (np + fromIntegral i) xs -> Just (x, as)
+      _ -> (\v -> (Proj n i v, as)) <$> target'
   (Const n us, as) -> M.lookup n env >>= \(_, kind) -> step n kind us as
   _ -> Nothing
   where
     beta values (Lam _ body) (a : as) = beta (suspend a : values) body as
-    beta values body as = apps (instantiateMany values body) as
+    beta values body as = (instantiateMany values body, as)
     full = mode == Full
     shallow = mode == Shallow
     reduce t = fromMaybe t (advance t)
@@ -244,47 +250,47 @@ headStep mode (advance, suspend) env c@(Context _ _ _ defs) expr = case spine ex
     view e = constructorView e
     step n kind us as = case kind of
       Transparent _ body
-        | shallow -> Just (apps (body us) as)
+        | shallow -> Just (body us, as)
         | full -> case nativeNat reduce n as of
-            Just result -> Just result
-            Nothing -> Just (apps (body us) as)
+            Just result -> Just (result, [])
+            Nothing -> Just (body us, as)
       IsRecursor (Recursor _ families np ni nm nb k rules) ->
         let prefix = np + nm + nb in case splitAt (prefix + ni) as of
           (xs, major : rest) ->
             let (headExpr, fields) = view (majorForm major)
                 ruleFor cn = case [r | r@(Rule rn _ _) <- rules, rn == cn] of
                   [Rule _ nf rhs] | length fields >= nf ->
-                    Just (apps (rhs us)
-                      (take prefix xs ++ drop (length fields - nf) fields ++ rest))
+                    Just (rhs us, take prefix xs ++ drop (length fields - nf) fields ++ rest)
                   _ -> Nothing
             in case headExpr of
               Const cn _ | Just result <- ruleFor cn -> Just result
               _ | shallow ->
-                  (\target -> apps (Const n us) (xs ++ (target : rest))) <$> advance major
+                  (\target -> (Const n us, xs ++ (target : rest))) <$> advance major
               _ | [Rule expected nf rhs] <- rules
                 , isStructureCtor env expected
                 , Right ty <- inferWith False env c major
                 , Just (cn, _, fs) <- structure env c ty major
                 , cn == expected, nf == length fs
                 , Right u <- sortOfWith False env c ty, not (isZero u) ->
-                  Just (apps (rhs us) (take prefix xs ++ fs ++ rest))
+                  Just (rhs us, take prefix xs ++ fs ++ rest)
               _ | k, [Rule cn 0 rhs] <- rules
                 , Right ty <- inferWith False env c major
                 , (Const fam u, args) <- spine (majorForm ty)
                 , fam `elem` families
                 , Right ctorTy <- inferWith False env c (apps (Const cn u) (take np args))
                 , defEq env c ty ctorTy ->
-                  Just (apps (rhs us) (take prefix xs ++ rest))
+                  Just (rhs us, take prefix xs ++ rest)
               _ -> Nothing
           _ -> Nothing
-      IsConstructor _ | full, n == named "Nat.succ", [x] <- as -> NatLit . (+1) <$> numeral (reduce x)
+      IsConstructor _ | full, n == named "Nat.succ", [x] <- as ->
+        (\k -> (NatLit (k + 1), [])) <$> numeral (reduce x)
       IsQuot QLift -> quotient 5 3 as
       IsQuot QInd -> quotient 4 3 as
       _ -> Nothing
     quotient major fn as = case splitAt major as of
       (xs, target : rest)
         | (Const n _, [_, _, a]) <- spine (majorForm target)
-        , n == named "Quot.mk", Just f <- at fn xs -> Just (apps (App f a) rest)
+        , n == named "Quot.mk", Just f <- at fn xs -> Just (f, a : rest)
       _ -> Nothing
 
 constructorView :: Expr -> (Expr, [Expr])
@@ -385,7 +391,7 @@ defEq env c a b = fromMaybe start (quick a b)
       _ -> False
     near t s = t == s || any (== s) (headPath t) || any (== t) (headPath s)
       || not (hasLocal t || hasLocal s) && congruent (whnf env c t) (whnf env c s)
-    shallow = headStep Shallow (shallow, id) env c
+    shallow = fmap (uncurry apps) . headStep Shallow (shallow, id) env c . spine
     headPath t
       | naturalRecursion t = []
       | Just u <- shallow t = u : headPath u

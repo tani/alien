@@ -19,7 +19,7 @@ module Clean.Syntax
   , Header(..), Family(..), Constructor(..), Rule(..), Recursor(..), ReducibilityHint(..)
   , Decl(Axiom, Definition, DefinitionWithHint, Theorem, Opaque, Mutual, Quotients, Inductive)
   , Kind(..)
-  , apps, spine, children, stringLiteralNames, under, liftBy, instantiate, instantiateMany, openLocals
+  , apps, spine, spineOnto, children, stringLiteralNames, under, liftBy, instantiate, instantiateMany, openLocals
   , abstract, bind, pis, lams, at, require, found, around
   ) where
 
@@ -209,9 +209,11 @@ apps :: Expr -> [Expr] -> Expr
 apps = foldl' App
 
 spine :: Expr -> (Expr, [Expr])
-spine = go [] where
-  go args (App f a) = go (a : args) f
-  go args headExpr = (headExpr, args)
+spine = spineOnto []
+
+spineOnto :: [Expr] -> Expr -> (Expr, [Expr])
+spineOnto args (App f a) = spineOnto (a : args) f
+spineOnto args headExpr = (headExpr, args)
 ```
 
 置換が束縛を通過すると、置換対象の番号と、挿入する項の自由な番号が
