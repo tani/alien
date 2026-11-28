@@ -32,3 +32,24 @@ Arena の通常回帰は固定アーカイブのチェックサムを検証す�
 `leanexport` と `leanchecker` を使う。`perf` と `mathlib` は
 別枠のプロファイル。ダウンロードと輸出は `.clean-cache/` に置く。
 テスト結果が示す範囲は実行した入力に限られる。
+
+## Arena の計測
+
+`-farena` で LLVM バックエンドと GC の設定 `-H256m` を有効にする。
+GHC 9.10.3 で試した LLVM は 15.0.7。`opt`、`llc`、`clang` を
+`PATH` に置く。公式の Lean v4.35.0 と比較するときは、アーカイブが
+キャッシュされた状態で両方を同じ並列数で実行する。
+
+```sh
+cabal build exe:clean -O2 -farena
+clean_bin=$(cabal list-bin exe:clean -O2 -farena)
+for profile in arena perf; do
+  /usr/bin/time -p python3 test/corpus.py --clean "$clean_bin" --profile "$profile" --jobs 4
+  /usr/bin/time -p python3 test/corpus.py --official --profile "$profile" --jobs 4
+done
+```
+
+`arena` の170件と `perf` の23件の `real` をチェッカーごとに合計すると、
+ダウンロード可能な193件を通す実測時間が得られる。
+LLVM ツールのパスを明示する場合は、Cabal の `--ghc-options` で
+それぞれ `-pgmlo`、`-pgmlc`、`-pgmlas` を渡す。

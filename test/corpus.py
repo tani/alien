@@ -2,6 +2,7 @@
 """Run clean against the pinned Arena corpus or a pinned Lean release."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import io
 import json
@@ -151,24 +152,35 @@ def verdict(command, limit, env=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--clean", type=Path, required=True)
+    checkers = parser.add_mutually_exclusive_group(required=True)
+    checkers.add_argument("--clean", type=Path)
+    checkers.add_argument("--official", action="store_true",
+                          help="run the pinned Lean checker on the Arena corpus")
     parser.add_argument("--profile", choices=["arena", "perf", "lean", "mathlib"], default="arena")
     parser.add_argument("--timeout", type=float)
+    parser.add_argument("--jobs", type=int, default=1, help="number of cases to check concurrently")
     args = parser.parse_args()
-    clean = args.clean.resolve()
-    CACHE.mkdir(exist_ok=True)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     profile = args.profile
     differential = profile in ("lean", "mathlib")
+    if args.official and differential:
+        parser.error("--official requires the arena or perf profile")
+    CACHE.mkdir(exist_ok=True)
     timeout = args.timeout or (3600 if differential else 120)
-    if differential:
+    if differential or args.official:
         bins, env = lean_tools()
+        official = [bins / "leanchecker", "--from-export"]
+    command, check_env, name = ((official, env, "official") if args.official
+                                else ([args.clean.resolve()], None, "clean"))
+    if differential:
         cases = lean_files(bins, env, profile)
     else:
         cases = arena_files(profile)
-    counts = Counter()
-    for label, dest, expected in cases:
-        oracle, detail = verdict([bins / "leanchecker", "--from-export", dest], timeout, env) if differential else (expected, [])
-        status, diagnostic = verdict([clean, dest], timeout)
+    def verify(case):
+        label, dest, expected = case
+        oracle, detail = verdict([*official, dest], timeout, env) if differential else (expected, [])
+        status, diagnostic = verdict([*command, dest], timeout, check_env)
         if oracle != expected:
             result = "oracle failure"
         elif status == expected:
@@ -176,12 +188,26 @@ def main():
         else:
             result = {0: "false acceptance", 1: "false rejection", 2: "unsupported",
                       "timeout": "timeout"}.get(status, "process error")
-        counts[result] += 1
-        if result != "pass":
-            print(f"{label}: {result} (expected {expected}, clean {status}, oracle {oracle})",
-                  *(diagnostic + detail), sep="\n  ", flush=True)
-        elif differential:
-            print(f"{label}: pass", flush=True)
+        return label, result, expected, status, oracle, diagnostic + detail
+
+    def report(results):
+        counts = Counter()
+        for label, result, expected, status, oracle, detail in results:
+            counts[result] += 1
+            if result != "pass":
+                print(f"{label}: {result} (expected {expected}, {name} {status}, oracle {oracle})",
+                      *detail, sep="\n  ", flush=True)
+            elif differential:
+                print(f"{label}: pass", flush=True)
+        return counts
+
+    if args.jobs == 1:
+        counts = report(map(verify, cases))
+    else:
+        cases = sorted(cases, key=lambda case: case[0] not in {"Init", "Std"})
+        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            pending = [workers.submit(verify, case) for case in cases]
+            counts = report(job.result() for job in as_completed(pending))
     print(dict(sorted(counts.items())))
     return 0 if counts and counts["pass"] == counts.total() else 1
 

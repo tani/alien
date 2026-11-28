@@ -4,11 +4,18 @@ version: 0.1.0.0
 build-type: Simple
 extra-source-files: NOTICE, licenses/Apache-2.0.txt, README.md, test/corpus.py
 
+flag arena
+  description: Enable the benchmark build
+  default: False
+  manual: True
+
 common literate
   default-language: Haskell2010
   ghc-options: -Wall -pgmL markdown-unlit
   build-tool-depends: markdown-unlit:markdown-unlit ==0.6.0
   build-depends: base >=4.20 && <5
+  if flag(arena)
+    ghc-options: -O2 -fllvm
 
 library
   import: literate
@@ -22,6 +29,8 @@ executable clean
   main-is: Main.lhs
   hs-source-dirs: app
   build-depends: clean, bytestring
+  if flag(arena)
+    ghc-options: -rtsopts -with-rtsopts=-H256m
 
 test-suite kernel
   import: literate
