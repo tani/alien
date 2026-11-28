@@ -11,7 +11,7 @@
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-module Clean.Declaration (checkDeclarations) where
+module Clean.Declaration (checkDeclarations, checkDeclarationsWith) where
 
 import Clean.Kernel
 import Clean.Level
@@ -50,9 +50,12 @@ unique :: Ord a => [a] -> Bool
 unique xs = S.size (S.fromList xs) == length xs
 
 checkDeclarations :: [(Int, Decl, S.Set Name)] -> Result ()
-checkDeclarations ds =
+checkDeclarations = checkDeclarationsWith addDecl M.empty
+
+checkDeclarationsWith :: (s -> Decl -> Result s) -> s -> [(Int, Decl, S.Set Name)] -> Result ()
+checkDeclarationsWith add initial ds =
   require "duplicate declaration name" (unique names) *>
-  verify (stronglyConnComp graph) pending M.empty
+  verify (stronglyConnComp graph) pending initial
   where
     indexed = zip [0 :: Int ..] ds
     owners = M.fromList [(name h, key) | (key, (_, d, _)) <- indexed, h <- entries d]
@@ -66,7 +69,7 @@ checkDeclarations ds =
     verify (AcyclicSCC key : rest) remaining env =
       case IM.updateLookupWithKey (\_ _ -> Nothing) key remaining of
         (Just (line, d), next) ->
-          around ("line " ++ show line) (addDecl env d) >>= verify rest next
+          around ("line " ++ show line) (add env d) >>= verify rest next
         (Nothing, _) -> Left (Invalid "missing declaration in dependency graph")
 
 entry :: Header -> Kind -> (Name, (Header, Kind))

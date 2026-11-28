@@ -9,9 +9,9 @@ NDJSON の行が参照する番号は、名前・宇宙・項の三つの表で�
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-module Clean.Export (checkExport) where
+module Clean.Export (checkExport, checkExportWith) where
 
-import Clean.Declaration (checkDeclarations)
+import Clean.Declaration (checkDeclarations, checkDeclarationsWith)
 import Clean.Syntax
 import Control.Monad (foldM)
 import Data.Aeson (Object, Value(Array, String), FromJSON(parseJSON), eitherDecode, withObject, (.:))
@@ -184,12 +184,17 @@ singletonQuot h k = Quotients [(h,k)]
 
 ```haskell
 checkExport :: B.ByteString -> Result ()
-checkExport input = case BC.lines input of
+checkExport input = decodeExport input >>= checkDeclarations
+
+checkExportWith :: (s -> Decl -> Result s) -> s -> B.ByteString -> Result ()
+checkExportWith add initial input = decodeExport input >>= checkDeclarationsWith add initial
+
+decodeExport :: B.ByteString -> Result [(Int, Decl, S.Set Name)]
+decodeExport input = case BC.lines input of
   [] -> Left (Invalid "empty export")
   first : rest -> around "line 1" (parse first metadata) >>= \version ->
     if version /= ("3.1.0" :: T.Text) then Left (Unsupported ("export format " ++ T.unpack version))
-    else foldM add (initial, []) (zip [2..] rest) >>= \(_, ds) ->
-      checkDeclarations (groupQuotients (reverse ds))
+    else groupQuotients . reverse . snd <$> foldM add (initial, []) (zip [2..] rest)
   where
     initial = Tables (M.singleton 0 Anonymous) (M.singleton 0 Zero) M.empty
     metadata = record (\o -> o .: "meta" >>= record

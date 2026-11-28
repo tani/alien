@@ -56,3 +56,9 @@ Direct package dependencies
 BSD-3-Clause: base, containers, bytestring, aeson, QuickCheck.
 BSD-2-Clause: text.
 MIT: markdown-unlit (build tool, copyright 2012–2021 Simon Hengel).
+
+Isabelle2025-2
+https://isabelle.in.tum.de/website-Isabelle2025-2/
+The Isabelle/HOL port imports standard Isabelle theories for code generation,
+monadic notation, red-black trees, lexicographic order, and bit operations.
+The Isabelle distribution notice is in licenses/Isabelle.txt.
