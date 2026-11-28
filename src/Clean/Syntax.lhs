@@ -14,7 +14,7 @@ Lean の型と証明を同じ項として表す。束縛変数の番号は、出
 module Clean.Syntax
   ( Name(..), named, Level(..)
   , Expr(Bound, Local, Sort, Const, App, Lam, Pi, Let, Proj, NatLit, StrLit)
-  , loose, hasLocal, delayed, share, forget, atSource, SourceGraph, sourceGraph, shareSource
+  , loose, hasLocal, delayed, share, forget, sourceLocation, atSource, SourceGraph, sourceGraph, shareSource
   , Telescope, Result, Failure(..), Safety(..), QuotKind(..)
   , Header(..), Family(..), Constructor(..), Rule(..), Recursor(..), ReducibilityHint(..)
   , Decl(Axiom, Definition, DefinitionWithHint, Theorem, Opaque, Mutual, Quotients, Inductive)
@@ -124,13 +124,13 @@ share _ t = t
 forget :: Expr -> Expr
 forget t@(Expr _ _ erased _ _ _) = fromMaybe t erased
 
-source :: Expr -> Maybe (Natural,Int)
-source (Expr _ _ _ _ _ location) = location
+sourceLocation :: Expr -> Maybe (Natural,Int)
+sourceLocation (Expr _ _ _ _ _ location) = location
 
 atSource :: Natural -> Expr -> Expr
 atSource i t@(Expr n b d f v _) =
   Expr n b d f v (Just (i, min sourceLimit (1 + sum (map cost (children t)))))
-  where cost = maybe 1 snd . source
+  where cost = maybe 1 snd . sourceLocation
 
 children :: Expr -> [Expr]
 children (App f a) = [f,a]
@@ -148,11 +148,11 @@ newtype SourceGraph = SourceGraph (M.Map Natural Expr)
 
 sourceGraph :: Expr -> Maybe SourceGraph
 sourceGraph root
-  | Just (_, weight) <- source root, weight == sourceLimit =
+  | Just (_, weight) <- sourceLocation root, weight == sourceLimit =
       Just (SourceGraph (collect M.empty root))
   | otherwise = Nothing
   where
-    collect known e = case source e of
+    collect known e = case sourceLocation e of
       Just (i, _) | M.member i known -> known
                   | otherwise -> foldl' collect (M.insert i e known) (children e)
       Nothing -> foldl' collect known (children e)
@@ -163,7 +163,7 @@ shareSource (Just (SourceGraph nodes)) f = reuse
   where
     results = trie (\i -> f <$> M.lookup i nodes)
     reuse e
-      | Just (i, weight) <- source e, weight >= 8
+      | Just (i, weight) <- sourceLocation e, weight >= 8
       , Just result <- lookupTrie i results = result
       | otherwise = f e
 
