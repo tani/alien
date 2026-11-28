@@ -246,7 +246,7 @@ instantiate :: Expr -> Expr -> Expr
 instantiate arg = go 0 where
   lifted = iterate (liftBy 1) arg
   go d (Bound i)
-    | i == fromIntegral d = maybe arg id (at d lifted)
+    | i == fromIntegral d = fromMaybe arg (at d lifted)
     | i > fromIntegral d = Bound (i - 1)
   go d e | loose e <= fromIntegral d = e
          | otherwise = under go d e
@@ -260,10 +260,10 @@ instantiateMany values = go 0
     lifted = iterate (map (liftBy 1)) values
     go d e | loose e <= fromIntegral d = e
     go d (Bound i)
-      | i < fromIntegral d + count
-      , Just replacements <- at d lifted
-      , Just e <- at (fromIntegral (i - fromIntegral d)) replacements = e
+      | i < depth + count
+      , Just replacement <- at d lifted >>= at (fromIntegral (i - depth)) = replacement
       | otherwise = Bound (i - count)
+      where depth = fromIntegral d
     go d e = under go d e
 
 openLocals :: Maybe SourceGraph -> [Int] -> Expr -> Expr
