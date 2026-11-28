@@ -345,6 +345,9 @@ nativeNat reduce n xs
 
 `Bool.true` との比較は計算で証明を反映する場合にも使われるため、
 通常の弱頭簡約を先に試す。証明同士の比較はそれぞれの型を比べれば決まる。
+飽和したデータ構造の末尾のフィールドは、適用の外側で読める。
+両方が同じデータ型の異なる零引数コンストラクタなら、
+そのフィールドへの射影が異なるので、他のフィールドを調べずに済む。
 
 ```haskell
 isStructureCtor :: Env -> Name -> Bool
@@ -424,7 +427,7 @@ defEq env c a b = fromMaybe start (quick a b)
           (Nothing, Just (_, _, v))
             | Just u <- project t -> next u s
             | otherwise -> next t (core v)
-          (Nothing, Nothing) -> agrees || finish
+          (Nothing, Nothing) -> not (differentLastField t s) && (agrees || finish)
       where
         agrees = congruent t s
         fullLeft = whnfChanged env c t
@@ -449,6 +452,24 @@ defEq env c a b = fromMaybe start (quick a b)
             in Just (hint, erasesArgument definition args,
                 fromMaybe (apps definition args) (nativeNat (whnf env c) n args))
       _ -> Nothing
+    differentLastField t@(App _ (Const left _)) s@(App _ (Const right _))
+      | left /= right
+      , Just f <- nullaryFamily left, Just g <- nullaryFamily right
+      , f == g, dataFamily f
+      , (Const n _, as) <- spine t, (Const m _, bs) <- spine s, n == m
+      , Just (_, IsConstructor (Constructor _ parent _ np nf)) <- M.lookup n env
+      , nf > 0, length as == np + nf, length bs == np + nf
+      , isStructureCtor env n, dataFamily parent = True
+    differentLastField _ _ = False
+    nullaryFamily n = case M.lookup n env of
+      Just (_, IsConstructor (Constructor _ f _ 0 0)) -> Just f
+      _ -> Nothing
+    dataFamily n = case M.lookup n env of
+      Just (_, IsFamily (Family h _ _ _ _ _ _ _)) -> typeResult (typeOf h)
+      _ -> False
+    typeResult (Pi _ body) = typeResult body
+    typeResult (Sort u) = positive S.empty u
+    typeResult _ = False
     eq = defEq env c
     congruent t s | t == s = True
     congruent (Sort u) (Sort v) = levelEq u v

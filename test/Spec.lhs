@@ -123,6 +123,9 @@ examples =
   , ("same definition can ignore unequal arguments", ignoredArgument)
   , ("definitional equality follows a long chain of aliases", longAlias)
   , ("distinct natural literals compare directly", distinctLiterals)
+  , ("data constructors distinguish structure fields", not (sameRecord (Succ Zero) (Succ Zero)))
+  , ("proof constructors are irrelevant in data fields", sameRecord (Succ Zero) Zero)
+  , ("data fields are irrelevant in proofs", sameRecord Zero (Succ Zero))
   , ("proof field projection", project (Sort Zero) proofValue == Right field)
   , ("proof field projection at an equivalent universe",
       project (Sort (IMax (Succ Zero) Zero)) proofValue == Right field)
@@ -199,6 +202,29 @@ examples =
       let n = 10 ^ (100 :: Int)
           h = Header (named "test") [] (Sort Zero) Safe
       in not (defEq M.empty (context h) (NatLit n) (NatLit (n + 1)))
+    sameRecord recordLevel fieldLevel =
+      let record = named "Record"
+          make = named "Record.mk"
+          choice = named "Choice"
+          left = named "Choice.left"
+          right = named "Choice.right"
+          h = Header record [] (Sort recordLevel) Safe
+          familyEntry key universe ctors =
+            let ty = Header key [] (Sort universe) Safe
+            in (key, (ty, IsFamily (Family ty 0 0 [key] ctors 0 False False)))
+          ctorEntry key parent nf ty =
+            let ch = Header key [] ty Safe
+            in (key, (ch, IsConstructor (Constructor ch parent 0 0 nf)))
+          choiceType = Const choice []
+          env = M.fromList
+            [ familyEntry record recordLevel [make]
+            , familyEntry choice fieldLevel [left, right]
+            , ctorEntry make record 1 (Pi choiceType (Const record []))
+            , ctorEntry left choice 0 choiceType
+            , ctorEntry right choice 0 choiceType
+            ]
+          value n = App (Const make []) (Const n [])
+      in defEq env (context h) (value left) (value right)
     family = named "S"
     ctor = named "S.mk"
     witnessName = named "witness"
