@@ -34,6 +34,11 @@ https://github.com/tani/literate-lean/blob/main/SKILL.md
 Unlicense. Copyright (c) 2025–2026 Taniguchi Masaya. The writing conventions
 are adapted for Literate Haskell.
 
+tani/skills, skills/haskell/SKILL.md (blob 186c8b836745974209f69ecc406fe97da3123000)
+https://github.com/tani/skills/blob/main/skills/haskell/SKILL.md
+CC0-1.0. The local Haskell skill is consulted for lazy sharing and memory measurement.
+https://github.com/tani/skills/blob/main/LICENSE
+
 Direct package dependencies
 BSD-3-Clause: base, containers, bytestring, aeson, QuickCheck.
 BSD-2-Clause: text.
