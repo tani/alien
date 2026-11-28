@@ -317,6 +317,7 @@ nativeNat reduce n xs
 片側の展開を少しずつ進め、もう一方と途中で一致するかを調べる。
 同じ定数に到達した場合は引数を比較する。局所変数を含まない
 引数は、その引数だけを簡約して比較できる。
+外側の試行は左右それぞれの一歩簡約の列を共有し、必要な分だけ評価する。
 この試行で一致しなければ通常の弱頭簡約に移る。
 簡約で項が変わった場合に、構造をもう一度比較する。
 証明無関係性は両方の型が同じ命題であることに依存する。
@@ -350,39 +351,41 @@ defEq env c@(Context _ _ _ defs) a b
   | Lam t p <- a, Lam s q <- b = binder t p s q
   | Sort u <- a, Sort v <- b = levelEq u v
   | otherwise =
-      advanceTogether (24 :: Int) a b || congruent a b
-      || meets b a || meets a b || proofIrrelevant
-      || resolveApplication a b || resolveApplication b a
+      advanceTogether (24 :: Int) (a : leftSteps) (b : rightSteps) || congruent a b
+      || meets b leftSteps || meets a rightSteps || proofIrrelevant
+      || resolveApplication a b rightSteps || resolveApplication b a leftSteps
       || ((isJust x' || isJust y') && congruent x y)
       || eta x y || eta y x || structEta x y || structEta y x || unitEta
   where
     advanceTogether 0 _ _ = False
-    advanceTogether fuel t s = case shallowStep t of
-      Just u -> u == s || case shallowStep s of
-        Nothing -> next u s
-        Just v -> t == v || u == v || next u v
-      Nothing -> case shallowStep s of
-        Nothing -> False
-        Just v -> t == v || next t v
+    advanceTogether fuel left@(t : ts) right@(s : ss) = case ts of
+      u : _ -> u == s || case ss of
+        [] -> next ts right
+        v : _ -> t == v || u == v || next ts ss
+      [] -> case ss of
+        [] -> False
+        v : _ -> t == v || next left ss
       where next = advanceTogether (fuel - 1)
-    shallowStep = headStep Nothing env c
-    resolveApplication expected t = case spine expected of
+    advanceTogether _ _ _ = False
+    leftSteps = steps a
+    rightSteps = steps b
+    steps t = case headStep Nothing env c t of
+      Just u -> u : steps u
+      Nothing -> []
+    resolveApplication expected t ts = case spine expected of
       (f@(Const n _), _ : _)
         | fst (spine t) /= f, Just (_, Transparent _) <- M.lookup n env ->
-            advances (384 :: Int) (\u -> fst (spine u) == f && congruent u expected) t
+            advances 384 (\u -> fst (spine u) == f && congruent u expected) ts
       _ -> False
-    meets expected = advances (32 :: Int) reached
+    meets expected = advances 32 reached
       where
         reached t = t == expected || case (spine t, spine expected) of
           ((Const n us, as), (Const m vs, bs)) ->
             n == m && us == vs && length as == length bs && and (zipWith close as bs)
           _ -> False
-        close t s = t == s || advances (16 :: Int) (== s) t || advances (16 :: Int) (== t) s
+        close t s = t == s || advances 16 (== s) (steps t) || advances 16 (== t) (steps s)
           || (not (hasLocal t) && not (hasLocal s) && congruent (whnf env c t) (whnf env c s))
-    advances 0 _ _ = False
-    advances fuel accept t = case shallowStep t of
-      Just t' -> accept t' || advances (fuel - 1) accept t'
-      Nothing -> False
+    advances limit accept = any accept . take limit
     x' = whnfChanged env c a
     y' = whnfChanged env c b
     x = fromMaybe (forget a) x'
