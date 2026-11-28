@@ -113,6 +113,7 @@ runExport xs = checkExport (B.unlines
 examples :: [(String, Bool)]
 examples =
   [ ("capture avoidance", instantiate (Bound 0) (Lam (Sort Zero) (Bound 1)) == Lam (Sort Zero) (Bound 1))
+  , ("source numbers are scoped to an export", sourceEquality)
   , ("weak-head sharing stays within a context", scopedSharing)
   , ("weak-head progress through a projection", weakHeadProgress)
   , ("proof field projection", project (Sort Zero) proofValue == Right field)
@@ -134,6 +135,11 @@ examples =
   , ("malformed JSON", rejected ["{"])
   ]
   where
+    sourceEquality =
+      let shared = atSource 0 (Lam (Sort Zero) (Bound 0))
+      in shared == atSource 1 shared &&
+         shared == Lam (Sort Zero) (Bound 0) &&
+         shared /= atSource 0 (Lam (Sort Zero) (Sort Zero))
     scopedSharing =
       let nat = Const (named "Nat") []
           c = context (Header (named "test") [] nat Safe)

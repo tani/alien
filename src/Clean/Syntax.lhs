@@ -10,6 +10,7 @@ Lean の型と証明を同じ項として表す。束縛変数の番号は、出
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE DeriveFunctor #-}
+{-# LANGUAGE MagicHash #-}
 module Clean.Syntax
   ( Name(..), named, Level(..)
   , Expr(Bound, Local, Sort, Const, App, Lam, Pi, Let, Proj, NatLit, StrLit)
@@ -24,6 +25,7 @@ import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 import Numeric.Natural (Natural)
 
 data Name = Anonymous | Segment Name Text | Number Name Natural
@@ -50,6 +52,9 @@ data Form
   deriving (Eq, Show)
 
 instance Eq Expr where
+  -- 輸出項が同じ Form を共有していれば、その内部の走査を省ける。
+  Expr _ _ _ a _ (Just _) == Expr _ _ _ b _ (Just _)
+    | isTrue# (reallyUnsafePtrEquality# a b) = True
   Expr _ _ _ a _ _ == Expr _ _ _ b _ _ = a == b
 
 instance Show Expr where
