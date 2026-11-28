@@ -17,7 +17,7 @@ import Clean.Syntax
 import Data.Bits ((.&.), (.|.), xor, shiftL, shiftR)
 import Data.Char (ord)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Numeric.Natural (Natural)
@@ -345,22 +345,32 @@ nativeNat reduce n xs
 
 `Bool.true` との比較は計算で証明を反映する場合にも使われるため、
 通常の弱頭簡約を先に試す。証明同士の比較はそれぞれの型を比べれば決まる。
+再帰子の構造体簡約、η 展開、末尾のフィールドによる早期判定は、
+添字のない非再帰型でコンストラクタが一つの場合に使う。
 飽和したデータ構造の末尾のフィールドは、適用の外側で読める。
 両方が同じデータ型の異なる零引数コンストラクタなら、
 そのフィールドへの射影が異なるので、他のフィールドを調べずに済む。
 
 ```haskell
+structureFamily :: Env -> Name -> Maybe (Header, Int, Name)
+structureFamily env f
+  | Just (_, IsFamily (Family h np 0 _ [ctor] _ False _)) <- M.lookup f env =
+      Just (h, np, ctor)
+  | otherwise = Nothing
+
+structureCtor :: Env -> Name -> Maybe (Header, Constructor)
+structureCtor env n
+  | Just (_, IsConstructor ctor@(Constructor _ f _ _ _)) <- M.lookup n env
+  , Just (header, _, _) <- structureFamily env f = Just (header, ctor)
+  | otherwise = Nothing
+
 isStructureCtor :: Env -> Name -> Bool
-isStructureCtor env n = case M.lookup n env of
-  Just (_, IsConstructor (Constructor _ f _ _ _)) -> case M.lookup f env of
-    Just (_, IsFamily (Family _ _ 0 _ [_] _ False _)) -> True
-    _ -> False
-  _ -> False
+isStructureCtor env = isJust . structureCtor env
 
 structure :: Env -> Context -> Expr -> Expr -> Maybe (Name,[Expr],[Expr])
 structure env c ty term = case spine (whnf env c ty) of
   (Const f _, ps)
-    | Just (_, IsFamily (Family _ np 0 _ [ctor] _ False _)) <- M.lookup f env
+    | Just (_, np, ctor) <- structureFamily env f
     , Just (_, IsConstructor (Constructor _ parent _ _ nf)) <- M.lookup ctor env
     , parent == f, length ps == np ->
       Just (ctor,ps,[Proj f (fromIntegral i) term | i <- [0..nf-1]])
@@ -457,9 +467,9 @@ defEq env c a b = fromMaybe start (quick a b)
       , Just f <- nullaryFamily left, Just g <- nullaryFamily right
       , f == g, dataFamily f
       , (Const n _, as) <- spine t, (Const m _, bs) <- spine s, n == m
-      , Just (_, IsConstructor (Constructor _ parent _ np nf)) <- M.lookup n env
+      , Just (header, Constructor _ _ _ np nf) <- structureCtor env n
       , nf > 0, length as == np + nf, length bs == np + nf
-      , isStructureCtor env n, dataFamily parent = True
+      , typeResult (typeOf header) = True
     differentLastField _ _ = False
     nullaryFamily n = case M.lookup n env of
       Just (_, IsConstructor (Constructor _ f _ 0 0)) -> Just f
@@ -514,8 +524,7 @@ defEq env c a b = fromMaybe start (quick a b)
       _ -> False
     structEta t s = case constructorView t of
       (Const n _, args)
-        | Just (_, IsConstructor (Constructor _ f _ np nf)) <- M.lookup n env
-        , Just (_, IsFamily (Family _ _ 0 _ [_] _ False _)) <- M.lookup f env
+        | Just (_, Constructor _ f _ np nf) <- structureCtor env n
         , length args == np + nf
         , Right ty <- inferWith False env c s, Right ty' <- inferWith False env c t
         , eq ty ty' ->
