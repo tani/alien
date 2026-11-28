@@ -117,8 +117,8 @@ parseDeclaration (Tables ns _ es) key val = case (key, val) of
     header flag o = Header <$> ordinary (ref n o "name") <*> ordinary (refs n o "levelParams")
       <*> expr o "type" <*> ordinary (flag o)
     unsafeFlag o = (\b -> if b then Unsafe else Safe) <$> o .: "isUnsafe"
-    defn o = ordinary (o .: "hints" >>= hints) *>
-      (Definition <$> header (\x -> x .: "safety" >>= defSafety) o <*> expr o "value")
+    defn o = DefinitionWithHint <$> header (\x -> x .: "safety" >>= defSafety) o
+      <*> ordinary (o .: "hints" >>= hints) <*> expr o "value"
     family o = Family <$> header unsafeFlag o <*> ordinary (size o "numParams")
       <*> ordinary (size o "numIndices") <*> ordinary (refs n o "all") <*> ordinary (refs n o "ctors")
       <*> ordinary (size o "numNested") <*> ordinary (o .: "isRec") <*> ordinary (o .: "isReflexive")
@@ -163,10 +163,10 @@ defSafety "unsafe" = pure Unsafe
 defSafety "partial" = pure Partial
 defSafety _ = fail "unknown safety level"
 
-hints :: Value -> Parser ()
-hints (String "opaque") = pure ()
-hints (String "abbrev") = pure ()
-hints v = record (\o -> () <$ size o "regular") v
+hints :: Value -> Parser ReducibilityHint
+hints (String "opaque") = pure OpaqueHint
+hints (String "abbrev") = pure Abbrev
+hints v = record (\o -> Regular . fromIntegral <$> size o "regular") v
 
 quotKind :: T.Text -> Parser QuotKind
 quotKind "type" = pure QType

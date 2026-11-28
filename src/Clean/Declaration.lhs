@@ -27,7 +27,7 @@ import qualified Data.Text as T
 entries :: Decl -> [Header]
 entries decl = case decl of
   Axiom h -> [h]
-  Definition h _ -> [h]
+  DefinitionWithHint h _ _ -> [h]
   Theorem h _ -> [h]
   Opaque h _ -> [h]
   Mutual ds -> concatMap entries ds
@@ -96,11 +96,11 @@ addDecl env d = case d of
      bodyOK env h value)
   Opaque h value -> single h Sealed
     (headerSort env h *> bodyOK env h { safety = Safe } value)
-  Definition h value -> single h kind
+  DefinitionWithHint h hint value -> single h kind
     (headerSort env checkedHeader *> bodyOK checking checkedHeader value)
     where
       checkedHeader = h { safety = if safety h == Unsafe then Unsafe else Safe }
-      kind = if safety h /= Safe then Sealed else Transparent (levelInstances h value)
+      kind = if safety h /= Safe then Sealed else Transparent hint (levelInstances h value)
       checking = if safety h == Unsafe then insert env [entry h Sealed] else env
   Mutual ds -> case traverse definition ds of
     Just pairs@((first, _) : _) ->
@@ -115,7 +115,7 @@ addDecl env d = case d of
   Inductive fs cs rs -> addInductive env fs cs rs
   where
     single h k valid = insert env [entry h k] <$ around (show (name h)) valid
-    definition (Definition h v) = Just (h, v)
+    definition (DefinitionWithHint h _ v) = Just (h, v)
     definition _ = Nothing
 ```
 

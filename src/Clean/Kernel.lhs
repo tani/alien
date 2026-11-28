@@ -4,8 +4,9 @@
 
 大域環境には検査済みの宣言を置く。局所文脈を一つ広げるときは、
 束縛の番号と新しい局所変数の対応を記録し、必要になった項を開く。
-let の値も局所文脈に記録する。期待型が Π 型なら、λ 式の本体を
-その余域で直接検査する。let の本体は局所文脈を広げて直接検査する。
+宣言の先頭の λ 式と、余域が束縛に依存する λ 式は、期待型に沿って
+本体を検査する。単純な関数を引数として使う場合は、型を合成して
+局所文脈ごとに共有する。let の本体は値を記録した局所文脈で検査する。
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
@@ -16,7 +17,7 @@ import Clean.Syntax
 import Data.Bits ((.&.), (.|.), xor, shiftL, shiftR)
 import Data.Char (ord)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Numeric.Natural (Natural)
@@ -70,7 +71,7 @@ typing verify env c0 root = scope [] c0
     graph = if verify then sourceGraph root else Nothing
     allowsLevel = inScope c0
 
-    scope vars c@(Context mode _ locals _) = (inferNode, judge)
+    scope vars c@(Context mode _ locals _) = (inferNode, checkAgainst)
       where
         inferNode = shareSource graph inferExpr
         inferExpr expr = case expr of
@@ -108,10 +109,13 @@ typing verify env c0 root = scope [] c0
         i = fresh c
         varCount = fromIntegral (length vars)
         opened = openLocals graph vars
-        judge (Lam a b) (Pi t p) =
-          let dom = opened a in
-          (() <$ sort c inferNode a) *> require "type mismatch" (defEq env c dom t) *>
-          snd (scope (i:vars) (extend c dom)) b (instantiate (Local i) p)
+        checkAgainst (Lam a b) (Pi t p) =
+          let dom = opened a
+          in (() <$ sort c inferNode a) *> require "type mismatch" (defEq env c dom t) *>
+             snd (scope (i:vars) (extend c dom)) b (instantiate (Local i) p)
+        checkAgainst argument expected = judge argument expected
+        judge abstraction@(Lam _ _) expected@(Pi _ body)
+          | loose body > 0 = checkAgainst abstraction expected
         judge (Let a v b) expected =
           let dom = opened a in
           (() <$ sort c inferNode a) *> judge v dom *>
@@ -198,46 +202,56 @@ whnf :: Env -> Context -> Expr -> Expr
 whnf env c e = fromMaybe (forget e) (whnfChanged env c e)
 
 whnfChanged :: Env -> Context -> Expr -> Maybe Expr
-whnfChanged env c = fmap forget . advance . forget
-  where
-    advance t = fromMaybe (compute t) (delayed t)
-    reduce t = fromMaybe t (advance t)
-    compute t = reduce <$> headStep (Just (advance, share compute)) env c t
+whnfChanged = normalize Full
 
-headStep :: Maybe (Expr -> Maybe Expr, Expr -> Expr) -> Env -> Context -> Expr -> Maybe Expr
-headStep evaluation env c@(Context _ _ _ defs) expr = case spine expr of
+data Reduction = Shallow | Core | Projections | Full deriving Eq
+
+normalize :: Reduction -> Env -> Context -> Expr -> Maybe Expr
+normalize mode env c = fmap forget . advance . forget
+  where
+    advance t
+      | mode == Full = fromMaybe (compute t) (delayed t)
+      | otherwise = compute t
+    suspend = if mode == Full then share compute else id
+    compute t = (\u -> fromMaybe u (advance u)) <$> headStep mode (advance, suspend) env c t
+
+headStep :: Reduction -> (Expr -> Maybe Expr, Expr -> Expr) -> Env -> Context -> Expr -> Maybe Expr
+headStep mode (advance, suspend) env c@(Context _ _ _ defs) expr = case spine expr of
   (Local i, as) -> (\v -> apps v as) <$> lookup i defs
-  (Lam _ body, a : as)
-    | deep -> Just (beta [suspend a] body as)
-    | otherwise -> Just (apps (instantiate a body) as)
+  (Lam _ body, a : as) -> Just (beta [suspend a] body as)
   (Let _ v body, as) -> Just (apps (instantiate (suspend v) body) as)
   (Proj n i target, as) ->
-    let target' = advance target in case view (fromMaybe target target') of
+    let target' = if mode == Projections then whnfChanged env c target else advance target
+    in case view (fromMaybe target target') of
       (Const cn _, xs)
         | Just (_, IsConstructor (Constructor _ parent _ np _)) <- M.lookup cn env
         , parent == n, i < fromIntegral (length xs)
         , Just x <- at (np + fromIntegral i) xs -> Just (apps x as)
-      _ | deep -> (\v -> apps (Proj n i v) as) <$> target'
-        | otherwise -> (\t -> apps (Proj n i t) as) <$> shallow target
+      _ -> (\v -> apps (Proj n i v) as) <$> target'
   (Const n us, as) -> M.lookup n env >>= \(_, kind) -> step n kind us as
   _ -> Nothing
   where
     beta values (Lam _ body) (a : as) = beta (suspend a : values) body as
     beta values body as = apps (instantiateMany values body) as
-    deep = isJust evaluation
-    (advance, suspend) = fromMaybe (const Nothing, id) evaluation
+    full = mode == Full
+    shallow = mode == Shallow
     reduce t = fromMaybe t (advance t)
-    shallow t = if deep then Nothing else headStep Nothing env c t
-    view lit@(StrLit _) | deep = spine (reduce (uncurry apps (constructorView lit)))
+    majorForm
+      | shallow = id
+      | full = reduce
+      | otherwise = whnf env c
+    view lit@(StrLit _) | full = spine (reduce (uncurry apps (constructorView lit)))
     view e = constructorView e
     step n kind us as = case kind of
-      Transparent body -> case if deep then nativeNat reduce n as else Nothing of
-        Just result -> Just result
-        Nothing -> Just (apps (body us) as)
+      Transparent _ body
+        | shallow -> Just (apps (body us) as)
+        | full -> case nativeNat reduce n as of
+            Just result -> Just result
+            Nothing -> Just (apps (body us) as)
       IsRecursor (Recursor _ families np ni nm nb k rules) ->
         let prefix = np + nm + nb in case splitAt (prefix + ni) as of
           (xs, major : rest) ->
-            let (headExpr, fields) = view (reduce major)
+            let (headExpr, fields) = view (majorForm major)
                 ruleFor cn = case [r | r@(Rule rn _ _) <- rules, rn == cn] of
                   [Rule _ nf rhs] | length fields >= nf ->
                     Just (apps (rhs us)
@@ -245,7 +259,8 @@ headStep evaluation env c@(Context _ _ _ defs) expr = case spine expr of
                   _ -> Nothing
             in case headExpr of
               Const cn _ | Just result <- ruleFor cn -> Just result
-              _ | not deep -> (\t -> apps (Const n us) (xs ++ (t : rest))) <$> shallow major
+              _ | shallow ->
+                  (\target -> apps (Const n us) (xs ++ (target : rest))) <$> advance major
               _ | [Rule expected nf rhs] <- rules
                 , isStructureCtor env expected
                 , Right ty <- inferWith False env c major
@@ -255,20 +270,20 @@ headStep evaluation env c@(Context _ _ _ defs) expr = case spine expr of
                   Just (apps (rhs us) (take prefix xs ++ fs ++ rest))
               _ | k, [Rule cn 0 rhs] <- rules
                 , Right ty <- inferWith False env c major
-                , (Const fam u, args) <- spine (reduce ty)
+                , (Const fam u, args) <- spine (majorForm ty)
                 , fam `elem` families
                 , Right ctorTy <- inferWith False env c (apps (Const cn u) (take np args))
                 , defEq env c ty ctorTy ->
                   Just (apps (rhs us) (take prefix xs ++ rest))
               _ -> Nothing
           _ -> Nothing
-      IsConstructor _ | deep, n == named "Nat.succ", [x] <- as -> NatLit . (+1) <$> numeral (reduce x)
+      IsConstructor _ | full, n == named "Nat.succ", [x] <- as -> NatLit . (+1) <$> numeral (reduce x)
       IsQuot QLift -> quotient 5 3 as
       IsQuot QInd -> quotient 4 3 as
       _ -> Nothing
     quotient major fn as = case splitAt major as of
       (xs, target : rest)
-        | (Const n _, [_, _, a]) <- spine (reduce target)
+        | (Const n _, [_, _, a]) <- spine (majorForm target)
         , n == named "Quot.mk", Just f <- at fn xs -> Just (apps (App f a) rest)
       _ -> Nothing
 
@@ -312,18 +327,18 @@ nativeNat reduce n xs
       | otherwise = Just (NatLit 0)
 ```
 
-変換は、頭部が同じ項の引数から比較する。形だけで決まらなければ
-頭が違う場合でも、短い展開で同じ項に到達することがある。まず
-片側の展開を少しずつ進め、もう一方と途中で一致するかを調べる。
-同じ定数に到達した場合は引数を比較する。局所変数を含まない
-引数は、その引数だけを簡約して比較できる。
-外側の試行は左右それぞれの一歩簡約の列を共有し、必要な分だけ評価する。
-この試行で一致しなければ通常の弱頭簡約に移る。
-簡約で項が変わった場合に、構造をもう一度比較する。
-証明無関係性は両方の型が同じ命題であることに依存する。
-片側を簡約する途中で相手と同じ定義の適用に到達したら、
-その引数を比較する。この照合は途中の項を残さずに進む。
-両側を一歩ずつ進める照合では、片側だけが変わったときの比較は一度で足りる。
+変換は、頭部の定義の展開を保留して簡約する。同じ通常定義の適用は、
+引数を先頭から比較し、一致すれば本体を調べずに済む。本体が引数を使わないと分かる
+場合は適用を先に簡約する。展開するときは、ヒントが優先する
+側を一段進めて比較を繰り返す。優先度が同じなら両側を進める。
+射影と定義の適用を比べるときは、射影の対象を簡約して該当する
+フィールドを取り出す。取り出した定義の展開順は次の比較で決める。フィールドを返す同じ射影の
+適用同士では、片側を保ったまま他方を浅く簡約し、同じ形に届くかを先に見る。
+自然数の再帰に達したら通常の変換に移る。再帰子の主要引数は通常の弱頭簡約で評価する。展開できる定義がなくなれば、
+残った頭部を比べ、必要に応じて通常の弱頭簡約や η 規則を試す。
+
+`Bool.true` との比較は計算で証明を反映する場合にも使われるため、
+通常の弱頭簡約を先に試す。証明同士の比較はそれぞれの型を比べれば決まる。
 
 ```haskell
 isStructureCtor :: Env -> Name -> Bool
@@ -343,53 +358,91 @@ structure env c ty term = case spine (whnf env c ty) of
   _ -> Nothing
 
 defEq :: Env -> Context -> Expr -> Expr -> Bool
-defEq env c@(Context _ _ _ defs) a b
-  | a == b = True
-  | Local i <- a, Just t <- lookup i defs = eq t b
-  | Local i <- b, Just t <- lookup i defs = eq a t
-  | Pi t p <- a, Pi s q <- b = binder t p s q
-  | Lam t p <- a, Lam s q <- b = binder t p s q
-  | Sort u <- a, Sort v <- b = levelEq u v
-  | otherwise =
-      advanceTogether (24 :: Int) (a : leftSteps) (b : rightSteps) || congruent a b
-      || meets b leftSteps || meets a rightSteps || proofIrrelevant
-      || resolveApplication a b rightSteps || resolveApplication b a leftSteps
-      || ((isJust x' || isJust y') && congruent x y)
-      || eta x y || eta y x || structEta x y || structEta y x || unitEta
+defEq env c a b = fromMaybe start (quick a b)
   where
-    advanceTogether 0 _ _ = False
-    advanceTogether fuel left@(t : ts) right@(s : ss) = case ts of
-      u : _ -> u == s || case ss of
-        [] -> next ts right
-        v : _ -> t == v || u == v || next ts ss
-      [] -> case ss of
-        [] -> False
-        v : _ -> t == v || next left ss
-      where next = advanceTogether (fuel - 1)
-    advanceTogether _ _ _ = False
-    leftSteps = steps a
-    rightSteps = steps b
-    steps t = case headStep Nothing env c t of
-      Just u -> u : steps u
-      Nothing -> []
-    resolveApplication expected t ts = case spine expected of
-      (f@(Const n _), _ : _)
-        | fst (spine t) /= f, Just (_, Transparent _) <- M.lookup n env ->
-            advances 384 (\u -> fst (spine u) == f && congruent u expected) ts
+    quick t s | t == s = Just True
+    quick (Pi t p) (Pi s q) = Just (binder t p s q)
+    quick (Lam t p) (Lam s q) = Just (binder t p s q)
+    quick (Sort u) (Sort v) = Just (levelEq u v)
+    quick (NatLit _) (NatLit _) = Just False
+    quick (StrLit _) (StrLit _) = Just False
+    quick _ _ = Nothing
+
+    start = matchesProjection a b || fromMaybe (initial x y) (quick x y)
+    matchesProjection t s = case (spine t, spine s) of
+      ((Const n us, args), (Const m _, _))
+        | n == m, Just (_, Transparent _ body) <- M.lookup n env, accessor (body us) args ->
+            or (interleave (map (reaches s) (headPath t)) (map (reaches t) (headPath s)))
       _ -> False
-    meets expected = advances 32 reached
+    accessor (Lam _ body) (_ : args) = accessor body args
+    accessor (Proj _ _ _) [] = True
+    accessor _ _ = False
+    interleave [] ys = ys
+    interleave (x1 : xs) ys = x1 : interleave ys xs
+    reaches expected t = t == expected || case (spine t, spine expected) of
+      ((Const n us, as), (Const m vs, bs)) ->
+        n == m && us == vs && length as == length bs && and (zipWith near as bs)
+      _ -> False
+    near t s = t == s || any (== s) (headPath t) || any (== t) (headPath s)
+      || not (hasLocal t || hasLocal s) && congruent (whnf env c t) (whnf env c s)
+    shallow = headStep Shallow (shallow, id) env c
+    headPath t
+      | naturalRecursion t = []
+      | Just u <- shallow t = u : headPath u
+      | otherwise = []
+    naturalRecursion t = case spine t of
+      (Proj _ _ target, _) -> naturalRecursion target
+      (Const n _, args)
+        | Just (_, IsRecursor (Recursor _ families np ni nm nb _ _)) <- M.lookup n env
+        , Just major <- at (np + ni + nm + nb) args ->
+            named "Nat" `elem` families || naturalRecursion major
+      _ -> False
+    x = core a
+    y = core b
+    initial t s = fromMaybe (compareHeads t s) (proofEquality t s)
+    core t = fromMaybe t (normalize Core env c t)
+    next t s = fromMaybe (compareHeads t s) (quick t s)
+    compareHeads t s
+      | t == boolTrue, Just v <- fullRight = next t v
+      | s == boolTrue, Just u <- fullLeft = next u s
+      | otherwise = case (delta t, delta s) of
+          (Just (h, erases, u), Just (k, _, v)) -> case compare h k of
+            GT -> next (core u) s
+            LT -> next t (core v)
+            EQ
+              | Regular _ <- h, not erases, congruent t s -> True
+              | otherwise -> next (core u) (core v)
+          (Just (_, _, u), Nothing)
+            | Just v <- project s -> next t v
+            | otherwise -> next (core u) s
+          (Nothing, Just (_, _, v))
+            | Just u <- project t -> next u s
+            | otherwise -> next t (core v)
+          (Nothing, Nothing) -> agrees || finish
       where
-        reached t = t == expected || case (spine t, spine expected) of
-          ((Const n us, as), (Const m vs, bs)) ->
-            n == m && us == vs && length as == length bs && and (zipWith close as bs)
-          _ -> False
-        close t s = t == s || advances 16 (== s) (steps t) || advances 16 (== t) (steps s)
-          || (not (hasLocal t) && not (hasLocal s) && congruent (whnf env c t) (whnf env c s))
-    advances limit accept = any accept . take limit
-    x' = whnfChanged env c a
-    y' = whnfChanged env c b
-    x = fromMaybe (forget a) x'
-    y = fromMaybe (forget b) y'
+        agrees = congruent t s
+        fullLeft = whnfChanged env c t
+        fullRight = whnfChanged env c s
+        finish
+          | Just u <- project t = next u s
+          | Just v <- project s = next t v
+          | Just u <- fullLeft = next u s
+          | Just v <- fullRight = next t v
+          | otherwise = stringEq t s || stringEq s t ||
+              eta t s || eta s t || structEta t s || structEta s t || unitEta
+    boolTrue = constant "Bool.true"
+    project t = case fst (spine t) of
+      Proj {} -> normalize Projections env c t
+      _ -> Nothing
+    erasesArgument (Lam _ body) (_ : _) = loose body == 0
+    erasesArgument _ _ = False
+    delta t = case spine t of
+      (Const n us, args)
+        | Just (_, Transparent hint body) <- M.lookup n env ->
+            let definition = body us
+            in Just (hint, erasesArgument definition args,
+                fromMaybe (apps definition args) (nativeNat (whnf env c) n args))
+      _ -> Nothing
     eq = defEq env c
     congruent t s | t == s = True
     congruent (Sort u) (Sort v) = levelEq u v
@@ -399,16 +452,17 @@ defEq env c@(Context _ _ _ defs) a b
       let (f,args) = spine t
           (g,bs) = spine s
       in length args == length bs && congruent f g && and (zipWith eq args bs)
-    congruent (Pi t p) (Pi s q) = binder t p s q
-    congruent (Lam t p) (Lam s q) = binder t p s q
     congruent (Proj n i t) (Proj m j s) = n == m && i == j && eq t s
+    congruent (NatLit _) (NatLit _) = False
     congruent (NatLit n) t = literal (NatLit n) t
     congruent t (NatLit n) = literal (NatLit n) t
     congruent (StrLit _) (StrLit _) = False
-    congruent lit@(StrLit _) t = literal lit t || eq (expandString lit) t
-    congruent t lit@(StrLit _) = literal lit t || eq t (expandString lit)
+    congruent lit@(StrLit _) t = literal lit t
+    congruent t lit@(StrLit _) = literal lit t
     congruent _ _ = False
-    expandString s = uncurry apps (constructorView s)
+    stringEq (StrLit _) (StrLit _) = False
+    stringEq lit@(StrLit _) t = eq (uncurry apps (constructorView lit)) t
+    stringEq _ _ = False
     literal lit t =
       let (f, args) = constructorView lit
           (g, bs) = spine t
@@ -416,6 +470,7 @@ defEq env c@(Context _ _ _ defs) a b
     binder t p s q =
       eq t s && defEq env (extend c t) (instantiate local p) (instantiate local q)
     local = Local (fresh c)
+    eta (Lam _ _) (Lam _ _) = False
     eta (Lam t p) term = case inferWith False env c term of
       Right ty | Pi s _ <- whnf env c ty, eq t s ->
         defEq env (extend c t) (instantiate local p) (App term local)
@@ -423,17 +478,20 @@ defEq env c@(Context _ _ _ defs) a b
     eta _ _ = False
     typeA = inferWith False env c a
     typeB = inferWith False env c b
-    proofIrrelevant = case typeA of
-      Right ta | Right u <- sortOfWith False env c ta, isZero u, Right tb <- typeB -> eq ta tb
-      _ -> False
+    proofEquality t s = case inferWith False env c t of
+      Right ta | Right u <- sortOfWith False env c ta, isZero u
+        , Right tb <- inferWith False env c s -> Just (eq ta tb)
+      _ -> Nothing
     unitEta = case typeA of
       Right ta | Just (_,_,[]) <- structure env c ta a, Right tb <- typeB -> eq ta tb
       _ -> False
-    structEta t s = case (constructorView t, inferWith False env c s) of
-      ((Const n _, args), Right ty)
+    structEta t s = case constructorView t of
+      (Const n _, args)
         | Just (_, IsConstructor (Constructor _ f _ np nf)) <- M.lookup n env
         , Just (_, IsFamily (Family _ _ 0 _ [_] _ False _)) <- M.lookup f env
-        , length args == np + nf, Right ty' <- inferWith False env c t, eq ty ty' ->
+        , length args == np + nf
+        , Right ty <- inferWith False env c s, Right ty' <- inferWith False env c t
+        , eq ty ty' ->
           and [eq w (Proj f i s) | (i, w) <- zip [0..] (drop np args)]
       _ -> False
 ```

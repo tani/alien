@@ -126,6 +126,7 @@ def lean_files(bin_dir, env, profile):
          "Std.Tactic.BVDecide.BVExpr.bitblast.blastAdd.go_denote_eq._unary"]),
         ("bvdecide-blastUdiv-remainder", ["Std", "--",
          "Std.Tactic.BVDecide.BVExpr.bitblast.blastUdiv.denote_blastDivSubtractShift_r"]),
+        ("bvdecide-cache-insert", ["Std", "--", "Std.Tactic.BVDecide.BVExpr.Cache.Inv_insert"]),
         ("utf8DecodeChar-assemble4-proof3", ["Init", "--", utf8]),
         ("char-succ-ordinal", ["Init", "--", char_succ]),
         ("char-ofOrdinal-ordinal", ["Init", "--", char_ordinal]),

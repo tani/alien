@@ -7,19 +7,23 @@ Amazon.com, Inc. or its affiliates, and Lean FRO, LLC.
 The kernel rules and representation are based on
 src/kernel/{declaration,environment,expr,inductive,level,quot,type_checker}.cpp,
 src/kernel/{declaration,inductive}.h, src/util/name.cpp, src/Init/Meta/Defs.lean and
-src/Lean/Expr.lean. The export
-and replay contract follows src/LeanExport/Parse.lean and src/Lean/Replay.lean.
+src/Lean/Expr.lean. The conversion strategy follows lazy delta reduction in
+src/kernel/type_checker.cpp and reducibility hints in src/kernel/declaration.cpp
+and src/Lean/Declaration.lean.
+The export and replay contract follows src/LeanExport/Parse.lean and src/Lean/Replay.lean.
 The standard-library diagnostics consult src/Init/Prelude.lean,
 src/Init/Omega/LinearCombo.lean, src/Init/Data/BitVec/Bitblast.lean,
-src/Init/Data/Int/{Basic,Linear}.lean, src/Init/Data/Nat/Basic.lean, src/Init/Data/Rat/Lemmas.lean,
+src/Init/Data/Int/{Basic,Linear,OfNat}.lean, src/Init/Data/Nat/Basic.lean,
+src/Init/Data/Rat/{Basic,Lemmas}.lean,
 src/Init/Data/Nat/Gcd.lean, src/Init/Data/Char/Ordinal.lean,
 src/Init/Data/Array/{Basic,Extract}.lean,
 src/Init/Data/String/{Basic,Decode}.lean, src/Init/Data/ByteArray/Basic.lean,
 src/Init/WFExtrinsicFix.lean,
 src/Std/Http/{Data/Headers/Name,Internal/Char,Internal/String}.lean,
 src/Std/Sat/AIG/{Basic,RefVec}.lean,
-src/Std/Tactic/BVDecide/Bitblast/BVExpr/Circuit/Impl/Operations/Udiv.lean and
-src/Std/Tactic/BVDecide/Bitblast/BVExpr/Circuit/Lemmas/Operations/{Add,Udiv}.lean.
+src/Std/Tactic/BVDecide/Bitblast/BVExpr/Circuit/Impl/Operations/{Add,Udiv}.lean,
+src/Std/Tactic/BVDecide/Bitblast/BVExpr/Circuit/Lemmas/Operations/{Add,Udiv}.lean
+and src/Std/Tactic/BVDecide/Bitblast/BVExpr/Circuit/Lemmas/Expr.lean.
 
 eink0rn, ca5c1d24691011daba4c064f989f18d2d16cabd1
 https://github.com/Timeroot/eink0rn/tree/ca5c1d24691011daba4c064f989f18d2d16cabd1

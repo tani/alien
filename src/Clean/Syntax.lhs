@@ -16,7 +16,9 @@ module Clean.Syntax
   , Expr(Bound, Local, Sort, Const, App, Lam, Pi, Let, Proj, NatLit, StrLit)
   , loose, hasLocal, delayed, share, forget, atSource, SourceGraph, sourceGraph, shareSource
   , Telescope, Result, Failure(..), Safety(..), QuotKind(..)
-  , Header(..), Family(..), Constructor(..), Rule(..), Recursor(..), Decl(..), Kind(..)
+  , Header(..), Family(..), Constructor(..), Rule(..), Recursor(..), ReducibilityHint(..)
+  , Decl(Axiom, Definition, DefinitionWithHint, Theorem, Opaque, Mutual, Quotients, Inductive)
+  , Kind(..)
   , apps, spine, children, stringLiteralNames, under, liftBy, instantiate, instantiateMany, openLocals
   , abstract, bind, pis, lams, at, require, found, around
   ) where
@@ -183,14 +185,24 @@ data Rule a = Rule Name Int a deriving (Eq, Show, Functor)
 data Recursor a = Recursor Header [Name] Int Int Int Int Bool [Rule a]
   deriving (Eq, Show, Functor)
 
+-- 展開の優先度が高いヒントほど大きい。
+data ReducibilityHint = OpaqueHint | Regular Natural | Abbrev
+  deriving (Eq, Ord, Show)
+
 data Decl
-  = Axiom Header | Definition Header Expr | Theorem Header Expr
+  = Axiom Header | DefinitionWithHint Header ReducibilityHint Expr | Theorem Header Expr
   | Opaque Header Expr | Mutual [Decl] | Quotients [(Header, QuotKind)]
   | Inductive [Family] [Constructor] [Recursor Expr]
   deriving (Eq, Show)
 
+pattern Definition :: Header -> Expr -> Decl
+pattern Definition h value <- DefinitionWithHint h _ value where
+  Definition h value = DefinitionWithHint h OpaqueHint value
+
+{-# COMPLETE Axiom, Definition, Theorem, Opaque, Mutual, Quotients, Inductive #-}
+
 data Kind
-  = Postulate | Transparent ([Level] -> Expr) | Sealed | IsFamily Family
+  = Postulate | Transparent ReducibilityHint ([Level] -> Expr) | Sealed | IsFamily Family
   | IsConstructor Constructor | IsRecursor (Recursor ([Level] -> Expr)) | IsQuot QuotKind
 
 apps :: Expr -> [Expr] -> Expr

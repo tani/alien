@@ -9,8 +9,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
-import Clean.Export (checkExport)
-import Clean.Kernel (context, extendLet, infer, whnf, whnfChanged)
+import Clean.Export (checkExport, checkExportWith)
+import Clean.Kernel (context, defEq, extendLet, infer, whnf, whnfChanged)
 import Clean.Level
 import Clean.Syntax
 import qualified Data.ByteString.Lazy.Char8 as B
@@ -107,8 +107,10 @@ smallerLevel _ = []
 
 ```haskell
 runExport :: [B.ByteString] -> Result ()
-runExport xs = checkExport (B.unlines
-  ("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}" : xs))
+runExport = checkExport . exportRows
+
+exportRows :: [B.ByteString] -> B.ByteString
+exportRows = B.unlines . ("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}" :)
 
 examples :: [(String, Bool)]
 examples =
@@ -116,6 +118,10 @@ examples =
   , ("source numbers are scoped to an export", sourceEquality)
   , ("weak-head sharing stays within a context", scopedSharing)
   , ("weak-head progress through a projection", weakHeadProgress)
+  , ("definition hints survive decoding", definitionHints)
+  , ("same definition can ignore unequal arguments", ignoredArgument)
+  , ("definitional equality follows a long chain of aliases", longAlias)
+  , ("distinct natural literals compare directly", distinctLiterals)
   , ("proof field projection", project (Sort Zero) proofValue == Right field)
   , ("proof field projection at an equivalent universe",
       project (Sort (IMax (Succ Zero) Zero)) proofValue == Right field)
@@ -155,6 +161,37 @@ examples =
           redex = App (Lam (Sort Zero) (Bound 0)) neutral
       in whnfChanged M.empty c (proj neutral) == Nothing &&
          whnfChanged M.empty c (proj redex) == Just (proj neutral)
+    definitionHints = and
+      [ checkExportWith (inspect hint) () (exportRows [nm, one, ty, type0, definitionRow encoded]) == Right ()
+      | (encoded, hint) <- [("{\"regular\":42}", Regular 42), ("\"abbrev\"", Abbrev), ("\"opaque\"", OpaqueHint)]
+      ]
+      where
+        definitionRow hint =
+          "{\"def\":{\"name\":1,\"levelParams\":[],\"type\":2,\"value\":1,\"safety\":\"safe\",\"hints\":" <> hint <> "}}"
+        inspect hint () (DefinitionWithHint _ actual _)
+          | actual == hint = Right ()
+        inspect _ () _ = Left (Invalid "unexpected definition hint")
+    ignoredArgument =
+      let f = named "ignore"
+          ty' = Sort (Succ Zero)
+          h = Header f [] (Pi ty' ty') Safe
+          env = M.singleton f (h, Transparent (Regular 1) (const (Lam ty' (Sort Zero))))
+      in defEq env (context h) (App (Const f []) (Sort Zero)) (App (Const f []) (Pi (Sort Zero) (Sort Zero)))
+    longAlias =
+      let alias i = Number (named "alias") i
+          target = named "target"
+          n = 400
+          ty' = Sort (Succ Zero)
+          h = Header target [] ty' Safe
+          entry i = (alias i, (h { name = alias i }, Transparent (Regular (n - i)) (const (Const (next i) []))))
+          next i = if i == n then target else alias (i + 1)
+          env = M.fromList ((target, (h, Postulate)) : map entry [0..n])
+      in defEq env (context h) (Const (alias 0) []) (Const target []) &&
+         not (defEq env (context h) (Const (alias 0) []) (Sort Zero))
+    distinctLiterals =
+      let n = 10 ^ (100 :: Int)
+          h = Header (named "test") [] (Sort Zero) Safe
+      in not (defEq M.empty (context h) (NatLit n) (NatLit (n + 1)))
     family = named "S"
     ctor = named "S.mk"
     witnessName = named "witness"
