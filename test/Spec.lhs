@@ -60,6 +60,40 @@ batchSubstitution = forAll (chooseInt (0, 5)) $ \depth ->
         apply f argument = App f argument
     in instantiateMany (reverse arguments) body === foldl apply lambda arguments
 
+plannedSubstitution :: Property
+plannedSubstitution = forAll (chooseInt (1,6)) $ \arity ->
+  forAll (sized (term (arity+3))) $ \body ->
+  forAll (vectorOf arity (sized (term 3))) $ \args ->
+    let lambda = foldr (\_ -> Lam (Sort Zero)) body args
+        -- Keep the generated body below an application, so that its leading
+        -- lambdas cannot extend the arity chosen here.
+        wrapper = App (Bound 0) body
+        prepared = prepareBeta (foldr (\_ -> Lam (Sort Zero)) wrapper args)
+        extra = [Local 42]
+        scalar = apps (instantiateMany (reverse args) wrapper) extra
+    in case plannedBeta id prepared (args ++ extra) of
+      Just (h,rest) -> conjoin [apps h rest === scalar,
+        plannedBeta id prepared (take (arity-1) args) === Nothing]
+      Nothing -> counterexample ("no plan for " ++ show lambda) False
+
+nestedSubstitution :: Property
+nestedSubstitution = forAll (chooseInt (1,4)) $ \outerArity ->
+  forAll (chooseInt (1,4)) $ \innerArity ->
+  forAll (sized (term (outerArity+innerArity+3))) $ \body ->
+  forAll (vectorOf outerArity (sized (term 3))) $ \outer ->
+  forAll (vectorOf innerArity (sized (term 3))) $ \inner ->
+    let binders = foldr (const (Lam (Sort Zero)))
+        template = App (Bound (fromIntegral innerArity)) body
+        lambda = binders template inner
+        root = prepareBeta (binders (App (Bound 0) lambda) outer)
+        rest = [Local 42]
+        expected = apps (instantiateMany (reverse inner ++ reverse outer) template) rest
+    in case plannedBeta id root (outer ++ rest) of
+      Just (_, innerResult : tailArgs) -> case plannedBeta id innerResult (inner ++ rest) of
+        Just (h,remaining) -> conjoin [tailArgs === rest, apps h remaining === expected]
+        Nothing -> counterexample "missing nested plan" False
+      _ -> counterexample "missing outer plan" False
+
 scopeRange :: Property
 scopeRange = forAll (chooseInt (0, 6)) $ \d ->
   forAll (sized (term 6)) $ \t ->
@@ -115,6 +149,9 @@ exportRows = B.unlines . ("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}" :)
 examples :: [(String, Bool)]
 examples =
   [ ("capture avoidance", instantiate (Bound 0) (Lam (Sort Zero) (Bound 1)) == Lam (Sort Zero) (Bound 1))
+  , ("planned substitution preserves wide indices",
+      let j = fromIntegral (maxBound :: Int) + 7
+      in plannedBeta id (prepareBeta (Lam (Sort Zero) (Bound j))) [Local 0] == Just (Bound (j-1), []))
   , ("source numbers are scoped to an export", sourceEquality)
   , ("open variables keep their binder during cached inference", cachedBinder)
   , ("weak-head sharing stays within a context", scopedSharing)
@@ -266,7 +303,7 @@ main :: IO ()
 main =
   mapM_ assert examples >>
   traverse (quickCheckWithResult stdArgs { maxSuccess = 500, replay = Just (mkQCGen 41035, 0) })
-    [substitution,batchSubstitution,scopeRange,opening,universes,universeInstances] >>= \results ->
+    [substitution,batchSubstitution,plannedSubstitution,nestedSubstitution,scopeRange,opening,universes,universeInstances] >>= \results ->
       if all isSuccess results then pure () else exitFailure
   where
     assert (description, ok) = if ok then pure () else putStrLn description >> exitFailure

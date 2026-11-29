@@ -51,13 +51,14 @@ data SmallInstances a = Instance a | Instances (SmallInstances a) (SmallInstance
 
 levelInstances :: Header -> Expr -> [Level] -> Expr
 levelInstances h e
-  | null names || length names > 3 = substitute
+  | null names = const (prepareBeta e)
+  | length names > 3 = substitute
   | otherwise = \levels -> maybe (substitute levels) id (atLevels levels table)
   where
     names = levelParams h
     substitute levels = substituteLevels names levels e
     table = build names []
-    build [] seen = Instance (substitute (reverse seen))
+    build [] seen = Instance (prepareBeta (substitute (reverse seen)))
     build (_:ns) seen = Instances (build ns (Zero:seen)) (build ns (Succ Zero:seen))
     atLevels [] (Instance result) = Just result
     atLevels (Zero:us) (Instances l _) = atLevels us l

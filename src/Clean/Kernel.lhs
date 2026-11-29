@@ -231,7 +231,8 @@ headStep :: Reduction -> (Expr -> Maybe Expr, Expr -> Expr) -> Env -> Context
   -> (Expr, [Expr]) -> Maybe (Expr, [Expr])
 headStep mode (advance, suspend) env c@(Context _ _ _ defs) parts = case parts of
   (Local i, as) -> (\v -> (v, as)) <$> lookup i defs
-  (Lam _ body, a : as) -> Just (beta [suspend a] body as)
+  (lam@(Lam _ body), args@(a : as)) -> Just $
+    fromMaybe (beta [suspend a] body as) (plannedBeta suspend lam args)
   (Let _ v body, as) -> Just (instantiate (suspend v) body, as)
   (Proj n i target, as) ->
     let target' = if mode == Projections then whnfChanged env c target else advance target

@@ -20,7 +20,7 @@ module Clean.Syntax
   , Decl(Axiom, Definition, DefinitionWithHint, Theorem, Opaque, Mutual, Quotients, Inductive)
   , Kind(..)
   , apps, spine, spineOnto, children, stringLiteralNames, under, liftBy, instantiate, instantiateMany, openLocals
-  , abstract, bind, pis, lams, at, require, found, around
+  , prepareBeta, plannedBeta, abstract, bind, pis, lams, at, require, found, around
   ) where
 
 import qualified Data.Map.Strict as M
@@ -45,7 +45,13 @@ stringLiteralNames text = if T.null text then empty else nonempty
 data Level = Zero | Succ Level | Max Level Level | IMax Level Level | Param Name
   deriving (Eq, Ord, Show)
 
-data Expr = Expr Natural Bool (Maybe Expr) Form (Maybe (Maybe Expr)) (Maybe (Natural,Int))
+data Expr = Expr Natural Bool (Maybe Expr) Form (Maybe (Maybe Expr)) (Maybe Annotation)
+
+-- A saturated plan consumes its substitution arguments and prepends the
+-- body spine to the caller's remaining arguments.
+type BetaPlan = [Expr] -> [Expr] -> (Expr, [Expr])
+
+data Annotation = Source Natural Int | Compiled (Maybe Annotation) (Int, BetaPlan)
 
 data Form
   = FBound Natural | FLocal Int | FSort Level | FConst Name [Level]
@@ -125,11 +131,14 @@ forget :: Expr -> Expr
 forget t@(Expr _ _ erased _ _ _) = fromMaybe t erased
 
 sourceLocation :: Expr -> Maybe (Natural,Int)
-sourceLocation (Expr _ _ _ _ _ location) = location
+sourceLocation (Expr _ _ _ _ _ location) = location >>= source
+  where
+    source (Source i w) = Just (i,w)
+    source (Compiled old _) = old >>= source
 
 atSource :: Natural -> Expr -> Expr
 atSource i t@(Expr n b d f v _) =
-  Expr n b d f v (Just (i, min sourceLimit (1 + sum (map cost (children t)))))
+  Expr n b d f v (Just (Source i (min sourceLimit (1 + sum (map cost (children t))))))
   where cost = maybe 1 snd . sourceLocation
 
 children :: Expr -> [Expr]
@@ -166,6 +175,57 @@ shareSource (Just (SourceGraph nodes)) f = reuse
       | Just (i, weight) <- sourceLocation e, weight >= 8
       , Just result <- lookupTrie i results = result
       | otherwise = f e
+
+-- Compile the body once per shared universe instance. The plan is lazy:
+-- only the parts demanded by reduction will inspect their subterms.
+prepareBeta :: Expr -> Expr
+prepareBeta e@(Lam _ _) = withPlan (lambdaPlan 0 e) e
+prepareBeta e = e
+
+withPlan :: (Int, BetaPlan) -> Expr -> Expr
+withPlan plan (Expr n b d f v origin) = Expr n b d f v (Just (Compiled origin plan))
+
+plannedBeta :: (Expr -> Expr) -> Expr -> [Expr] -> Maybe (Expr, [Expr])
+plannedBeta suspend (Expr _ _ _ _ _ (Just (Compiled _ (k, apply)))) args =
+  apply (map suspend args) <$> remaining k args
+  where
+    remaining 0 xs = Just xs
+    remaining n (_:xs) = remaining (n-1) xs
+    remaining _ [] = Nothing
+plannedBeta _ _ _ = Nothing
+
+-- Outer and inner arguments are in application order (outermost first).
+lambdaPlan :: Int -> Expr -> (Int, BetaPlan)
+lambdaPlan outer = peel 0
+  where
+    peel k (Lam _ body) = peel (k+1) body
+    peel k body = (k, compileBody (outer+k) body)
+
+compileBody :: Int -> Expr -> BetaPlan
+compileBody arity body = headPlan body (const id)
+  where
+    headPlan e@(App f a) push | loose e > 0 =
+      let argument = term 0 a
+      in headPlan f (\args rest -> argument args : push args rest)
+    headPlan e push = let h = term 0 e in \args rest -> (h args, push args rest)
+
+    term d e | loose e <= fromIntegral d = pure e
+    term d (Bound i)
+      | slot < fromIntegral arity = liftBy d . (!! (arity - 1 - fromIntegral slot))
+      | otherwise = pure (Bound (i - fromIntegral arity))
+      where slot = i - fromIntegral d
+    term d (App f a) = App <$> term d f <*> term d a
+    term d (Pi a b) = Pi <$> term d a <*> term (d+1) b
+    term d (Let a v b) = Let <$> term d a <*> term d v <*> term (d+1) b
+    term d (Proj n i a) = Proj n i <$> term d a
+    term d e@(Lam a b)
+      | d == 0 =
+          let (k, apply) = lambdaPlan arity e
+              attach outer = withPlan (k, \inner -> apply (take arity outer ++ inner))
+          in attach <$> id <*> rebuilt
+      | otherwise = rebuilt
+      where rebuilt = Lam <$> term d a <*> term (d+1) b
+    term _ e = pure e
 
 type Telescope = [(Int, Expr)]
 type Result = Either Failure
