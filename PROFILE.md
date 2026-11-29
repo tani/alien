@@ -1,75 +1,134 @@
 # clean の性能プロファイル
 
-対象コミットは `cf00fb8658a3459b195d1fc4b8e23e05ed2b809a`（`perf(arena): add a tuned build and official comparison`）。2026年11月29日（JST）に、このコミットの `git archive` からビルドした。
+2026年11月29日（JST）に、Arena 2026-09 の193件で `5b07da04c864cd94b029bac447d87876782fa518` を計測した。旧版 `cf00fb8658a3459b195d1fc4b8e23e05ed2b809a` も同じ環境でビルドし、Lean 公式チェッカーと比較した。
 
-| 項目 | 計測条件 |
+## 計測条件
+
+| 項目 | 値 |
 | --- | --- |
-| 入力 | Arena 2026-09 のキャッシュ済み配布アーカイブ193件（通常170件、性能23件） |
-| アーカイブの SHA-256 | `98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d` |
-| 環境 | Ubuntu 24.04.5 LTS、AArch64、Cortex-X925 |
-| `clean` | GHC 9.10.3、Cabal 3.14.2.0、LLVM 15.0.7、Clang 18.1.3 |
-| ビルド・GC | `cabal build exe:clean -O2 -farena`、`-fllvm`、`-H256m` |
-| 比較対象 | Lean v4.35.0 `leanchecker --from-export`（`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`） |
+| 入力 | Arena 2026-09 配布アーカイブ（通常170件、性能23件） |
+| SHA-256 | `98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d` |
+| 実行環境 | Debian 13.7、Linux 6.18.57、x86-64、AMD EPYC 9V74、ゲスト RAM 9.7 GiB |
+| `clean` | GHC 9.10.3、Cabal 3.14.2.0、LLVM 15.0.6、アセンブラは Lean 配布物の Clang 23.1.0 |
+| ビルド | `cabal build exe:clean -O2 -farena`（`-fllvm`、`-H256m`）、`aeson-2.2.5.1` |
+| Lean 公式 | Lean v4.35.0 配布バイナリ `leanchecker --from-export`（`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`） |
 
-## Arena の実行時間
+論理 CPU 5 に固定し、展開済みの入力を各チェッカーに1件ずつ渡した。各ケースを2回計測し、2回目はチェッカーの順序を逆にした。実時間は子プロセスの起動から終了までで、入力の読み込み・パースを含む。アーカイブの展開は計測区間の外で行った。各プロセスの制限時間は120秒。CPU 時間は Linux `wait4` の user + system、ピーク RSS も `wait4` から取得した。GC CPU と割り当て、生存量は `clean` の RTS 統計から取得した。
 
-両チェッカーを論理CPU 5–8に固定し、4並列で各プロファイルを2回ずつ実行した。表は通常・性能の各実行にかかった実時間（秒）で、キャッシュからの入力展開、プロセス起動、検査を含む。各回で両チェッカーが193件を期待どおりに判定し、タイムアウトは0件だった。
+ビルド準備中の4並列の予備実行では、Lean 公式の `magma-list-deep-n36` が `SIGKILL` で終了したため、比較には直列の計測を使った。[前回の AArch64・4並列の記録](https://github.com/tani/clean/blob/dd7165c/PROFILE.md)とは CPU と計測区間が異なる。
 
-| チェッカー | 通常1回目 | 性能1回目 | 通常2回目 | 性能2回目 | 193件の平均 | 公式比 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `clean` | 0.59 | 31.43 | 0.60 | 32.33 | **32.475** | **1.26倍** |
-| Lean 標準 | 1.44 | 24.65 | 1.51 | 23.75 | **25.675** | 1.00倍 |
+## 全193件の実時間
 
-## CPU とメモリ
+表の2つの値は1回目と2回目の秒数。各回で、全チェッカーが193件を期待どおりに判定した。タイムアウトは0件。現行版は旧版より **18.2%短縮**し、Lean 公式の **1.41倍の時間**を要した。
 
-Arena 用バイナリで193件を別途実行し、各プロセスの GHC RTS 統計と GNU `time` の最大 RSS を取得した。CPU時間と割り当てはケースごとの合計、最大生存量と最大 RSS は単一ケースの最大値。最大生存量は GHC が major GC 時に観測したヒープの生存データ量。GC 比率の分母は RTS の総CPU時間。 [GHC の RTS 統計仕様](https://downloads.haskell.org/ghc/9.10.3/docs/users_guide/runtime_control.html#rts-options-to-produce-runtime-statistics)
-
-| ケース群 | 件数 | CPU時間（秒） | GC CPU（秒） | GC 比率 | 割り当て（GiB） | 最大生存量（MiB） | 最大 RSS（MiB） |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 通常 | 170 | 0.877 | 0.293 | 33.37% | 1.48 | 15.3 | 273.7 |
-| 性能 | 23 | 90.081 | 14.097 | 15.65% | 502.96 | 2307.3 | 5030.9 |
-| 全体 | 193 | 90.958 | 14.389 | 15.82% | 504.45 | 2307.3 | 5030.9 |
-
-| CPU時間の上位ケース | CPU時間（秒） | GC CPU（秒） | 割り当て（GiB） | 最大生存量（MiB） | 最大 RSS（MiB） |
+| チェッカー | 期待どおりの判定 | 通常170件（秒） | 性能23件（秒） | 合計（秒） | 合計の平均（秒） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `good/perf/magma-list-deep-n36` | 27.27 | 0.72 | 212.00 | 43.8 | 277.1 |
-| `good/perf/fueled-chain` | 22.43 | 0.37 | 119.22 | 3.9 | 273.1 |
-| `good/perf/magma-list-pair-n21` | 16.59 | 8.54 | 52.02 | 2307.3 | 5030.9 |
-| `bad/perf/refute-cheap-last` | 12.25 | 3.02 | 64.81 | 21.5 | 288.0 |
-| `good/perf/grind-ring-5` | 4.52 | 0.29 | 17.66 | 58.7 | 275.9 |
+| 旧版 `cf00fb8` | 193 / 193（各回） | 1.807 / 1.659 | 153.117 / 148.063 | 154.924 / 149.722 | 152.323 |
+| 現行版 `5b07da0` | 193 / 193（各回） | 1.468 / 1.963 | 123.608 / 122.065 | 125.076 / 124.028 | 124.552 |
+| Lean 公式 | 193 / 193（各回） | 6.946 / 6.858 | 90.276 / 73.097 | 97.222 / 79.955 | 88.588 |
 
-`magma-list-deep-n36` と `fueled-chain` が総CPU時間の54.6%を占めた。最大 RSS は `magma-list-pair-n21` の4.91 GiBで、このケースではCPU時間の51.5%をGCに使った。
+旧版との差は全体で27.77秒。うち21.74秒（約78%）は `refute-cheap-last` の短縮で、同ケースを除いた192件では130.57秒から124.54秒に短縮した（4.6%）。Lean 公式の回間差17.27秒のうち16.45秒は `magma-list-deep-n36` に集中した（54.86秒と38.41秒）。同ケースの現行版との前後関係も2回で逆転した。
+
+## CPU、割り当て、メモリ
+
+CPU時間・GC CPU・割り当てはケースごとに合計し、2回の平均を取った。最大生存量・ピーク RSS は全ケース、全反復における単一プロセスの最大値。最大生存量は RTS が GC 時に観測したヒープの生存データ量で、ピーク RSS はプロセス全体の常駐メモリ。GC 比率は合計 GC CPU を合計 CPU 時間で割った。
+
+| チェッカー | ケース群 | CPU（秒） | GC CPU（秒） | GC 比率 | 割り当て（GiB） | 最大生存量（MiB） | ピーク RSS（MiB） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 旧版 `cf00fb8` | 通常 | 1.657 | 0.405 | 24.5% | 1.484 | 15.3 | 268.6 |
+| 旧版 `cf00fb8` | 性能 | 150.010 | 28.915 | 19.3% | 502.960 | 2307.3 | 5025.8 |
+| 旧版 `cf00fb8` | 全体 | 151.667 | 29.320 | 19.3% | 504.444 | 2307.3 | 5025.8 |
+| 現行版 `5b07da0` | 通常 | 1.652 | 0.400 | 24.2% | 1.487 | 15.3 | 268.4 |
+| 現行版 `5b07da0` | 性能 | 122.315 | 17.884 | 14.6% | 391.983 | 2366.8 | 5072.8 |
+| 現行版 `5b07da0` | 全体 | 123.967 | 18.284 | 14.7% | 393.470 | 2366.8 | 5072.8 |
+| Lean 公式 | 通常 | 6.470 | — | — | — | — | 107.7 |
+| Lean 公式 | 性能 | 80.940 | — | — | — | — | 6444.1 |
+| Lean 公式 | 全体 | 87.410 | — | — | — | — | 6444.1 |
+
+現行版は全体の割り当てを22.0%、GC CPU を37.6%削減した。一方、現行版のピーク RSS は `magma-list-pair-n21` の4.95 GiB（旧版4.91 GiB）だった。現行版では、このケースだけで CPU の12.43秒を GC に使った。Lean 公式の全体ピークは `magma-list-deep-n36` の6.29 GiB。
+
+## 性能23件の内訳
+
+実時間は2回の平均、RSS は2回の最大値。割り当ては旧版から現行版への変化。表は旧版・現行版のうち大きい方の平均 CPU 時間で降順に並べた。
+
+| ケース | 旧版（秒） | 現行版（秒） | Lean 公式（秒） | 現行版 GC 比率 | 割り当て（GiB） | 現行版 RSS（MiB） | Lean 公式 RSS（MiB） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `magma-list-deep-n36` | 45.788 | 42.055 | 46.633 | 2.6% | 211.999 → 178.373 | 270.0 | 6444.1 |
+| `fueled-chain` | 38.701 | 39.030 | 0.103 | 2.3% | 119.218 → 120.144 | 269.0 | 107.6 |
+| `magma-list-pair-n21` | 24.855 | 23.294 | 22.752 | 53.4% | 52.019 → 44.808 | 5072.8 | 3677.8 |
+| `refute-cheap-last` | 21.749 | 0.012 | 0.113 | 34.0% | 64.815 → 0.005 | 23.8 | 101.2 |
+| `grind-ring-5` | 7.194 | 6.751 | 1.865 | 7.0% | 17.660 → 16.314 | 270.3 | 262.2 |
+| `magma-list-deep-n21` | 5.617 | 5.228 | 2.322 | 3.2% | 24.730 → 20.895 | 267.9 | 581.9 |
+| `magma-list-pair-n7` | 3.110 | 2.905 | 1.900 | 50.4% | 5.153 → 4.390 | 448.8 | 417.8 |
+| `shared-subterm` | 1.941 | 1.982 | 0.053 | 65.1% | 3.870 → 3.557 | 521.8 | 106.8 |
+| `app-lam` | 0.689 | 0.590 | 3.567 | 6.0% | 0.312 → 0.312 | 268.0 | 1462.6 |
+| `beta-ladder` | 0.533 | 0.596 | 1.093 | 6.6% | 2.857 → 2.857 | 135.6 | 533.7 |
+| `let-ladder` | 0.127 | 0.119 | 0.663 | 1.9% | 0.111 → 0.112 | 125.5 | 337.7 |
+| `church-numerals` | 0.092 | 0.093 | 0.049 | 24.1% | 0.065 → 0.068 | 79.3 | 112.3 |
+| `repeated-subproblem` | 0.046 | 0.038 | 0.045 | 4.1% | 0.003 → 0.003 | 31.7 | 99.7 |
+| `shift-cascade` | 0.043 | 0.043 | 0.048 | 4.9% | 0.047 → 0.048 | 59.2 | 101.8 |
+| `args-before-unfold` | 0.020 | 0.017 | 0.042 | 12.6% | 0.021 → 0.020 | 31.2 | 100.1 |
+| `folded-constant-last` | 0.019 | 0.020 | 0.045 | 12.7% | 0.024 → 0.023 | 33.6 | 102.6 |
+| `folded-constant-first` | 0.019 | 0.019 | 0.043 | 12.3% | 0.024 → 0.023 | 33.7 | 102.8 |
+| `unroll-versus-evaluate` | 0.011 | 0.011 | 0.038 | 20.7% | 0.011 → 0.011 | 31.7 | 100.0 |
+| `discarded-argument-match` | 0.008 | 0.008 | 0.084 | 27.4% | 0.006 → 0.006 | 23.8 | 103.7 |
+| `identical-nesting` | 0.009 | 0.006 | 0.044 | 33.2% | 0.002 → 0.002 | 31.7 | 99.6 |
+| `refute-cheap-first` | 0.007 | 0.007 | 0.042 | 30.9% | 0.005 → 0.005 | 23.8 | 101.1 |
+| `discarded-argument` | 0.006 | 0.006 | 0.105 | 28.9% | 0.004 → 0.004 | 23.8 | 99.6 |
+| `irrelevance-before-evaluation` | 0.006 | 0.006 | 0.036 | 32.2% | 0.004 → 0.004 | 31.7 | 99.6 |
+
+現行版では `magma-list-deep-n36`、`fueled-chain`、`magma-list-pair-n21` で全193件の実時間の83.8%を占めた。`magma-list-deep-n36` の割り当ては15.9%減り、実時間は8.2%短縮した。`fueled-chain` は旧版38.70秒、現行版39.03秒で、Lean 公式の0.103秒との差が残った。`magma-list-pair-n21` は割り当てが13.9%減ったが、最大生存量は2,307.3 MiBから2,366.8 MiBに増えた。
+
+## `refute-cheap-last` の変更点
+
+全体の短縮に最も効いたケースについて、`143e866` の直前と直後を個別にビルドし、同じ入力を論理 CPU 4 で各1回計測した。両方とも期待どおり拒否した（終了コード1）。CPU は GHC RTS の総 CPU 時間。
+
+| コミット | CPU（秒） | 割り当て |
+| --- | ---: | ---: |
+| `28ee505`（頭部簡約で引数を持ち回る変更まで） | 22.654 | 65,701,022,816 B |
+| `143e866`（相異なる末尾フィールドによる早期判定を追加） | 0.010 | 5,014,152 B |
+
+変換の早期判定は、飽和した同じデータ構造の末尾に、同じデータ型の異なる零引数コンストラクタが見えているときに変換不成立を返す。このケースの旧版では他フィールドの比較に入っていた。上の隣接コミット比較で、早期判定を加えた時点で CPU 時間と割り当てが減った。 [実装](src/Clean/Kernel.lhs#L465)
 
 ## 関数別プロファイル
 
-同じコミットを GHC の late cost centre 有効で別途ビルドし、4件を1ケース1コアで計測した。以下の比率は子のコストセンターを除いた各項目自身の値。関数名はソース上の名前で示し、特化版の値は該当するコストセンターに対応する。 [GHC のプロファイル仕様](https://downloads.haskell.org/ghc/9.10.3/docs/users_guide/profiling.html)
+現行版を GHC の late cost centre 付きで別ビルドした。`+RTS -P` の1 ms サンプルを使い、各関数とその特化版の自己コストを合算した。時間・割り当ての比率はそれぞれケース全体に対する割合。通常ビルドの実時間と比べると、計測用ビルドにはコストセンターのオーバーヘッドがある。
 
-| ケース | CPUサンプル時間（秒） | CPU時間の上位 | 割り当ての上位 |
+| ケース | サンプル時間（秒） | 自己 CPU 時間の上位 | 自己割り当ての上位 |
 | --- | ---: | --- | --- |
-| `magma-list-deep-n36` | 51.25 | `under` の特化版 28.9%、`headStep` 27.0% | `form` の特化版 36.8%、`under` の特化版 23.6% |
-| `fueled-chain` | 40.07 | `trie` 20.8%、`lookupTrie` 10.0% | `trie` 26.0%、`form` 11.8% |
-| `refute-cheap-last` | 16.09 | `headStep` 28.1%、`under` の特化版 26.2% | `form` の特化版 39.9%、`under` の特化版 26.7% |
-| `grind-ring-5` | 7.76 | `Name` の順序比較 16.6%、`under` の特化版 15.8% | `form` の特化版 23.6%、`under` の特化版 17.5% |
+| `magma-list-deep-n36` | 78.018 | `under` 30.6%、`headStep` 25.5%、`form` 11.0% | `form` 33.5%、`under` 29.0%、`headStep` 17.6% |
+| `fueled-chain` | 75.587 | `trie` 21.7%、`under` 13.5%、`form` 11.0%、`lookupTrie` 9.2% | `trie` 25.8%、`form` 20.1%、`under` 16.7% |
+| `grind-ring-5` | 13.350 | `under` 17.6%、`Name` の順序比較 15.2%、`headStep` 14.3% | `form` 24.5%、`under` 21.1%、`headStep` 13.9% |
 
-最大 RSS を記録した `magma-list-pair-n21` では、Arena 用バイナリでクロージャ種別のヒーププロファイルも採った。この別実行の最大サンプルは3.25 GiBで、`Expr` が33.8%、`THUNK_2_0` が25.5%、`THUNK` が22.0%、`FApp` が10.4%だった。
+- `magma-list-deep-n36` では、スタックに `instantiateMany` を含む `under` の自己コストが全サンプルの27.4%を占めた。`headStep` 自身の25.5%と合わせると52.9%。残りの `under` の主要経路は宇宙レベルの置換だった。 [頭部簡約](src/Clean/Kernel.lhs#L223)・[束縛変数の置換](src/Clean/Syntax.lhs#L254)
+- `fueled-chain` では `trie` と `lookupTrie` を合わせて自己時間の31.0%、割り当ての32.5%を占めた。`under` の主なスタックは `shareSource → trie → instantiate` と `shareSource → trie → substituteLevels` だった。`instantiateMany` を含む `under` は全サンプルの1.0%。 [共有表の実装](src/Clean/Syntax.lhs#L160)
+- `grind-ring-5` では、`instantiateMany` を含む `under` が全サンプルの11.7%を占めた。
+- `refute-cheap-last` の現行版は4サンプルだったため、関数別の比率は集計表から除いた。
+
+## ヒーププロファイル
+
+`magma-list-pair-n21` は、関数別プロファイルと、標準の GC 設定で0.25秒間隔のヒープ採取を試した際にどちらも `SIGKILL` で終了した。通常ビルドにコンパクション・ヒープ上限6 GiB・1秒間隔の採取を指定した再実行では、期待どおり受理した。
+
+再実行の最大ヒープサンプルは **3.36 GiB**。`Expr` が33.5%、`THUNK` が25.6%、`THUNK_2_0` が22.2%、`FApp` が10.3%だった。ヒープ採取と GC 設定を変更した別実行の値なので、通常ビルドの最大生存量・RSS と区別する。
 
 ## 再現手順と生データ
 
-対象コミットを作業用ディレクトリへ展開し、[README の Arena 計測手順](README.md#arena-の計測)で両チェッカーを実行する。実時間の採取では `python3` の前に `taskset -c 5-8` を置き、通常は `--timeout 40`、性能は `--timeout 80` を指定した。ケース別統計は展開後の入力に対して採取する。
+[Arena アーカイブの準備と検証](README.md#arena-の計測)の後、各リビジョンで `cabal build exe:clean -O2 -farena` を実行する。全件の判定は `test/corpus.py` の `arena`・`perf` をそれぞれ `--jobs 1 --timeout 120` で確認できる。壁時計時間を比較する場合は、先に展開した同じ NDJSON を双方の実行ファイルに直接渡す。次は1件分のコマンド。
 
 ```sh
 clean_bin=$(cabal list-bin exe:clean -O2 -farena)
 input=.clean-cache/arena-2026-09/good/perf/fueled-chain.ndjson
-"$clean_bin" "$input" +RTS -tfueled-chain.rts --machine-readable -RTS
+taskset -c 5 "$clean_bin" "$input" +RTS -tfueled-chain.rts --machine-readable -RTS
+taskset -c 5 leanchecker --from-export "$input"
 
-cabal build exe:clean -O2 -farena --enable-profiling \
-  --profiling-detail=late --library-profiling-detail=late
-prof_bin=$(cabal list-bin exe:clean -O2 -farena --enable-profiling \
-  --profiling-detail=late --library-profiling-detail=late)
-"$prof_bin" "$input" +RTS -p -pofueled-chain -RTS
+cabal build exe:clean -O2 -farena --builddir=dist-newstyle/profile \
+  --enable-profiling --profiling-detail=late --library-profiling-detail=late
+prof_bin=$(cabal list-bin exe:clean -O2 -farena --builddir=dist-newstyle/profile \
+  --enable-profiling --profiling-detail=late --library-profiling-detail=late)
+taskset -c 5 "$prof_bin" "$input" +RTS -P -pofueled-chain -RTS
 
-"$clean_bin" .clean-cache/arena-2026-09/good/perf/magma-list-pair-n21.ndjson \
-  +RTS -hT -i0.25 -pomagma-list-pair-n21 -RTS
+input=.clean-cache/arena-2026-09/good/perf/magma-list-pair-n21.ndjson
+taskset -c 5 "$clean_bin" "$input" +RTS -c -M6g -hT -i1 -pomagma-list-pair-n21-compact -RTS
 ```
 
-計測したワークスペースの `.clean-cache/profiles/cf00fb8658a3/` に、各回の実測と判定（`wall/`）、ケース別統計（`rts/summary.json` と `rts/*.rts`）、関数別レポート（`functions/*.prof`）、ヒープサンプル（`heap/magma-list-pair-n21.hp`）を保存した。
+生データは計測ワークスペースの `.clean-cache/profiles/5b07da04c864/` に保存した。`cases-1.csv` と `cases-2.csv` に193件の判定と計測値、`rts/` にケース別の RTS 統計、`functions/` に `.prof`、`heap/` に `.hp`、`steps/` に隣接コミットの計測、`cabal-plan.json` に依存パッケージの解決結果がある。`cases.py` は展開後の入力を対象とする計測に使ったスクリプト。現行版の `cabal test kernel -O2 -farena` も通過した。
