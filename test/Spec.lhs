@@ -116,6 +116,7 @@ examples :: [(String, Bool)]
 examples =
   [ ("capture avoidance", instantiate (Bound 0) (Lam (Sort Zero) (Bound 1)) == Lam (Sort Zero) (Bound 1))
   , ("source numbers are scoped to an export", sourceEquality)
+  , ("open variables keep their binder during cached inference", cachedBinder)
   , ("weak-head sharing stays within a context", scopedSharing)
   , ("weak-head progress through a projection", weakHeadProgress)
   , ("weak-head beta reduction preserves the remaining arguments", betaArguments)
@@ -150,6 +151,11 @@ examples =
       in shared == atSource 1 shared &&
          shared == Lam (Sort Zero) (Bound 0) &&
          shared /= atSource 0 (Lam (Sort Zero) (Sort Zero))
+    cachedBinder =
+      let domain = foldl (\t i -> atSource i (Pi t t)) (atSource 0 (Sort Zero)) [1..20]
+          c = context (Header (named "test") [] domain Safe)
+          identityType body = infer M.empty c (atSource 21 (Lam domain body))
+      in all ((== Right (Pi domain domain)) . identityType) [Bound 0, Local 0]
     scopedSharing =
       let nat = Const (named "Nat") []
           c = context (Header (named "test") [] nat Safe)

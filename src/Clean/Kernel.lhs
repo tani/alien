@@ -6,7 +6,10 @@
 束縛の番号と新しい局所変数の対応を記録し、必要になった項を開く。
 宣言の先頭の λ 式と、余域が束縛に依存する λ 式は、期待型に沿って
 本体を検査する。単純な関数を引数として使う場合は、型を合成して
-局所文脈ごとに共有する。let の本体は値を記録した局所文脈で検査する。
+局所文脈ごとに共有する。輸出項の共有表があるとき、自由な de Bruijn 添字も
+局所変数も含まない項は、束縛を追加する前の文脈で型を推論できる。
+その結果は同じ宣言の内側の文脈からも参照する。
+let の本体は値を記録した局所文脈で検査する。
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
@@ -66,14 +69,18 @@ inferWith :: Bool -> Env -> Context -> Expr -> Result Expr
 inferWith verify env c root = fst (typing verify env c root) root
 
 typing :: Bool -> Env -> Context -> Expr -> (Expr -> Result Expr, Expr -> Expr -> Result ())
-typing verify env c0 root = scope [] c0
+typing verify env c0 root = rootScope
   where
+    rootScope = scope [] c0
     graph = if verify then sourceGraph root else Nothing
     allowsLevel = inScope c0
 
     scope vars c@(Context mode _ locals _) = (inferNode, checkAgainst)
       where
-        inferNode = shareSource graph inferExpr
+        inferNode e
+          | not (null vars), Just _ <- graph, loose e == 0, not (hasLocal e) = fst rootScope e
+          | otherwise = inferHere e
+        inferHere = shareSource graph inferExpr
         inferExpr expr = case expr of
           Bound j
             | j < varCount, Just local <- at (fromIntegral j) vars ->
