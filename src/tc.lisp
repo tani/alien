@@ -20,9 +20,59 @@
          (sb-ext:always-bound *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
                               *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*))
 
+;;; Caches that outlive a declaration, for keys and results that are both in
+;;; the permanent table (so neither contains a free variable or a scratch
+;;; node).  The environment only grows, so a result stays valid.  Checking
+;;; inference also checks that universe parameters are declared, which
+;;; depends on the declaration, so it is kept only for terms without
+;;; universe parameters.
+(defvar *g-infer-cache* (make-stab 65536))
+(defvar *g-infer-only-cache* (make-stab 65536))
+(defvar *g-whnf-cache* (make-stab 65536))
+(defvar *g-eqv-cache* (make-stab 65536))
+(declaim (type stab *g-infer-cache* *g-infer-only-cache* *g-whnf-cache* *g-eqv-cache*)
+         (sb-ext:always-bound *g-infer-cache* *g-infer-only-cache* *g-whnf-cache* *g-eqv-cache*))
+
+(declaim (inline perm-p))
+(defun perm-p (e) (not (logtest (expr-flags e) +temp+)))
+
 (defun reset-tc-caches ()
   (mapc #'stab-clear (list *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
                            *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
+
+(defun promote (e)
+  "A permanent copy of E, which must not contain free variables."
+  (if (perm-p e)
+      e
+      (let ((*intern-perm* t))
+        (with-memo (lookup store)
+          (labels ((go1 (e)
+                     (if (perm-p e)
+                         e
+                         (or (lookup e 0)
+                             (store e 0
+                                    (etypecase e
+                                      (app (mk-app (go1 (app-fn e)) (go1 (app-arg e))))
+                                      (lam (mk-lam (go1 (binder-dom e)) (go1 (binder-body e))
+                                                   (binder-bname e) (binder-bi e)))
+                                      (pi (mk-pi (go1 (binder-dom e)) (go1 (binder-body e))
+                                                 (binder-bname e) (binder-bi e)))
+                                      (let-e (mk-let (go1 (let-e-type e)) (go1 (let-e-val e))
+                                                     (go1 (let-e-body e)) (let-e-bname e)))
+                                      (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e))))
+                                      (bvar (mk-bvar (bvar-idx e)))
+                                      (sort (mk-sort (sort-level e)))
+                                      (natlit (mk-natlit (natlit-val e)))
+                                      (strlit (mk-strlit (strlit-val e)))))))))
+            (go1 e))))))
+
+(defmacro keep-perm (tab key key2 form)
+  "Return FORM's value, recording a permanent copy in TAB under KEY/KEY2."
+  (let ((r (gensym)))
+    `(let ((,r ,form))
+       (if (has-fvar-p ,r)
+           ,r
+           (stab-put ,tab ,key ,key2 (promote ,r))))))
 
 (defmacro cached ((tab key &optional key2) &body body)
   "Return the cached value of KEY (and KEY2) in TAB, computing it with BODY."
@@ -113,10 +163,22 @@
 
 (defun infer (e &optional infer-only)
   (when (has-loose-bvars-p e) (kfail "unexpected loose bound variable"))
-  (if infer-only
-      (or (stab-get *infer-cache* e nil)
-          (cached (*infer-only-cache* e) (infer-core e t)))
-      (cached (*infer-cache* e) (infer-core e nil))))
+  (if (perm-p e)
+      (if infer-only
+          (or (stab-get *g-infer-cache* e nil)
+              (stab-get *g-infer-only-cache* e nil)
+              (keep-perm *g-infer-only-cache* e nil
+                         (or (stab-get *infer-cache* e nil)
+                             (cached (*infer-only-cache* e) (infer-core e t)))))
+          (if (has-lparam-p e)
+              (cached (*infer-cache* e) (infer-core e nil))
+              (or (stab-get *g-infer-cache* e nil)
+                  (keep-perm *g-infer-cache* e nil
+                             (cached (*infer-cache* e) (infer-core e nil))))))
+      (if infer-only
+          (or (stab-get *infer-cache* e nil)
+              (cached (*infer-only-cache* e) (infer-core e t)))
+          (cached (*infer-cache* e) (infer-core e nil)))))
 
 (defun infer-core (e infer-only)
   (etypecase e
@@ -584,6 +646,13 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
 (defun whnf (e)
   (typecase e
     ((or bvar sort pi lam natlit strlit) e)
+    (t (if (perm-p e)
+           (or (stab-get *g-whnf-cache* e nil)
+               (keep-perm *g-whnf-cache* e nil (whnf-1 e)))
+           (whnf-1 e)))))
+
+(defun whnf-1 (e)
+  (typecase e
     (t (or (stab-get *whnf-cache* e nil)
            (stab-put *whnf-cache* e nil
                  (let ((t1 (whnf-core e)))
@@ -599,11 +668,16 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
 (defun is-def-eq (t1 s1)
   (or (eq t1 s1)
       (stab-get *eqv-cache* t1 s1)
-      (let ((r (is-def-eq-core t1 s1)))
-        (when r
-          (stab-put *eqv-cache* t1 s1 t)
-          (stab-put *eqv-cache* s1 t1 t))
-        r)))
+      (let ((global (and (perm-p t1) (perm-p s1))))
+        (or (and global (stab-get *g-eqv-cache* t1 s1))
+            (let ((r (is-def-eq-core t1 s1)))
+              (when r
+                (stab-put *eqv-cache* t1 s1 t)
+                (stab-put *eqv-cache* s1 t1 t)
+                (when global
+                  (stab-put *g-eqv-cache* t1 s1 t)
+                  (stab-put *g-eqv-cache* s1 t1 t)))
+              r)))))
 
 (defun is-def-eq-binding (t1 s1)
   "T1 and S1 are both lambdas or both pis."

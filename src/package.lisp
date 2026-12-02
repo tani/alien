@@ -18,14 +18,13 @@
 
 (declaim (inline mix))
 (defun mix (a b)
-  "64-bit avalanche mix of two non-negative fixnums (splitmix64 finaliser)."
+  "Mix two non-negative fixnums into a hash: a multiply-add and two
+xorshift-multiply rounds."
   (declare (type (and fixnum unsigned-byte) a b) (optimize (speed 3) (safety 0)))
-  (let* ((h (logand (+ (logand (* a #x9E3779B97F4A7C15) #xFFFFFFFFFFFFFFFF) b) #xFFFFFFFFFFFFFFFF))
-         (h (logxor h (ash h -30)))
-         (h (logand (* h #xBF58476D1CE4E5B9) #xFFFFFFFFFFFFFFFF))
-         (h (logxor h (ash h -27)))
-         (h (logand (* h #x94D049BB133111EB) #xFFFFFFFFFFFFFFFF))
-         (h (logxor h (ash h -31))))
+  (let* ((h (logand (+ (* a #x9E3779B97F4A7C15) b) #xFFFFFFFFFFFFFFFF))
+         (h (logxor h (ash h -32)))
+         (h (logand (* h #xD6E8FEB86659FD93) #xFFFFFFFFFFFFFFFF))
+         (h (logxor h (ash h -29))))
     (declare (type (unsigned-byte 64) h))
     (logand h most-positive-fixnum)))
 

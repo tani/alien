@@ -89,6 +89,8 @@
         (*const-type-cache* (make-stab)) (*const-value-cache* (make-stab))
         (*global-const-type-cache* (make-stab 65536))
         (*global-const-value-cache* (make-stab 65536))
+        (*g-infer-cache* (make-stab 65536)) (*g-infer-only-cache* (make-stab 65536))
+        (*g-whnf-cache* (make-stab 65536)) (*g-eqv-cache* (make-stab 65536))
         (*level-table* (copy-equal-table *level-table*))
         (*normalize-cache* (make-hash-table :test 'eq))
         (*leq-cache* (make-hash-table :test 'equal)))

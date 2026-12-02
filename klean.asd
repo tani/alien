@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Build the standalone executable (build/klean) with `make build`, which
 ;;;; compiles the system in one SBCL process and then runs
-;;;;   sbcl --dynamic-space-size 64GB --control-stack-size 64MB \
+;;;;   sbcl --dynamic-space-size 16GB --control-stack-size 64MB \
 ;;;;        --non-interactive --eval '(require :asdf)' \
 ;;;;        --eval '(asdf:load-asd (truename "klean.asd"))' \
 ;;;;        --eval '(asdf:make :klean)'

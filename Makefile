@@ -1,6 +1,6 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SBCL ?= sbcl
-SBCL_RUNTIME := --dynamic-space-size 64GB --control-stack-size 64MB
+SBCL_RUNTIME := --dynamic-space-size 16GB --control-stack-size 64MB
 KLEAN := $(ROOT)/build/klean
 STD ?= $(ROOT)/reference/nano-lean/.local/std-v4.34.1.ndjson
 NANO_LEAN ?= $(ROOT)/reference/nano-lean/target/release/nl-fast
