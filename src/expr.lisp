@@ -183,12 +183,14 @@ after an unusually large declaration."
   (let ((h (gensym)) (cf (gensym)))
     `(let ((,h (logand ,hashform #xFFFFFFFF)) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
-       ;; A node with a scratch-table child can only be in the scratch table;
-       ;; otherwise look in the permanent table first.
-       (or (and (not *intern-perm*)
-                (probe-tab *temp-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
-           (and (not (logtest ,cf +temp+))
+       ;; A node with a scratch-table child can only be in the scratch table.
+       ;; Otherwise the permanent table is searched first, so that a node
+       ;; built in the scratch table before its permanent twin existed is
+       ;; not returned in its place.
+       (or (and (not (logtest ,cf +temp+))
                 (probe-tab *perm-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
+           (and (not *intern-perm*)
+                (probe-tab *temp-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
            (htab-insert (if *intern-perm* *perm-tab* *temp-tab*)
                         (let ((,x ,h) (fl (if *intern-perm* ,cf (logior ,cf +temp+))))
                           (declare (ignorable ,x) (type fixnum fl)

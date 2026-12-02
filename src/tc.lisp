@@ -275,6 +275,15 @@ expose the next binder)."
 ;;; ------------------------------------------------------------------
 ;;; Weak head normal form
 
+(defun whnf-core-stuck-head-p (f)
+  "Can no head step apply to an application with head F?"
+  (typecase f
+    (const (let ((c (find-const (const-name f))))
+             (not (and c (member (cinfo-kind c) '(:rec :quot))))))
+    (fvar (null (fvar-value f)))
+    ((or sort pi natlit strlit) t)
+    (t nil)))
+
 (defun whnf-core (e &optional cheap-rec cheap-proj)
   (typecase e
     ((or bvar sort pi lam natlit strlit const) e)
@@ -286,21 +295,9 @@ expose the next binder)."
                  (whnf-core-1 e cheap-rec cheap-proj)))))))
 
 (defun whnf-core-1 (e cheap-rec cheap-proj)
-  (etypecase e
-    (app
-     (let* ((f0 (get-app-fn e))
-            (f (whnf-core f0 cheap-rec cheap-proj)))
-       (cond ((lam-p f)
-              (whnf-core (beta-args f (nth-value 1 (get-app-args e))) cheap-rec cheap-proj))
-             ((eq f f0)
-              ;; The head is already in whnf: only a recursor or quotient
-              ;; application can still reduce.  No argument vector needed.
-              (let ((r (reduce-recursor e cheap-rec cheap-proj)))
-                (if r (whnf-core r cheap-rec cheap-proj) e)))
-             (t (whnf-core (mk-app-vec f (nth-value 1 (get-app-args e))) cheap-rec cheap-proj)))))
-    (let-e (whnf-core (instantiate1 (let-e-body e) (let-e-val e)) cheap-rec cheap-proj))
-    (proj (let ((r (reduce-proj e cheap-rec cheap-proj)))
-            (if r (whnf-core r cheap-rec cheap-proj) e)))))
+  (if (and (app-p e) (whnf-core-stuck-head-p (get-app-fn e)))
+      e
+      (run-head e nil nil cheap-rec cheap-proj)))
 
 (defun reduce-proj (e cheap-rec cheap-proj)
   (let ((c (if cheap-proj
@@ -411,6 +408,116 @@ expose the next binder)."
                            (rhs (mk-app-vec rhs margs (- (length margs) nfields) (length margs))))
                       (mk-app-vec rhs args (1+ major-idx) (length args)))))))))))))
 
+;;; ------------------------------------------------------------------
+;;; Lazy head reduction
+;;;
+;;; WHNF-CORE and delta unfolding run a Krivine-style machine: a term, an
+;;; environment for its loose bound variables and a stack of pending
+;;; arguments.  Beta and zeta steps push the argument (a closure) onto the
+;;; environment instead of substituting it into the whole body, so the parts
+;;; of a body that the head never reaches (unused match arms, discarded
+;;; arguments) are never copied.  When no head step applies, the residual
+;;; term and the remaining arguments are materialised; the result is the
+;;; same term the substituting reduction builds.
+
+;;; An environment or stack entry is a term, or a closure (TERM . ENV); once a
+;;; closure is materialised it becomes (VALUE . T).  ENV is a list, so T
+;;; marks the materialised form.
+
+(declaim (inline env-entry))
+(defun env-entry (term env)
+  "An entry for TERM under ENV: TERM itself when it does not depend on ENV."
+  (if (or (null env) (= 0 (expr-bvr term))) term (cons term env)))
+
+(defun entry-value (x)
+  (if (consp x)
+      (if (eq (cdr x) t)
+          (car x)
+          (let ((v (materialize (car x) (cdr x))))
+            (setf (car x) v (cdr x) t)
+            v))
+      x))
+
+(defun materialize (e env)
+  "Substitute ENV (innermost binder first) into the loose bound variables of E."
+  (let ((n (min (expr-bvr e) (length env))))
+    (declare (fixnum n))
+    (if (= n 0)
+        e
+        (let ((vec (make-array n)))
+          (loop for i fixnum below n for x in env do (setf (svref vec i) x))
+          (with-memo (lookup store)
+            (labels ((go1 (e d)
+                       (declare (fixnum d))
+                       (if (<= (expr-bvr e) d)
+                           e
+                           (or (lookup e d)
+                               (store e d
+                                      (etypecase e
+                                        (bvar (let ((j (- (bvar-idx e) d)))
+                                                (if (< j n)
+                                                    (let ((v (entry-value (svref vec j))))
+                                                      (if (or (= d 0) (not (has-loose-bvars-p v)))
+                                                          v
+                                                          (lift-loose v d)))
+                                                    (mk-bvar (- (bvar-idx e) n)))))
+                                        (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
+                                        (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
+                                                     (binder-bname e) (binder-bi e)))
+                                        (pi (mk-pi (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
+                                                   (binder-bname e) (binder-bi e)))
+                                        (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
+                                                       (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
+                                        (proj (mk-proj (proj-sname e) (proj-idx e)
+                                                       (go1 (proj-struct e) d)))))))))
+              (go1 e 0)))))))
+
+(defun run-head (e env stack cheap-rec cheap-proj)
+  "Head-reduce E under ENV applied to the entries on STACK (first argument
+first) by beta, zeta, projection and iota steps; return the result as a term."
+  ;; BASE is the last application whose spine was unwound (under BASE-ENV);
+  ;; while no step has been taken since, BASE applied to BASE-REST is the
+  ;; state.  Materialising BASE itself keeps its closed subterms, so the
+  ;; result shares them with the substituting reduction.
+  (let ((base nil) (base-env nil) (base-rest nil))
+    (flet ((moved () (setf base nil)))
+      (loop
+        (typecase e
+          (app (setf base e base-env env base-rest stack)
+               (loop while (app-p e)
+                     do (push (env-entry (app-arg e) env) stack)
+                        (setf e (app-fn e))))
+          (lam (if stack
+                   (progn (moved) (setf env (cons (pop stack) env) e (binder-body e)))
+                   (return)))
+          (bvar (moved)
+                (let ((x (nth (bvar-idx e) env)))
+                  (cond ((not (consp x)) (setf e x env nil))
+                        ((eq (cdr x) t) (setf e (car x) env nil))
+                        (t (setf e (car x) env (cdr x))))))
+          (let-e (moved) (setf env (cons (env-entry (let-e-val e) env) env) e (let-e-body e)))
+          (fvar (if (fvar-value e) (progn (moved) (setf e (fvar-value e) env nil)) (return)))
+          (proj (let* ((p (materialize e env))
+                       (r (reduce-proj p cheap-rec cheap-proj)))
+                  (if r (progn (moved) (setf e r env nil)) (return))))
+          (const (let ((c (and stack (find-const (const-name e)))))
+                   (if (and c (member (cinfo-kind c) '(:rec :quot)))
+                       (let* ((app (if base
+                                       (let ((r (materialize base base-env)))
+                                         (dolist (x base-rest r) (setf r (mk-app r (entry-value x)))))
+                                       (mk-app-list e (mapcar #'entry-value stack))))
+                              (r (reduce-recursor app cheap-rec cheap-proj)))
+                         (if r
+                             (progn (moved) (setf e r env nil stack nil))
+                             (return-from run-head app)))
+                       (return))))
+          (t (return))))
+      (if base
+          (let ((r (materialize base base-env)))
+            (dolist (x base-rest r) (setf r (mk-app r (entry-value x)))))
+          (let ((r (materialize e env)))
+            (dolist (x stack r) (setf r (mk-app r (entry-value x)))))))))
+
 (defun unfold-definition-core (e)
   (when (const-p e)
     (let ((c (find-const (const-name e))))
@@ -418,23 +525,14 @@ expose the next binder)."
                  (= (length (cinfo-lparams c)) (length (const-levels e))))
         (const-value-inst e c)))))
 
-(defun beta-args (f args)
-  "Head-beta reduce F applied to ARGS: instantiate as many leading lambdas as
-there are arguments at once, then apply the rest."
-  (let ((n (length args)) (m 0) (b f))
-    (declare (fixnum n m))
-    (loop while (and (lam-p b) (< m n))
-          do (setf b (binder-body b)) (incf m))
-    (mk-app-vec (instantiate-rev b args m) args m n)))
-
-(defun unfold-definition (e)
-  "Delta-unfold the head constant of E and head-beta reduce the result.
-Every caller continues with whnf-core, which would perform the same beta
-step on the rebuilt application; doing it here skips that intermediate term."
-  (if (app-p e)
+(defun unfold-whnf-core (e)
+  "WHNF-CORE of the delta unfolding of E, or NIL when E's head does not unfold."
+  (or (stab-get *whnf-core-cache* e 1)
       (let ((v (unfold-definition-core (get-app-fn e))))
-        (and v (beta-args v (nth-value 1 (get-app-args e)))))
-      (unfold-definition-core e)))
+        (when v
+          (let ((stack '()) (x e))
+            (loop while (app-p x) do (push (app-arg x) stack) (setf x (app-fn x)))
+            (stab-put *whnf-core-cache* e 1 (run-head v nil stack nil nil)))))))
 
 (defun get-delta-info (e)
   "Return cinfo if E's head is an unfoldable constant."
@@ -488,13 +586,12 @@ step on the rebuilt application; doing it here skips that intermediate term."
     ((or bvar sort pi lam natlit strlit) e)
     (t (or (stab-get *whnf-cache* e nil)
            (stab-put *whnf-cache* e nil
-                 (let ((x e))
+                 (let ((t1 (whnf-core e)))
                    (loop
-                     (let ((t1 (whnf-core x)))
-                       (let ((v (reduce-nat t1)))
-                         (when v (return v)))
-                       (let ((next (unfold-definition t1)))
-                         (if next (setf x next) (return t1)))))))))))
+                     (let ((v (reduce-nat t1)))
+                       (when v (return v)))
+                     (let ((next (unfold-whnf-core t1)))
+                       (if next (setf t1 next) (return t1))))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Definitional equality
@@ -601,11 +698,11 @@ step on the rebuilt application; doing it here skips that intermediate term."
   "Return (values result tn sn) where result is :true/:false/nil(continue)/:unknown."
   (let ((dt (get-delta-info tn)) (ds (get-delta-info sn)))
     (cond ((and (null dt) (null ds)) (return-from lazy-delta-reduction-step (values :unknown tn sn)))
-          ((and dt (null ds)) (setf tn (whnf-core (unfold-definition tn))))
-          ((and (null dt) ds) (setf sn (whnf-core (unfold-definition sn))))
+          ((and dt (null ds)) (setf tn (unfold-whnf-core tn)))
+          ((and (null dt) ds) (setf sn (unfold-whnf-core sn)))
           (t (let ((c (hint-compare dt ds)))
-               (cond ((< c 0) (setf tn (whnf-core (unfold-definition tn))))
-                     ((> c 0) (setf sn (whnf-core (unfold-definition sn))))
+               (cond ((< c 0) (setf tn (unfold-whnf-core tn)))
+                     ((> c 0) (setf sn (unfold-whnf-core sn)))
                      (t
                       (when (and (app-p tn) (app-p sn) (eq dt ds) (integerp (cinfo-hints dt)))
                         (progn
@@ -616,8 +713,8 @@ step on the rebuilt application; doing it here skips that intermediate term."
                                      (is-def-eq-args tn sn))
                                 (return-from lazy-delta-reduction-step (values :true tn sn))
                                 (stab-put *fail-cache* tn sn t)))))
-                      (setf tn (whnf-core (unfold-definition tn)))
-                      (setf sn (whnf-core (unfold-definition sn))))))))
+                      (setf tn (unfold-whnf-core tn))
+                      (setf sn (unfold-whnf-core sn)))))))
     (values (quick-is-def-eq tn sn) tn sn)))
 
 (defun lazy-delta-reduction (tn sn)
