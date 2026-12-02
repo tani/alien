@@ -15,6 +15,10 @@
 (defvar *fail-cache* (make-stab))
 (defvar *const-type-cache* (make-stab))
 (defvar *const-value-cache* (make-stab))
+(declaim (type stab *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
+               *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)
+         (sb-ext:always-bound *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
+                              *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*))
 
 (defun reset-tc-caches ()
   (mapc #'stab-clear (list *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
@@ -37,6 +41,8 @@
 ;;; in the scratch table and use the per-declaration caches.
 (defvar *global-const-type-cache* (make-stab 65536))
 (defvar *global-const-value-cache* (make-stab 65536))
+(declaim (type stab *global-const-type-cache* *global-const-value-cache*)
+         (sb-ext:always-bound *global-const-type-cache* *global-const-value-cache*))
 
 (defmacro const-inst (e c accessor local global)
   `(if (cinfo-added ,c)

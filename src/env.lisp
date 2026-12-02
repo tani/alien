@@ -10,6 +10,7 @@
   (value nil)
   (hints nil)                       ; :opaque | :abbrev | integer height (defs)
   (added nil)                       ; t once checked & added to the environment
+  (pos -1 :type fixnum)             ; position of its top-level declaration, see *VISIBLE-LIMIT*
   ;; inductive
   (nparams 0 :type fixnum)
   (nindices 0 :type fixnum)
@@ -49,10 +50,17 @@
 
 (defvar *quot-initialized* nil)
 
+(defvar *visible-limit* most-positive-fixnum
+  "Only constants of declarations before this position are visible.  The
+parallel checker adds every declaration first and then checks declaration
+K with the limit K, so a declaration still cannot refer to itself or to a
+later one.")
+(declaim (type fixnum *visible-limit*) (sb-ext:always-bound *visible-limit*))
+
 (declaim (inline find-const))
 (defun find-const (n)
   (let ((c (name-decl n)))
-    (and c (cinfo-added c) c)))
+    (and c (cinfo-added c) (< (cinfo-pos c) *visible-limit*) c)))
 
 (defun get-const (n)
   (or (find-const n) (kfail "unknown constant '~A'" (name-to-string n))))

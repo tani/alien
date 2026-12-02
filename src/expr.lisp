@@ -20,7 +20,7 @@
 (defmacro pack-info (hash bvr flags &optional (bi 0))
   `(logior (ash (logand ,hash #xFFFFFFFF) 30) (ash ,bvr 6) (ash ,bi 4) ,flags))
 
-;; The importer inlines the constructors of compound nodes.
+;; The importer and the hash-consing constructors inline these.
 (declaim (sb-ext:maybe-inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
 
 (defstruct (expr (:constructor nil) (:copier nil))
@@ -104,6 +104,10 @@
 (defvar *perm-tab* (make-htab (expt 2 16)))
 (defvar *temp-tab* (make-htab 4096 t))
 (defvar *intern-perm* t "When true, new nodes go into the permanent table.")
+;;; Always bound (each worker thread rebinds them), so reads skip the
+;;; unbound-variable check.
+(declaim (type htab *perm-tab* *temp-tab*)
+         (sb-ext:always-bound *perm-tab* *temp-tab* *intern-perm*))
 
 (defun htab-grow (tab)
   (let* ((old (htab-vec tab))
@@ -128,7 +132,7 @@
 
 (defun htab-insert (tab x)
   (declare (optimize (speed 3) (safety 0)))
-  (when (> (* 2 (htab-count tab)) (length (htab-vec tab))) (htab-grow tab))
+  (when (> (htab-count tab) (ash (length (htab-vec tab)) -1)) (htab-grow tab))
   (let* ((vec (htab-vec tab)) (hs (htab-hashes tab)) (mask (1- (length vec)))
          (h (expr-hash x))
          (i (logand h mask)))
@@ -160,7 +164,9 @@ after an unusually large declaration."
   (let ((vec (gensym)) (hs (gensym)) (mask (gensym)) (i (gensym)) (eh (gensym)))
     `(let* ((,vec (htab-vec ,tab)) (,hs (htab-hashes ,tab))
             (,mask (1- (length ,vec))) (,i (logand ,h ,mask)))
-       (declare (fixnum ,i ,mask) (simple-vector ,vec) (hvec ,hs))
+       ;; I stays below the power-of-two table length, which HS shares.
+       (declare (fixnum ,i ,mask) (simple-vector ,vec) (hvec ,hs)
+                (optimize (speed 3) (safety 0)))
        (loop (let ((,eh (aref ,hs ,i)))
                (declare (fixnum ,eh))
                (cond ((= ,eh -1) (return nil))
@@ -185,7 +191,8 @@ after an unusually large declaration."
                 (probe-tab *perm-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
            (htab-insert (if *intern-perm* *perm-tab* *temp-tab*)
                         (let ((,x ,h) (fl (if *intern-perm* ,cf (logior ,cf +temp+))))
-                          (declare (ignorable ,x) (type fixnum fl))
+                          (declare (ignorable ,x) (type fixnum fl)
+                                   (inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
                           ,make))))))
 
 (defun lower-bvr (n) (if (> n 0) (1- n) 0))
@@ -369,6 +376,7 @@ key caches that outlive a declaration."
     (declare (type (unsigned-byte 40) h2))
     (logand (+ (logand (expr-hash k1) #xFFFFFFFFFF) (* 40503 h2)) mask)))
 
+(declaim (sb-ext:maybe-inline stab-get))
 (defun stab-get (tab k1 k2)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((keys (stab-k1 tab)) (mask (1- (length keys)))
@@ -393,7 +401,7 @@ key caches that outlive a declaration."
 
 (defun stab-put (tab k1 k2 val)
   (declare (optimize (speed 3) (safety 0)))
-  (when (>= (* 2 (1+ (stab-count tab))) (length (stab-k1 tab)))
+  (when (>= (1+ (stab-count tab)) (ash (length (stab-k1 tab)) -1))
     (stab-rehash tab (* 2 (length (stab-k1 tab)))))
   (let* ((keys (stab-k1 tab)) (mask (1- (length keys)))
          (i (stab-index k1 k2 mask)))
@@ -429,7 +437,9 @@ key caches that outlive a declaration."
 
 (defvar *memo-pool* (make-array 8 :adjustable t :fill-pointer 0))
 (defvar *memo-depth* 0)
-(declaim (fixnum *memo-depth*))
+(declaim (fixnum *memo-depth*)
+         (type (and vector (not simple-array)) *memo-pool*)
+         (sb-ext:always-bound *memo-pool* *memo-depth*))
 
 (defun memo-acquire (depth)
   (declare (fixnum depth))
@@ -446,7 +456,7 @@ Memoisation starts once the traversal has visited 32 nodes."
        (declare (fixnum ,cnt))
        (flet ((,lookup (node off)
                 (if ,m
-                    (stab-get ,m node off)
+                    (locally (declare (inline stab-get)) (stab-get ,m node off))
                     (progn (when (> (incf ,cnt) 32) (setf ,m (memo-acquire *memo-depth*)))
                            nil)))
               (,store (node off r)
@@ -461,7 +471,9 @@ Memoisation starts once the traversal has visited 32 nodes."
       e
       (with-memo (lookup store)
         (labels ((go1 (e d)
-                   (declare (fixnum d))
+                   ;; E is always a node and D a binder depth (callers of
+                   ;; INSTANTIATE-REV keep START+N within SUBST).
+                   (declare (fixnum d) (optimize (speed 3) (safety 0)))
                    (if (<= (expr-bvr e) d)
                        e
                        (or (lookup e d)
@@ -486,7 +498,9 @@ SUBST[START..START+N) lists the values outermost binder first."
       e
       (with-memo (lookup store)
         (labels ((go1 (e d)
-                   (declare (fixnum d))
+                   ;; E is always a node and D a binder depth (callers of
+                   ;; INSTANTIATE-REV keep START+N within SUBST).
+                   (declare (fixnum d) (optimize (speed 3) (safety 0)))
                    (if (<= (expr-bvr e) d)
                        e
                        (or (lookup e d)
@@ -530,7 +544,9 @@ SUBST[START..START+N) lists the values outermost binder first."
       e
       (with-memo (lookup store)
         (labels ((go1 (e d)
-                   (declare (fixnum d))
+                   ;; E is always a node and D a binder depth (callers of
+                   ;; INSTANTIATE-REV keep START+N within SUBST).
+                   (declare (fixnum d) (optimize (speed 3) (safety 0)))
                    (if (not (has-fvar-p e))
                        e
                        (or (lookup e d)
@@ -574,6 +590,7 @@ SUBST[START..START+N) lists the values outermost binder first."
       (with-memo (lookup store)
         (labels ((lv (l) (level-instantiate l params levels))
                  (go1 (e)
+                   (declare (optimize (speed 3) (safety 0)))
                    (if (not (has-lparam-p e))
                        e
                        (or (lookup e 0)

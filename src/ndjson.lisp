@@ -857,31 +857,11 @@ lines before this chunk; return the count after it."
         (kfail "line ~D: ~A" line (kernel-error-message e))))
     line))
 
-;;; The import allocates most of its memory at once and keeps all of it, so
-;;; the heap is backed by transparent huge pages while importing; this
-;;; saves most page faults.  Huge pages are turned off again for checking,
-;;; where they slow the garbage collector down.  The advice is only a hint:
-;;; it fails harmlessly where Linux THP is unavailable.
-
-(defconstant +madv-hugepage+ 14)
-(defconstant +madv-nohugepage+ 15)
-
-(defun heap-advise (advice)
-  #+linux
-  (ignore-errors
-   (sb-alien:alien-funcall
-    (sb-alien:extern-alien "madvise" (function sb-alien:int sb-alien:unsigned-long
-                                               sb-alien:unsigned-long sb-alien:int))
-    sb-vm:dynamic-space-start (sb-ext:dynamic-space-size) advice))
-  #-linux (declare (ignore advice)))
-
 (defun load-ndjson (path)
   "Parse PATH, intern everything into the permanent tables, return the
 list of top-level declarations (cinfos) in file order."
   (init-keys)
-  (heap-advise +madv-hugepage+)
-  (unwind-protect (import-file path)
-    (heap-advise +madv-nohugepage+)))
+  (import-file path))
 
 (defun import-file (path)
   ;; HAVE: bytes of a partial line kept at the front of BUF.

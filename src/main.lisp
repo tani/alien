@@ -12,23 +12,25 @@
     (setf *prop* (mk-sort *level-zero*)
           *type0* (mk-sort (mk-succ *level-zero*)))))
 
-(defun check-one (c &key (verbose nil))
-  (when verbose (format *error-output* "~&checking ~A~%" (name-to-string (cinfo-name c))) (finish-output *error-output*))
+(defun check-decl-result (c)
+  "Check C; return NIL when it is accepted, else the error message."
   (let ((*intern-perm* nil))
     (unwind-protect
-         (handler-case
-             (progn (check-decl c) (mark-added c) t)
-           (kernel-error (e)
-             (mark-added c)
-             (format *error-output* "~&error: ~A: ~A~%" (name-to-string (cinfo-name c)) (kernel-error-message e))
-             nil)
-           (storage-condition (e)
-             (mark-added c)
-             (format *error-output* "~&error: ~A: resource exhausted (~A)~%" (name-to-string (cinfo-name c))
-                     (type-of e))
-             nil))
+         (handler-case (progn (check-decl c) nil)
+           (kernel-error (e) (kernel-error-message e))
+           (storage-condition (e) (format nil "resource exhausted (~A)" (type-of e))))
       (reset-tc-caches)
       (reset-temp-tab))))
+
+(defun report-error (c msg)
+  (format *error-output* "~&error: ~A: ~A~%" (name-to-string (cinfo-name c)) msg))
+
+(defun check-one (c &key (verbose nil))
+  (when verbose (format *error-output* "~&checking ~A~%" (name-to-string (cinfo-name c))) (finish-output *error-output*))
+  (let ((msg (check-decl-result c)))
+    (mark-added c)
+    (when msg (report-error c msg))
+    (null msg)))
 
 (defun decl-count (c)
   (if (eq (cinfo-kind c) :induct)
@@ -36,40 +38,145 @@
         (+ (length (ind-block-types b)) (length (ind-block-ctors b)) (length (ind-block-recs b))))
       1))
 
-(defun check-file (path &key only limit verbose (progress t) (skip 0))
+(defun set-decl-pos (c pos)
+  (if (eq (cinfo-kind c) :induct)
+      (let ((b (cinfo-block c)))
+        (dolist (x (append (ind-block-types b) (ind-block-ctors b) (ind-block-recs b)))
+          (setf (cinfo-pos x) pos)))
+      (setf (cinfo-pos c) pos)))
+
+;;; ------------------------------------------------------------------
+;;; Parallel checking
+;;;
+;;; Inductive blocks and the quotient extend the environment while they are
+;;; checked, so they are checked in order on the main thread; every other
+;;; declaration is only added there, and checked afterwards by a worker
+;;; thread, which sees just the declarations before it (*VISIBLE-LIMIT*).
+;;; Each worker has its own scratch and permanent hash-consing tables,
+;;; caches and level tables; the shared state (imported terms, names, the
+;;; environment) is only read.
+
+(defun cpu-count ()
+  (or (ignore-errors
+       (sb-alien:alien-funcall
+        (sb-alien:extern-alien "sysconf" (function sb-alien:long sb-alien:int))
+        84))                            ; _SC_NPROCESSORS_ONLN
+      1))
+
+(defun clone-htab (tab)
+  (let ((new (copy-structure tab)))
+    (setf (htab-vec new) (copy-seq (htab-vec tab))
+          (htab-hashes new) (copy-seq (htab-hashes tab))
+          (htab-log new) nil)
+    new))
+
+(defun copy-equal-table (table)
+  (let ((new (make-hash-table :test 'equal :size (max 16 (hash-table-count table)))))
+    (maphash (lambda (k v) (setf (gethash k new) v)) table)
+    new))
+
+(defun call-with-worker-state (fn)
+  (let ((*perm-tab* (clone-htab *perm-tab*))
+        (*temp-tab* (make-htab 4096 t))
+        (*intern-perm* nil)
+        (*memo-pool* (make-array 8 :adjustable t :fill-pointer 0))
+        (*memo-depth* 0)
+        (*fvar-counter* *fvar-counter*)
+        (*lparams* '())
+        (*infer-cache* (make-stab)) (*infer-only-cache* (make-stab))
+        (*whnf-core-cache* (make-stab)) (*whnf-cache* (make-stab))
+        (*eqv-cache* (make-stab)) (*fail-cache* (make-stab))
+        (*const-type-cache* (make-stab)) (*const-value-cache* (make-stab))
+        (*global-const-type-cache* (make-stab 65536))
+        (*global-const-value-cache* (make-stab 65536))
+        (*level-table* (copy-equal-table *level-table*))
+        (*normalize-cache* (make-hash-table :test 'eq))
+        (*leq-cache* (make-hash-table :test 'equal)))
+    (funcall fn)))
+
+(defun check-in-parallel (work jobs)
+  "WORK is a vector of (position . cinfo).  Return a vector of results
+(NIL or an error message) in the same order."
+  (let* ((n (length work))
+         (results (make-array n :initial-element nil))
+         (next (list 0)))
+    (flet ((worker ()
+             (call-with-worker-state
+              (lambda ()
+                (loop (let ((k (sb-ext:atomic-incf (car next))))
+                        (when (>= k n) (return))
+                        (destructuring-bind (pos . c) (svref work k)
+                          (setf (svref results k)
+                                (let ((*visible-limit* pos)) (check-decl-result c))))))))))
+      (let ((threads (loop repeat (min jobs n)
+                           collect (sb-thread:make-thread #'worker :name "klean worker"))))
+        (mapc #'sb-thread:join-thread threads)))
+    results))
+
+(defun check-file (path &key only limit verbose (progress t) (skip 0) (jobs 1))
   (init-globals)
   (let* ((t0 (now))
          (decls (load-ndjson path))
          (t1 (now))
          (ok 0) (bad 0) (constants 0)
-         (only-names only))
+         (only-names only)
+         (parallel (and (> jobs 1) (not verbose)))
+         (work '()))
     (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
             (length decls) (htab-count *perm-tab*) (- t1 t0))
     (let ((t2 (now)) (i 0))
       (dolist (c decls)
         (when (and limit (>= i limit)) (return))
         (incf i)
-        (if (or (<= i skip) (and only-names (not (member (name-to-string (cinfo-name c)) only-names :test #'string=))))
-            (mark-added c)
-            (progn
-              (incf constants (decl-count c))
-              (if (check-one c :verbose verbose) (incf ok) (incf bad))
-              (when (and progress (zerop (mod (+ ok bad) 10000)))
-                (format *error-output* "~&  ~D declarations checked (~,1Fs)~%" (+ ok bad) (- (now) t2))))))
+        (set-decl-pos c i)
+        (cond ((or (<= i skip)
+                   (and only-names (not (member (name-to-string (cinfo-name c)) only-names
+                                                :test #'string=))))
+               (mark-added c))
+              ((and parallel (not (member (cinfo-kind c) '(:induct :quot))))
+               (incf constants (decl-count c))
+               (mark-added c)
+               (push (cons i c) work))
+              (t
+               (incf constants (decl-count c))
+               (if (check-one c :verbose verbose) (incf ok) (incf bad))
+               (when (and progress (not parallel) (zerop (mod (+ ok bad) 10000)))
+                 (format *error-output* "~&  ~D declarations checked (~,1Fs)~%" (+ ok bad) (- (now) t2))))))
+      (when work
+        (let* ((work (coerce (nreverse work) 'simple-vector))
+               (results (check-in-parallel work jobs)))
+          (loop for (nil . c) across work
+                for msg across results
+                do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
       (let ((t3 (now)))
         (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
                 ok constants bad (- t1 t0) (- t3 t2))
         (values bad ok)))))
 
+;;; Garbage collector settings.  The run allocates about 10 GB, nearly all
+;;; of it short-lived, so the nursery is large.  SBCL gives free pages back to
+;;; the OS (MADV_DONTNEED) after every collection of generation 1 or older;
+;;; touching them again costs a page fault each, and page faults get much
+;;; slower when several threads take them at once.  Raising the runtime's
+;;; small_generation_limit keeps the pages.
+
+(defun tune-gc ()
+  (setf (sb-ext:bytes-consed-between-gcs) (* 512 1024 1024))
+  (ignore-errors
+   (setf (sb-alien:extern-alien "small_generation_limit" sb-alien:char) 7)))
+
 (defun usage ()
-  (format *error-output* "usage: klean [--only NAME]... [--limit N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
+  (format *error-output* "usage: klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
   (sb-ext:exit :code 2))
 
 (defun main (&optional (args (uiop:command-line-arguments)))
-  (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu))
+  (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu)
+        (jobs (min 8 (cpu-count))))
     (loop while args
           do (let ((a (pop args)))
-               (cond ((string= a "--only") (push (or (pop args) (usage)) only))
+               (cond ((or (string= a "-j") (string= a "--jobs"))
+                      (setf jobs (max 1 (parse-integer (or (pop args) (usage))))))
+                     ((string= a "--only") (push (or (pop args) (usage)) only))
                      ((string= a "--limit") (setf limit (parse-integer (or (pop args) (usage)))))
                      ((string= a "--verbose") (setf verbose t))
                      ((string= a "--skip") (setf skip (parse-integer (or (pop args) (usage)))))
@@ -79,15 +186,16 @@
                      ((and (> (length a) 0) (char= (char a 0) #\-)) (usage))
                      (t (setf file a)))))
     (unless file (usage))
-    (setf (sb-ext:bytes-consed-between-gcs) (* 2048 1024 1024))
+    (tune-gc)
     (let ((bad
             (if profile
                 (let ((result nil))
                   (call-with-profiling
-                   (lambda () (setf result (check-file file :only only :limit limit :verbose verbose :skip skip)))
+                   (lambda () (setf result (check-file file :only only :limit limit :verbose verbose
+                                                       :skip skip :jobs 1)))
                    profile mode)
                   result)
-                (check-file file :only only :limit limit :verbose verbose :skip skip))))
+                (check-file file :only only :limit limit :verbose verbose :skip skip :jobs jobs))))
       (sb-ext:exit :code (if (and bad (zerop bad)) 0 1) :abort nil))))
 
 (defun toplevel ()
