@@ -444,9 +444,10 @@ Memoisation starts once the traversal has visited 32 nodes."
                                     (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
           (go1 e d)))))
 
-(defun instantiate-rev (e subst &optional (n (length subst)))
-  "Replace loose bvar j (relative) by subst[n-1-j] for j<n; lower others by n."
-  (declare (simple-vector subst) (fixnum n))
+(defun instantiate-rev (e subst &optional (n (length subst)) (start 0))
+  "Replace loose bvar j (relative) by subst[start+n-1-j] for j<n; lower others by n.
+SUBST[START..START+N) lists the values outermost binder first."
+  (declare (simple-vector subst) (fixnum n start))
   (if (or (= n 0) (not (has-loose-bvars-p e)))
       e
       (with-memo (lookup store)
@@ -459,7 +460,11 @@ Memoisation starts once the traversal has visited 32 nodes."
                                   (etypecase e
                                     (bvar (let ((j (- (bvar-idx e) d)))
                                             (if (< j n)
-                                                (lift-loose (svref subst (- n 1 j)) d)
+                                                (let ((v (svref subst (+ start (- n 1 j)))))
+                                                  ;; closed values (the common case) need no lifting
+                                                  (if (or (= d 0) (not (has-loose-bvars-p v)))
+                                                      v
+                                                      (lift-loose v d)))
                                                 (mk-bvar (- (bvar-idx e) n)))))
                                     (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
                                     (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
@@ -470,6 +475,12 @@ Memoisation starts once the traversal has visited 32 nodes."
                                                    (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
                                     (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
           (go1 e 0)))))
+
+(defun binder-telescope-length (e pred)
+  "Number of leading binders of E satisfying PRED."
+  (let ((n 0))
+    (loop while (funcall pred e) do (incf n) (setf e (if (let-e-p e) (let-e-body e) (binder-body e))))
+    n))
 
 (defun instantiate1 (e v)
   (let ((s (make-array 1))) (setf (svref s 0) v) (instantiate-rev e s 1)))
