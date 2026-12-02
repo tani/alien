@@ -3,51 +3,55 @@
 ;;; Type checker: inference, weak head normalisation, definitional equality.
 ;;; Algorithmically this follows the Lean 4 C++ kernel (type_checker.cpp).
 
-(defun eqx (a b) (eq a b))
-(defun hashx (e) (expr-hash e))
-(sb-ext:define-hash-table-test eqx hashx)
-
-(defun pair-eq (a b) (and (eq (car a) (car b)) (eq (cdr a) (cdr b))))
-(defun pair-hash (p) (mix (expr-hash (car p)) (expr-hash (cdr p))))
-(sb-ext:define-hash-table-test pair-eq pair-hash)
-
-(defun make-expr-table () (make-hash-table :test 'eqx))
-(defun make-pair-table () (make-hash-table :test 'pair-eq))
-
 (defvar *lparams* '() "Universe parameters of the declaration being checked.")
-(defvar *infer-cache* (make-expr-table))
-(defvar *infer-only-cache* (make-expr-table))
-(defvar *whnf-core-cache* (make-expr-table))
-(defvar *whnf-cache* (make-expr-table))
-(defvar *eqv-cache* (make-pair-table))
-(defvar *fail-cache* (make-pair-table))
-(defvar *const-type-cache* (make-expr-table))
-(defvar *const-value-cache* (make-expr-table))
+
+;;; Per-declaration caches (STABs keyed by expression, or by a pair of
+;;; expressions for the equality caches).
+(defvar *infer-cache* (make-stab))
+(defvar *infer-only-cache* (make-stab))
+(defvar *whnf-core-cache* (make-stab))
+(defvar *whnf-cache* (make-stab))
+(defvar *eqv-cache* (make-stab))
+(defvar *fail-cache* (make-stab))
+(defvar *const-type-cache* (make-stab))
+(defvar *const-value-cache* (make-stab))
 
 (defun reset-tc-caches ()
-  (flet ((fresh (tab mk) (if (> (hash-table-count tab) 0) (funcall mk) tab)))
-    (setf *infer-cache* (fresh *infer-cache* #'make-expr-table)
-          *infer-only-cache* (fresh *infer-only-cache* #'make-expr-table)
-          *whnf-core-cache* (fresh *whnf-core-cache* #'make-expr-table)
-          *whnf-cache* (fresh *whnf-cache* #'make-expr-table)
-          *eqv-cache* (fresh *eqv-cache* #'make-pair-table)
-          *fail-cache* (fresh *fail-cache* #'make-pair-table)
-          *const-type-cache* (fresh *const-type-cache* #'make-expr-table)
-          *const-value-cache* (fresh *const-value-cache* #'make-expr-table))))
+  (mapc #'stab-clear (list *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
+                           *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
+
+(defmacro cached ((tab key &optional key2) &body body)
+  "Return the cached value of KEY (and KEY2) in TAB, computing it with BODY."
+  (let ((k (gensym)) (k2 (gensym)))
+    `(let ((,k ,key) (,k2 ,key2))
+       (or (stab-get ,tab ,k ,k2)
+           (stab-put ,tab ,k ,k2 (progn ,@body))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Constants
 
+;;; Universe instantiations of constants that are already in the environment
+;;; are built in the permanent table and cached for the rest of the run:
+;;; Std instantiates the same (constant, levels) pairs over and over.  Constants
+;;; not yet added (the inductive block being checked, nested auxiliaries) live
+;;; in the scratch table and use the per-declaration caches.
+(defvar *global-const-type-cache* (make-stab 65536))
+(defvar *global-const-value-cache* (make-stab 65536))
+
+(defmacro const-inst (e c accessor local global)
+  `(if (cinfo-added ,c)
+       (cached (,global ,e)
+         (let ((*intern-perm* t))
+           (instantiate-lparams (,accessor ,c) (cinfo-lparams ,c) (const-levels ,e))))
+       (cached (,local ,e)
+         (instantiate-lparams (,accessor ,c) (cinfo-lparams ,c) (const-levels ,e)))))
+
 (defun const-type-inst (e c)
   "Type of constant expression E (whose info is C), with universes instantiated."
-  (or (gethash e *const-type-cache*)
-      (setf (gethash e *const-type-cache*)
-            (instantiate-lparams (cinfo-type c) (cinfo-lparams c) (const-levels e)))))
+  (const-inst e c cinfo-type *const-type-cache* *global-const-type-cache*))
 
 (defun const-value-inst (e c)
-  (or (gethash e *const-value-cache*)
-      (setf (gethash e *const-value-cache*)
-            (instantiate-lparams (cinfo-value c) (cinfo-lparams c) (const-levels e)))))
+  (const-inst e c cinfo-value *const-value-cache* *global-const-value-cache*))
 
 ;;; ------------------------------------------------------------------
 ;;; Literals
@@ -104,11 +108,9 @@
 (defun infer (e &optional infer-only)
   (when (has-loose-bvars-p e) (kfail "unexpected loose bound variable"))
   (if infer-only
-      (or (gethash e *infer-cache*)
-          (gethash e *infer-only-cache*)
-          (setf (gethash e *infer-only-cache*) (infer-core e t)))
-      (or (gethash e *infer-cache*)
-          (setf (gethash e *infer-cache*) (infer-core e nil)))))
+      (or (stab-get *infer-cache* e nil)
+          (cached (*infer-only-cache* e) (infer-core e t)))
+      (cached (*infer-cache* e) (infer-core e nil))))
 
 (defun infer-core (e infer-only)
   (etypecase e
@@ -133,12 +135,28 @@
     (const-type-inst e c)))
 
 (defun infer-app (e)
-  (let* ((fty (ensure-pi (infer (app-fn e) nil)))
-         (aty (infer (app-arg e) nil)))
-    (unless (is-def-eq aty (binder-dom fty))
-      (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
-             (expr-to-string e) (expr-to-string aty) (expr-to-string (binder-dom fty))))
-    (instantiate1 (binder-body fty) (app-arg e))))
+  "Check an application spine F A1 ... An at once.  Each argument's type is
+compared with the binder domain instantiated with the preceding arguments;
+the body is instantiated once at the end (or whenever whnf is needed to
+expose the next binder)."
+  (multiple-value-bind (f args) (get-app-args e)
+    (let* ((n (length args))
+           (fty (infer f nil))
+           (j 0))
+      (declare (fixnum n j))
+      (dotimes (i n)
+        (unless (pi-p fty)
+          (setf fty (ensure-pi (instantiate-rev fty (subseq args j i)))
+                j i))
+        (let* ((a (svref args i))
+               (d (if (= j i) (binder-dom fty) (instantiate-rev (binder-dom fty) (subseq args j i))))
+               (aty (infer a nil)))
+          (unless (is-def-eq aty d)
+            (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
+                   (expr-to-string (mk-app-vec f args 0 (1+ i)))
+                   (expr-to-string aty) (expr-to-string d)))
+          (setf fty (binder-body fty))))
+      (instantiate-rev fty (subseq args j n)))))
 
 (defun infer-app-only (e)
   (multiple-value-bind (f args) (get-app-args e)
@@ -258,10 +276,10 @@
     ((or bvar sort pi lam natlit strlit const) e)
     (fvar (if (fvar-value e) (whnf-core (fvar-value e) cheap-rec cheap-proj) e))
     (t (let ((cacheable (not (or cheap-rec cheap-proj))))
-         (or (and cacheable (gethash e *whnf-core-cache*))
-             (let ((r (whnf-core-1 e cheap-rec cheap-proj)))
-               (when cacheable (setf (gethash e *whnf-core-cache*) r))
-               r))))))
+         (or (and cacheable (stab-get *whnf-core-cache* e nil))
+             (if cacheable
+                 (stab-put *whnf-core-cache* e nil (whnf-core-1 e nil nil))
+                 (whnf-core-1 e cheap-rec cheap-proj)))))))
 
 (defun whnf-core-1 (e cheap-rec cheap-proj)
   (etypecase e
@@ -456,8 +474,8 @@
 (defun whnf (e)
   (typecase e
     ((or bvar sort pi lam natlit strlit) e)
-    (t (or (gethash e *whnf-cache*)
-           (setf (gethash e *whnf-cache*)
+    (t (or (stab-get *whnf-cache* e nil)
+           (stab-put *whnf-cache* e nil
                  (let ((x e))
                    (loop
                      (let ((t1 (whnf-core x)))
@@ -471,13 +489,12 @@
 
 (defun is-def-eq (t1 s1)
   (or (eq t1 s1)
-      (let ((key (cons t1 s1)))
-        (or (gethash key *eqv-cache*)
-            (let ((r (is-def-eq-core t1 s1)))
-              (when r
-                (setf (gethash key *eqv-cache*) t)
-                (setf (gethash (cons s1 t1) *eqv-cache*) t))
-              r)))))
+      (stab-get *eqv-cache* t1 s1)
+      (let ((r (is-def-eq-core t1 s1)))
+        (when r
+          (stab-put *eqv-cache* t1 s1 t)
+          (stab-put *eqv-cache* s1 t1 t))
+        r)))
 
 (defun is-def-eq-binding (t1 s1)
   "T1 and S1 are both lambdas or both pis."
@@ -504,7 +521,7 @@
 (defun quick-is-def-eq (t1 s1)
   "Return :true, :false or nil (unknown)."
   (cond ((eq t1 s1) :true)
-        ((gethash (cons t1 s1) *eqv-cache*) :true)
+        ((stab-get *eqv-cache* t1 s1) :true)
         ((and (lam-p t1) (lam-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
         ((and (pi-p t1) (pi-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
         ((and (sort-p t1) (sort-p s1))
@@ -576,14 +593,14 @@
                      ((> c 0) (setf sn (whnf-core (unfold-definition sn))))
                      (t
                       (when (and (app-p tn) (app-p sn) (eq dt ds) (integerp (cinfo-hints dt)))
-                        (let ((key (cons tn sn)))
-                          (unless (gethash key *fail-cache*)
+                        (progn
+                          (unless (stab-get *fail-cache* tn sn)
                             (if (and (levels-equiv (const-levels (get-app-fn tn))
                                                    (const-levels (get-app-fn sn)))
                                      (= (get-app-num-args tn) (get-app-num-args sn))
                                      (is-def-eq-args tn sn))
                                 (return-from lazy-delta-reduction-step (values :true tn sn))
-                                (setf (gethash key *fail-cache*) t)))))
+                                (stab-put *fail-cache* tn sn t)))))
                       (setf tn (whnf-core (unfold-definition tn)))
                       (setf sn (whnf-core (unfold-definition sn))))))))
     (values (quick-is-def-eq tn sn) tn sn)))
@@ -648,11 +665,10 @@
   (let ((r (is-def-eq-proof-irrel t1 s1)))
     (when r (return-from is-def-eq-core (eq r :true))))
   (when (and (app-p t1) (app-p s1) (same-head-delta-p t1 s1))
-    (let ((key (cons t1 s1)))
-      (unless (gethash key *fail-cache*)
-        (if (is-def-eq-args t1 s1)
-            (return-from is-def-eq-core t)
-            (setf (gethash key *fail-cache*) t)))))
+    (unless (stab-get *fail-cache* t1 s1)
+      (if (is-def-eq-args t1 s1)
+          (return-from is-def-eq-core t)
+          (stab-put *fail-cache* t1 s1 t))))
   (let ((tn (whnf-core t1))
         (sn (whnf-core s1)))
     (when (or (not (eq tn t1)) (not (eq sn s1)))

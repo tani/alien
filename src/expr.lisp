@@ -63,17 +63,19 @@
 
 (deftype hvec () '(simple-array fixnum (*)))
 
-(defstruct (htab (:constructor %make-htab (vec hashes)))
+(defstruct (htab (:constructor %make-htab (vec hashes log)))
   (vec nil :type simple-vector)
   (hashes nil :type hvec)               ; parallel hash array, -1 = empty
+  (log nil :type (or null hvec))        ; slots in use, so the table can be cleared cheaply
   (count 0 :type fixnum))
 
-(defun make-htab (&optional (size 1024))
+(defun make-htab (&optional (size 1024) logged)
   (%make-htab (make-array size :initial-element nil)
-              (make-array size :element-type 'fixnum :initial-element -1)))
+              (make-array size :element-type 'fixnum :initial-element -1)
+              (and logged (make-array (+ 2 (ash size -1)) :element-type 'fixnum))))
 
 (defvar *perm-tab* (make-htab (expt 2 24)))
-(defvar *temp-tab* (make-htab 4096))
+(defvar *temp-tab* (make-htab 4096 t))
 (defvar *intern-perm* t "When true, new nodes go into the permanent table.")
 
 (defun htab-grow (tab)
@@ -90,6 +92,11 @@
                       (declare (fixnum j h))
                       (loop while (svref new j) do (setf j (logand (1+ j) mask)))
                       (setf (svref new j) x (aref newh j) h)))
+    (when (htab-log tab)
+      (let ((log (make-array (+ 2 (ash n -1)) :element-type 'fixnum)) (k 0))
+        (declare (fixnum k))
+        (dotimes (j n) (when (svref new j) (setf (aref log k) j) (incf k)))
+        (setf (htab-log tab) log)))
     (setf (htab-vec tab) new (htab-hashes tab) newh)))
 
 (defun htab-reserve (tab n)
@@ -105,18 +112,25 @@
     (declare (fixnum i mask h) (hvec hs))
     (loop while (svref vec i) do (setf i (logand (1+ i) mask)))
     (setf (svref vec i) x (aref hs i) h)
+    (let ((log (htab-log tab)))
+      (when log (setf (aref log (htab-count tab)) i)))
     (incf (htab-count tab))
     x))
 
 (defun reset-temp-tab ()
-  (let ((n (htab-count *temp-tab*)))
-    (when (> n 0)
-      (let ((size (max 4096 (ash 1 (integer-length (* 3 n))))))
-        (if (= size (length (htab-vec *temp-tab*)))
-            (progn (fill (htab-vec *temp-tab*) nil)
-                   (fill (htab-hashes *temp-tab*) -1)
-                   (setf (htab-count *temp-tab*) 0))
-            (setf *temp-tab* (make-htab size)))))))
+  "Empty the scratch table: clear the logged slots, or shrink the table
+after an unusually large declaration."
+  (let* ((tab *temp-tab*) (n (htab-count tab)) (size (length (htab-vec tab))))
+    (declare (fixnum n size))
+    (cond ((= n 0))
+          ((and (> size 65536) (< (* 64 n) size))
+           (setf *temp-tab* (make-htab (max 4096 (ash 1 (integer-length (* 4 n)))) t)))
+          (t (let ((vec (htab-vec tab)) (hs (htab-hashes tab)) (log (htab-log tab)))
+               (declare (simple-vector vec) (hvec hs log))
+               (dotimes (j n)
+                 (let ((i (aref log j)))
+                   (setf (svref vec i) nil (aref hs i) -1)))
+               (setf (htab-count tab) 0))))))
 
 (defmacro probe-tab (tab h (x) test)
   "Search TAB for an entry with hash H satisfying TEST (with X bound)."
@@ -140,6 +154,8 @@
   (let ((h (gensym)) (cf (gensym)))
     `(let ((,h ,hashform) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
+       ;; A node with a scratch-table child can only be in the scratch table;
+       ;; otherwise look in the permanent table first.
        (or (and (not *intern-perm*)
                 (probe-tab *temp-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
            (and (not (logtest ,cf +temp+))
@@ -172,13 +188,16 @@
             (if (level-has-param l) +has-lparam+ 0)))
 
 (defun mk-const (n ls)
-  (hashcons (mix (mix 7 (name-hash n)) (levels-hash ls)) const (x)
+  "Constants are leaves; they always go to the permanent table, so they can
+key caches that outlive a declaration."
+  (let ((*intern-perm* t))
+   (hashcons (mix (mix 7 (name-hash n)) (levels-hash ls)) const (x)
             (and (eq (const-name x) n) (let ((a (const-levels x)) (b ls))
                                          (loop (cond ((null a) (return (null b)))
                                                      ((null b) (return nil))
                                                      ((not (eq (pop a) (pop b))) (return nil))))))
             (%mk-const x 0 fl n ls)
-            (if (some #'level-has-param ls) +has-lparam+ 0)))
+            (if (some #'level-has-param ls) +has-lparam+ 0))))
 
 (defun mk-app (f a)
   (declare (type expr f a))
@@ -286,21 +305,118 @@
 ;;; Substitution. A tiny per-call memo is only allocated when the
 ;;; traversal gets large, so small instantiations stay allocation-light.
 
+;;; STAB: an open-addressed table keyed by (K1, K2), K1 an expr compared
+;;; with EQ, K2 an expr, a fixnum or NIL.  Used for traversal memos and the
+;;; type checker caches.  Slots in use are logged, so clearing costs only
+;;; the number of entries and the table is reused without reallocation.
+
+(deftype index-log () '(simple-array fixnum (*)))
+
+(defstruct (stab (:constructor %make-stab (k1 k2 vals log)))
+  (k1 nil :type simple-vector)          ; NIL marks an empty slot
+  (k2 nil :type simple-vector)
+  (vals nil :type simple-vector)
+  (log nil :type index-log)             ; indices of the slots in use
+  (count 0 :type fixnum))
+
+(defun make-stab (&optional (size 256))
+  (%make-stab (make-array size :initial-element nil)
+              (make-array size :initial-element nil)
+              (make-array size :initial-element nil)
+              (make-array (ash size -1) :element-type 'fixnum)))
+
+(declaim (inline stab-index))
+(defun stab-index (k1 k2 mask)
+  (declare (fixnum mask))
+  (let ((h2 (typecase k2
+              (fixnum (logand k2 #xFFFF))
+              (null 0)
+              (t (logand (expr-hash k2) #xFFFFFFFFFF)))))
+    (declare (type (unsigned-byte 40) h2))
+    (logand (+ (logand (expr-hash k1) #xFFFFFFFFFF) (* 40503 h2)) mask)))
+
+(defun stab-get (tab k1 k2)
+  (declare (optimize (speed 3) (safety 0)))
+  (let* ((keys (stab-k1 tab)) (mask (1- (length keys)))
+         (i (stab-index k1 k2 mask)))
+    (declare (fixnum i mask))
+    (loop (let ((k (svref keys i)))
+            (cond ((null k) (return nil))
+                  ((and (eq k k1) (eq (svref (stab-k2 tab) i) k2))
+                   (return (svref (stab-vals tab) i)))))
+          (setf i (logand (1+ i) mask)))))
+
+(defun stab-rehash (tab size)
+  (let ((k1 (stab-k1 tab)) (k2 (stab-k2 tab)) (vals (stab-vals tab))
+        (log (stab-log tab)) (n (stab-count tab))
+        (new (make-stab size)))
+    (dotimes (j n)
+      (let ((i (aref log j)))
+        (stab-put new (svref k1 i) (svref k2 i) (svref vals i))))
+    (setf (stab-k1 tab) (stab-k1 new) (stab-k2 tab) (stab-k2 new)
+          (stab-vals tab) (stab-vals new) (stab-log tab) (stab-log new)
+          (stab-count tab) (stab-count new))))
+
+(defun stab-put (tab k1 k2 val)
+  (declare (optimize (speed 3) (safety 0)))
+  (when (>= (* 2 (1+ (stab-count tab))) (length (stab-k1 tab)))
+    (stab-rehash tab (* 2 (length (stab-k1 tab)))))
+  (let* ((keys (stab-k1 tab)) (mask (1- (length keys)))
+         (i (stab-index k1 k2 mask)))
+    (declare (fixnum i mask))
+    (loop (let ((k (svref keys i)))
+            (cond ((null k)
+                   (setf (svref keys i) k1 (svref (stab-k2 tab) i) k2 (svref (stab-vals tab) i) val
+                         (aref (stab-log tab) (stab-count tab)) i)
+                   (incf (stab-count tab))
+                   (return val))
+                  ((and (eq k k1) (eq (svref (stab-k2 tab) i) k2))
+                   (setf (svref (stab-vals tab) i) val)
+                   (return val))))
+          (setf i (logand (1+ i) mask)))))
+
+(defun stab-clear (tab)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((n (stab-count tab)) (size (length (stab-k1 tab))))
+    (declare (fixnum n size))
+    (if (and (> size 65536) (< (* 64 n) size))
+        ;; shrink after an unusually large declaration
+        (let ((new (make-stab (max 256 (ash 1 (integer-length (* 4 n)))))))
+          (setf (stab-k1 tab) (stab-k1 new) (stab-k2 tab) (stab-k2 new)
+                (stab-vals tab) (stab-vals new) (stab-log tab) (stab-log new)))
+        (let ((k1 (stab-k1 tab)) (k2 (stab-k2 tab)) (vals (stab-vals tab)) (log (stab-log tab)))
+          (dotimes (j n)
+            (let ((i (aref log j)))
+              (setf (svref k1 i) nil (svref k2 i) nil (svref vals i) nil)))))
+    (setf (stab-count tab) 0)
+    tab))
+
+;;; Traversal memos: one STAB per nesting depth, reused across calls.
+
+(defvar *memo-pool* (make-array 8 :adjustable t :fill-pointer 0))
+(defvar *memo-depth* 0)
+(declaim (fixnum *memo-depth*))
+
+(defun memo-acquire (depth)
+  (declare (fixnum depth))
+  (loop while (<= (fill-pointer *memo-pool*) depth)
+        do (vector-push-extend (make-stab 1024) *memo-pool*))
+  (stab-clear (aref *memo-pool* depth)))
+
 (defmacro with-memo ((lookup store) &body body)
-  "Provide (LOOKUP node off) and (STORE node off result) local macros backed
-by a lazily created EQ hash table."
-  (let ((tab (gensym)) (cnt (gensym)))
-    `(let ((,tab nil) (,cnt 0))
+  "Provide (LOOKUP node off) and (STORE node off result) local functions.
+Memoisation starts once the traversal has visited 32 nodes."
+  (let ((m (gensym)) (cnt (gensym)))
+    `(let* ((*memo-depth* (1+ *memo-depth*))
+            (,m nil) (,cnt 0))
        (declare (fixnum ,cnt))
        (flet ((,lookup (node off)
-                (if ,tab
-                    (cdr (assoc off (gethash node ,tab) :test #'eql))
-                    (progn (when (> (incf ,cnt) 64)
-                             (setf ,tab (make-hash-table :test 'eq :size 256)))
+                (if ,m
+                    (stab-get ,m node off)
+                    (progn (when (> (incf ,cnt) 32) (setf ,m (memo-acquire *memo-depth*)))
                            nil)))
               (,store (node off r)
-                (when ,tab (push (cons off r) (gethash node ,tab)))
-                r))
+                (if ,m (stab-put ,m node off r) r)))
          (declare (inline ,lookup ,store) (ignorable #',lookup #',store))
          ,@body))))
 
@@ -410,13 +526,13 @@ by a lazily created EQ hash table."
 (defun instantiate-lparams (e params levels)
   (if (or (null params) (not (has-lparam-p e)))
       e
-      (let ((cache (make-hash-table :test 'eq)))
+      (with-memo (lookup store)
         (labels ((lv (l) (level-instantiate l params levels))
                  (go1 (e)
                    (if (not (has-lparam-p e))
                        e
-                       (or (gethash e cache)
-                           (setf (gethash e cache)
+                       (or (lookup e 0)
+                           (store e 0
                                  (etypecase e
                                    (sort (mk-sort (lv (sort-level e))))
                                    (const (mk-const (const-name e) (mapcar #'lv (const-levels e))))
