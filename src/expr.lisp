@@ -92,6 +92,10 @@
                       (setf (svref new j) x (aref newh j) h)))
     (setf (htab-vec tab) new (htab-hashes tab) newh)))
 
+(defun htab-reserve (tab n)
+  "Grow TAB so that it holds N entries without further growth."
+  (loop while (> (* 2 n) (length (htab-vec tab))) do (htab-grow tab)))
+
 (defun htab-insert (tab x)
   (declare (optimize (speed 3) (safety 0)))
   (when (> (* 2 (htab-count tab)) (length (htab-vec tab))) (htab-grow tab))

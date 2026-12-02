@@ -1,12 +1,14 @@
 (in-package #:klean)
 
 ;;; A small, allocation-conscious JSON reader specialised for the
-;;; olean-export NDJSON format (version 3.1.0). Each line is parsed into
-;;; a plist whose keys are keywords.
+;;; olean-export NDJSON format (versions 3.1.0 and 3.2.0). Name, level and
+;;; expression lines go through the allocation-free SCAN-LINE; the remaining
+;;; lines are parsed into plists whose keys are keywords.
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
 
-(defvar *keys*
+(eval-when (:compile-toplevel :load-toplevel :execute)
+(defparameter *keys*
   '(:meta :in :il :ie :str :num :pre :i :param :succ :max :imax :bvar :sort :const :name :us
     :app :fn :arg :lam :forallE :letE :binderInfo :body :type :value :nondep :mdata :expr
     :proj :typeName :idx :struct :natVal :strVal :def :thm :axiom :opaque :quot :inductive
@@ -15,7 +17,8 @@
     :rhs :isRec :isReflexive :numNested :exporter :format :lean :version :githash
     :isImpredicative :isK :hasProjections :hasEta :hasLargeElim))
 
-(defvar *key-table* (make-hash-table :test 'equalp))
+(defun key-index-of (k) (or (position k *keys*) (error "unknown key ~S" k))))
+
 
 (defun key-name (k)
   ;; JSON keys are case sensitive; map from the canonical spelling.
@@ -27,11 +30,54 @@
     (:isReflexive "isReflexive") (:numNested "numNested") (:isImpredicative "isImpredicative")
     (:isK "isK") (:hasProjections "hasProjections") (:hasEta "hasEta") (:hasLargeElim "hasLargeElim")))
 
+;;; Keys are resolved to their index in *KEYS* straight from the input
+;;; buffer: a small open-addressed table compared byte by byte, so looking
+;;; a key up allocates nothing.
+
+(defmacro kx (k) (key-index-of k))
+
+(defconstant +key-slots+ 512)
+(defvar *key-kws* (coerce *keys* 'simple-vector))
+(defvar *key-slot-bytes* (make-array +key-slots+ :initial-element nil))
+(defvar *key-slot-idx* (make-array +key-slots+ :element-type 'fixnum :initial-element -1))
+
+(declaim (inline key-hash))
+(defun key-hash (buf start end)
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf) (fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  (let ((h (- end start)))
+    (declare (type (unsigned-byte 24) h))
+    (loop for i of-type fixnum from start below end
+          do (setf h (logand (+ (* h 33) (aref buf i)) #xFFFFFF)))
+    (logand (logxor h (ash h -9)) (1- +key-slots+))))
+
 (defun init-keys ()
-  (clrhash *key-table*)
-  (dolist (k *keys*)
-    (let ((s (handler-case (key-name k) (error () (string-downcase (symbol-name k))))))
-      (setf (gethash (sb-ext:string-to-octets s :external-format :utf-8) *key-table*) k))))
+  (fill *key-slot-bytes* nil)
+  (fill *key-slot-idx* -1)
+  (loop for k in *keys* for idx from 0
+        do (let* ((s (handler-case (key-name k) (error () (string-downcase (symbol-name k)))))
+                  (b (sb-ext:string-to-octets s :external-format :utf-8))
+                  (slot (key-hash b 0 (length b))))
+             (loop while (svref *key-slot-bytes* slot)
+                   do (setf slot (logand (1+ slot) (1- +key-slots+))))
+             (setf (svref *key-slot-bytes* slot) b
+                   (aref *key-slot-idx* slot) idx))))
+
+(defun key-index (buf start end)
+  "Index in *KEYS* of the key spelled by BUF[START,END), or -1."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf) (fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  (let ((slot (key-hash buf start end)) (len (- end start)))
+    (declare (fixnum slot len))
+    (loop (let ((kb (svref *key-slot-bytes* slot)))
+            (when (null kb) (return -1))
+            (let ((kb kb))
+              (declare (type (simple-array (unsigned-byte 8) (*)) kb))
+              (when (and (= (length kb) len)
+                         (loop for j of-type fixnum below len
+                               always (= (aref kb j) (aref buf (+ start j)))))
+                (return (aref *key-slot-idx* slot))))
+            (setf slot (logand (1+ slot) (1- +key-slots+)))))))
 
 (defstruct (jparser (:constructor make-jparser (buf pos end)))
   (buf nil :type octets)
@@ -44,27 +90,38 @@
 (defun jp-skip-ws (p)
   (let ((buf (jparser-buf p)) (i (jparser-pos p)))
     (declare (fixnum i))
-    (loop while (member (aref buf i) '(32 9 13)) do (incf i))
+    (loop while (let ((c (aref buf i))) (or (= c 32) (= c 9) (= c 13))) do (incf i))
     (setf (jparser-pos p) i)))
 
 (defun jp-error (p msg)
   (kfail "JSON parse error at byte ~D: ~A" (jparser-pos p) msg))
 
+(declaim (inline jp-expect))
 (defun jp-expect (p c)
+  (declare (type (unsigned-byte 8) c))
   (jp-skip-ws p)
   (unless (= (jp-peek p) c) (jp-error p (format nil "expected ~C" (code-char c))))
   (incf (jparser-pos p)))
 
-(defun jp-key (p)
+(defun jp-key-index (p)
+  "Read a quoted key; return its index in *KEYS*, or -1 for an unknown key."
   (declare (optimize (speed 3) (safety 0)))
   (jp-expect p 34)
   (let* ((buf (jparser-buf p)) (start (jparser-pos p)) (i start))
     (declare (fixnum i start))
     (loop until (= (aref buf i) 34) do (incf i))
     (setf (jparser-pos p) (1+ i))
-    (let ((key (subseq buf start i)))
-      (or (gethash key *key-table*)
-          (kfail "unknown JSON key ~S" (sb-ext:octets-to-string key :external-format :utf-8))))))
+    (key-index buf start i)))
+
+(defun jp-key (p)
+  (let* ((start (1+ (progn (jp-skip-ws p) (jparser-pos p))))
+         (k (jp-key-index p)))
+    (declare (fixnum k))
+    (if (< k 0)
+        (kfail "unknown JSON key ~S"
+               (sb-ext:octets-to-string (jparser-buf p) :start start :end (1- (jparser-pos p))
+                                                        :external-format :utf-8))
+        (svref *key-kws* k))))
 
 (defun jp-string (p)
   (declare (optimize (speed 3) (safety 0)))
@@ -121,16 +178,26 @@
     (coerce chars 'simple-string)))
 
 (defun jp-number (p)
+  "Integers of up to 18 digits are read as fixnums; longer ones as integers."
   (declare (optimize (speed 3) (safety 0)))
   (jp-skip-ws p)
   (let* ((buf (jparser-buf p)) (i (jparser-pos p)) (neg nil) (n 0))
-    (declare (fixnum i))
+    (declare (fixnum i) (type (unsigned-byte 60) n))
     (when (= (aref buf i) 45) (setf neg t) (incf i))
-    (loop for c = (aref buf i)
-          while (<= 48 c 57)
-          do (setf n (+ (* n 10) (- c 48))) (incf i))
-    (setf (jparser-pos p) i)
-    (if neg (- n) n)))
+    (let ((start i))
+      (declare (fixnum start))
+      (loop for c = (aref buf i)
+            while (<= 48 c 57)
+            ;; at most 17 digits so far, so n < 10^17 < 2^57 and n*10+9 stays a fixnum
+            do (when (< (- i start) 18)
+                 (setf n (the (unsigned-byte 60) (+ (* (the (unsigned-byte 57) n) 10) (- c 48)))))
+               (incf i))
+      (when (= i start) (jp-error p "number expected"))
+      (setf (jparser-pos p) i)
+      (let ((v (if (<= (- i start) 18)
+                   n
+                   (parse-integer (map 'string #'code-char (subseq buf start i))))))
+        (if neg (- v) v)))))
 
 (defun jp-value (p)
   (jp-skip-ws p)
@@ -342,6 +409,161 @@
        (dolist (c (append types ctors recs)) (setf (cinfo-block c) blk))
        (first types)))))
 
+;;; ------------------------------------------------------------------
+;;; Fast path for name, level and expression records (over 99% of the
+;;; lines).  Keys may come in any order; payload fields are parsed into a
+;;; reusable slot vector indexed by key, so no plist is built.  Any other
+;;; line (declarations, metadata, mdata/natVal/strVal) is left to the
+;;; generic reader.
+
+(defstruct (scanner (:constructor make-scanner ()))
+  (slots (make-array (length *keys*) :initial-element nil) :type simple-vector)
+  (touched (make-array 16 :element-type 'fixnum) :type (simple-array fixnum (16)))
+  (ntouched 0 :type fixnum))
+
+(declaim (inline scan-set))
+(defun scan-set (sc k v)
+  (declare (fixnum k))
+  (let ((n (scanner-ntouched sc)))
+    (when (>= n 16) (kfail "too many fields in record"))
+    (setf (aref (scanner-touched sc) n) k
+          (scanner-ntouched sc) (1+ n)
+          (svref (scanner-slots sc) k) v)))
+
+(defun scan-clear (sc)
+  (let ((slots (scanner-slots sc)) (touched (scanner-touched sc)))
+    (dotimes (i (scanner-ntouched sc))
+      (setf (svref slots (aref touched i)) nil))
+    (setf (scanner-ntouched sc) 0)))
+
+(defun scan-binder-info (p)
+  "Read a binderInfo string without allocating."
+  (jp-expect p 34)
+  (let* ((buf (jparser-buf p)) (start (jparser-pos p)) (i start))
+    (declare (fixnum i start))
+    (loop until (= (aref buf i) 34) do (incf i))
+    (setf (jparser-pos p) (1+ i))
+    (flet ((is (str) (and (= (length str) (- i start))
+                          (loop for j from 0 below (length str)
+                                always (= (char-code (char str j)) (aref buf (+ start j)))))))
+      (cond ((is "default") :default) ((is "implicit") :implicit)
+            ((is "instImplicit") :inst-implicit) ((is "strictImplicit") :strict-implicit)
+            (t (kfail "bad binderInfo"))))))
+
+(defun scan-fields (p sc)
+  "Parse a payload object into the scanner slots."
+  (jp-expect p 123)
+  (jp-skip-ws p)
+  (if (= (jp-peek p) 125)
+      (incf (jparser-pos p))
+      (loop (let ((k (jp-key-index p)))
+              (declare (fixnum k))
+              (when (< k 0) (kfail "unknown JSON key in record"))
+              (jp-expect p 58)
+              (scan-set sc k (if (= k (kx :binderInfo)) (scan-binder-info p) (jp-value p))))
+            (jp-skip-ws p)
+            (let ((c (jp-peek p)))
+              (incf (jparser-pos p))
+              (cond ((= c 44))
+                    ((= c 125) (return))
+                    (t (jp-error p "bad object")))))))
+
+(defmacro with-fields ((sc &rest specs) &body body)
+  "Bind each (var key) to the slot of KEY, which must be present."
+  (let ((slots (gensym)))
+    `(let* ((,slots (scanner-slots ,sc))
+            ,@(loop for (var key) in specs
+                    collect `(,var (or (svref ,slots (kx ,key))
+                                       (kfail "missing field ~A" ,(string key))))))
+       ,@body)))
+
+(defun scan-id (v)
+  (if (typep v '(and fixnum unsigned-byte)) v (kfail "bad id ~S" v)))
+
+(defun scan-line (imp p sc)
+  "Import one name/level/expression line. Return NIL, with the position
+unchanged, for any other kind of line."
+  (let ((start (jparser-pos p)) (idk -1) (id -1) (tag -1) (scalar nil))
+    (declare (fixnum start idk id tag))
+    (scan-clear sc)
+    (jp-expect p 123)
+    (loop
+      (let ((k (jp-key-index p)))
+        (declare (fixnum k))
+        (jp-expect p 58)
+        (cond ((or (= k (kx :ie)) (= k (kx :in)) (= k (kx :il)))
+               (setf idk k id (scan-id (jp-number p))))
+              ((or (= k (kx :app)) (= k (kx :lam)) (= k (kx :forallE)) (= k (kx :letE))
+                   (= k (kx :proj)) (= k (kx :const)) (= k (kx :str)) (= k (kx :num)))
+               (setf tag k) (scan-fields p sc))
+              ((or (= k (kx :bvar)) (= k (kx :sort)) (= k (kx :succ)) (= k (kx :param)))
+               (setf tag k scalar (scan-id (jp-number p))))
+              ((or (= k (kx :max)) (= k (kx :imax)))
+               (setf tag k scalar (jp-array p)))
+              (t (setf (jparser-pos p) start)
+                 (return-from scan-line nil))))
+      (jp-skip-ws p)
+      (let ((c (jp-peek p)))
+        (incf (jparser-pos p))
+        (cond ((= c 44))
+              ((= c 125) (return))
+              (t (jp-error p "bad object")))))
+    (when (< idk 0) (setf (jparser-pos p) start) (return-from scan-line nil))
+    (macrolet ((tag-case (&rest clauses)
+                 `(cond ,@(loop for (keys . body) in clauses
+                                collect `((or ,@(loop for k in (if (listp keys) keys (list keys))
+                                                      collect `(= tag (kx ,k))))
+                                          ,@body))
+                        (t (kfail "bad record")))))
+      (cond
+        ((= idk (kx :in))
+         (table-set (importer-names imp) id
+                    (tag-case
+                     (:str (with-fields (sc (pre :pre) (str :str))
+                             (unless (stringp str) (kfail "bad name string"))
+                             (mk-name (imp-name imp pre) str)))
+                     (:num (with-fields (sc (pre :pre) (i :i))
+                             (unless (typep i 'unsigned-byte) (kfail "bad name index"))
+                             (mk-name (imp-name imp pre) i))))
+                    "name"))
+        ((= idk (kx :il))
+         (table-set (importer-levels imp) id
+                    (tag-case
+                     (:succ (mk-succ (imp-level imp scalar)))
+                     (:param (mk-param (imp-name imp scalar)))
+                     ((:max :imax)
+                      (unless (and (consp scalar) (consp (cdr scalar)) (null (cddr scalar)))
+                        (kfail "bad level record"))
+                      (let ((a (imp-level imp (scan-id (first scalar))))
+                            (b (imp-level imp (scan-id (second scalar)))))
+                        (if (= tag (kx :max)) (mk-max-core a b) (mk-imax-core a b)))))
+                    "level"))
+        (t
+         (table-set (importer-exprs imp) id
+                    (tag-case
+                     (:app (with-fields (sc (fn :fn) (arg :arg))
+                             (mk-app (imp-expr imp (scan-id fn)) (imp-expr imp (scan-id arg)))))
+                     ((:lam :forallE)
+                      (with-fields (sc (ty :type) (body :body) (name :name) (bi :binderInfo))
+                        (let ((d (imp-expr imp (scan-id ty))) (b (imp-expr imp (scan-id body)))
+                              (n (imp-name imp (scan-id name))))
+                          (if (= tag (kx :lam)) (mk-lam d b n bi) (mk-pi d b n bi)))))
+                     (:letE (with-fields (sc (ty :type) (val :value) (body :body) (name :name))
+                              (mk-let (imp-expr imp (scan-id ty)) (imp-expr imp (scan-id val))
+                                      (imp-expr imp (scan-id body)) (imp-name imp (scan-id name)))))
+                     (:proj (with-fields (sc (tn :typeName) (idx :idx) (st :struct))
+                              (mk-proj (imp-name imp (scan-id tn)) (scan-id idx)
+                                       (imp-expr imp (scan-id st)))))
+                     (:const (with-fields (sc (name :name))
+                               (let ((us (svref (scanner-slots sc) (kx :us))))
+                                 (unless (listp us) (kfail "bad universe list"))
+                                 (mk-const (imp-name imp (scan-id name))
+                                           (mapcar (lambda (l) (imp-level imp (scan-id l))) us)))))
+                     (:bvar (mk-bvar scalar))
+                     (:sort (mk-sort (imp-level imp scalar))))
+                    "expr"))))
+    t))
+
 (defun read-file-octets (path)
   (with-open-file (in path :element-type '(unsigned-byte 8))
     (let* ((n (file-length in))
@@ -355,7 +577,11 @@
 list of top-level declarations (cinfos) in file order."
   (init-keys)
   (multiple-value-bind (buf n) (read-file-octets path)
+    ;; Expression lines average a little over 50 bytes; size the permanent
+    ;; table once instead of rehashing it while importing.
+    (htab-reserve *perm-tab* (+ (htab-count *perm-tab*) (floor n 50)))
     (let ((imp (make-importer))
+          (sc (make-scanner))
           (p (make-jparser buf 0 n))
           (*intern-perm* t)
           (line 0))
@@ -365,7 +591,7 @@ list of top-level declarations (cinfos) in file order."
             do (jp-skip-ws p)
                (cond ((= (jp-peek p) 10) (incf (jparser-pos p)))
                      (t (incf line)
-                        (handler-case (import-line imp (jp-object p))
+                        (handler-case (or (scan-line imp p sc) (import-line imp (jp-object p)))
                           (kernel-error (e)
                             (kfail "line ~D: ~A" line (kernel-error-message e)))))))
       (values (coerce (importer-decls imp) 'list) imp))))

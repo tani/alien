@@ -45,7 +45,7 @@ build/klean [--only NAME]... [--limit N] [--skip N] [--verbose] \
 | `level.lisp` | 宇宙レベルの正規化と、完全な `≤` 判定 |
 | `expr.lisp` | 式のハッシュコンシング (常駐表と宣言ごとの一時表)、代入、抽象化 |
 | `env.lisp` | 定数情報 `cinfo` と環境の参照 |
-| `ndjson.lisp` | バイト単位の JSON パーサとインポータ |
+| `ndjson.lisp` | NDJSON の読み込み。名前・レベル・式の行は割り当てなしの専用スキャナで、宣言の行は汎用 JSON パーサで読む |
 | `tc.lisp` | 型推論、whnf、定義的等価性 (遅延 δ、η、構造体 η、証明無関係性、Nat と文字列リテラル) |
 | `inductive.lisp` | 帰納型の検査 (正値性、宇宙、除去先レベル)、recursor の再生成と照合、入れ子帰納型 |
 | `check.lisp` | 宣言ごとの検査と商型 |
@@ -63,6 +63,6 @@ build/klean [--only NAME]... [--limit N] [--skip N] [--verbose] \
 
 ## 現状
 
-- Std v4.34.1: 100,829 定数を検査し、拒否は 0 件。読み込み約 12〜15 秒、検査約 38 秒。最大メモリ約 9.8 GB。
+- Std v4.34.1: 100,829 定数を検査し、拒否は 0 件。読み込み約 6 秒、検査約 34 秒、全体 44 秒。最大メモリ約 8.5 GB。
 - 比較: nano-lean は 1 スレッドで 6.7 秒。
 - プロファイル: 時間の大半は、代入 (`instantiate-rev`、`instantiate-lparams`) と、それに伴うハッシュコンシング (`mk-app`) に使われている。
