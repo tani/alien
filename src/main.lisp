@@ -45,7 +45,6 @@
          (only-names only))
     (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
             (length decls) (htab-count *perm-tab*) (- t1 t0))
-    (sb-ext:gc :full t)
     (let ((t2 (now)) (i 0))
       (dolist (c decls)
         (when (and limit (>= i limit)) (return))

@@ -1,11 +1,13 @@
 ;;;; klean — a Lean 4 kernel checker for olean-export NDJSON.
 ;;;;
-;;;; Build the standalone executable (build/klean) with:
-;;;;   sbcl --dynamic-space-size 64GB --control-stack-size 1GB \
+;;;; Build the standalone executable (build/klean) with `make build`, which
+;;;; compiles the system in one SBCL process and then runs
+;;;;   sbcl --dynamic-space-size 64GB --control-stack-size 64MB \
 ;;;;        --non-interactive --eval '(require :asdf)' \
 ;;;;        --eval '(asdf:load-asd (truename "klean.asd"))' \
 ;;;;        --eval '(asdf:make :klean)'
-;;;; The runtime options of the building SBCL are saved into the executable.
+;;;; in a fresh one.  The runtime options of the building SBCL are saved into
+;;;; the executable.
 ;;;; Then (asdf:test-system :klean) runs the golden-verdict fixtures.
 
 (defsystem "klean"

@@ -1,9 +1,13 @@
 (in-package #:klean)
 
 ;;; A small, allocation-conscious JSON reader specialised for the
-;;; olean-export NDJSON format (versions 3.1.0 and 3.2.0). Name, level and
-;;; expression lines go through the allocation-free SCAN-LINE; the remaining
-;;; lines are parsed into plists whose keys are keywords.
+;;; olean-export NDJSON format (versions 3.1.0 and 3.2.0).  Each line goes
+;;; to the first reader that accepts it:
+;;;   FAST-LINE   name, level and expression lines in the exporter's
+;;;               canonical spelling (sorted keys, no spaces), in one pass;
+;;;   SCAN-LINE   other name, level and expression lines, without allocating;
+;;;   JP-OBJECT   everything else (declarations), parsed into plists whose
+;;;               keys are keywords.
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
 
@@ -247,30 +251,124 @@
 ;;; ------------------------------------------------------------------
 ;;; Import
 
-(defstruct (importer (:copier nil))
-  (names (make-array 1024 :adjustable t :fill-pointer 0))
-  (levels (make-array 1024 :adjustable t :fill-pointer 0))
-  (exprs (make-array 1024 :adjustable t :fill-pointer 0))
+;;; ID tables: a simple vector and a fill count (export IDs are dense).
+(defstruct (itab (:constructor make-itab (&optional (size 1024) &aux (vec (make-array size :initial-element nil)))))
+  (vec nil :type simple-vector)
+  (count 0 :type fixnum))
+
+(defstruct (importer (:copier nil) (:constructor make-importer (&optional (expr-size 1024))))
+  (names (make-itab))
+  (levels (make-itab))
+  (exprs (make-itab (* 2 expr-size)))   ; node and info word per id, see EXPR-SET
   (decls (make-array 1024 :adjustable t :fill-pointer 0)))
 
-(defun table-set (vec id val what)
-  (declare (fixnum id))
-  (cond ((= id (fill-pointer vec)) (vector-push-extend val vec (max 1024 (length vec))))
-        ((< id (fill-pointer vec))
-         (when (aref vec id) (kfail "duplicate ~A id ~D" what id))
-         (setf (aref vec id) val))
-        (t (loop while (< (fill-pointer vec) id) do (vector-push-extend nil vec (max 1024 (length vec))))
-           (vector-push-extend val vec))))
+(declaim (inline itab-ensure table-set imp-name imp-level imp-expr))
+(defun itab-ensure (tab k)
+  "Make room for index K."
+  (declare (fixnum k) (optimize (speed 3) (safety 0)))
+  (let ((vec (itab-vec tab)))
+    (when (>= k (length vec))
+      (let ((new (make-array (max (* 2 (length vec)) (1+ k)) :initial-element nil)))
+        (replace new vec)
+        (setf (itab-vec tab) new)))))
+
+(defun table-set (tab id val what)
+  (declare (optimize (speed 3) (safety 0)))
+  (unless (typep id '(and fixnum unsigned-byte)) (kfail "bad ~A id ~S" what id))
+  (itab-ensure tab id)
+  (let ((vec (itab-vec tab)))
+    (when (svref vec id) (kfail "duplicate ~A id ~D" what id))
+    (setf (svref vec id) val)
+    (when (>= id (itab-count tab)) (setf (itab-count tab) (1+ id)))
+    val))
 
 (declaim (inline table-get))
-(defun table-get (vec id what)
-  (declare (fixnum id))
-  (or (and (< -1 id (fill-pointer vec)) (aref vec id))
+(defun table-get (tab id what)
+  (declare (optimize (speed 3) (safety 0)))
+  (or (and (typep id 'fixnum) (< -1 id (itab-count tab)) (svref (itab-vec tab) id))
       (kfail "undefined ~A id ~D" what id)))
+
+;;; Compound nodes of the export are already shared through ids, so the
+;;; importer builds them without indexing them; only leaves (sorts,
+;;; constants, bound variables, literals) are interned, as the checker
+;;; compares those with EQ.  A node the checker builds may then equal an
+;;; imported one without being EQ to it; definitional equality falls back
+;;; to structural comparison in that case.
+
+;;; The constructors take the children's info words (hash, bound variable
+;;; range, flags) from the expression table, so building a node does not
+;;; touch its children.
+
+(defmacro raw-node (make hash bvr flags &optional (bi 0))
+  `(locally (declare (optimize (speed 3) (safety 0)))
+     (,make (pack-info ,hash ,bvr ,flags ,bi))))
+
+(declaim (inline raw-app raw-lam raw-pi raw-let raw-proj))
+(defun raw-app (f fi a ai)
+  (declare (type expr f a) (type (unsigned-byte 62) fi ai) (inline %mk-app))
+  (raw-node (lambda (info) (%mk-app info f a))
+            (app-hash (info-hash fi) (info-hash ai)) (max (info-bvr fi) (info-bvr ai))
+            (logior (info-flags fi) (info-flags ai))))
+
+(defun raw-lam (dom di body bi* bname bi)
+  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-lam))
+  (raw-node (lambda (info) (%mk-lam info dom body bname))
+            (lam-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
+            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
+
+(defun raw-pi (dom di body bi* bname bi)
+  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-pi))
+  (raw-node (lambda (info) (%mk-pi info dom body bname))
+            (pi-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
+            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
+
+(defun raw-let (type ti val vi body bi* bname)
+  (declare (type expr type val body) (type (unsigned-byte 62) ti vi bi*) (inline %mk-let))
+  (raw-node (lambda (info) (%mk-let info type val body bname))
+            (let-hash (info-hash ti) (info-hash vi) (info-hash bi*))
+            (max (info-bvr ti) (info-bvr vi) (binder-bvr 0 (info-bvr bi*)))
+            (logior (info-flags ti) (info-flags vi) (info-flags bi*))))
+
+(defun raw-proj (sname idx struct si)
+  (declare (type expr struct) (type name sname) (type (unsigned-byte 62) si) (inline %mk-proj))
+  (unless (typep idx '(and fixnum unsigned-byte)) (kfail "bad projection index ~S" idx))
+  (raw-node (lambda (info) (%mk-proj info sname idx struct))
+            (proj-hash sname idx (info-hash si)) (info-bvr si) (info-flags si)))
 
 (defun imp-name (imp id) (table-get (importer-names imp) id "name"))
 (defun imp-level (imp id) (table-get (importer-levels imp) id "level"))
-(defun imp-expr (imp id) (table-get (importer-exprs imp) id "expr"))
+
+;;; The expression table keeps each node's info word next to it.
+(declaim (inline expr-set imp-expr imp-expr-info))
+(defun expr-set (imp id e)
+  (declare (type expr e) (optimize (speed 3) (safety 0)))
+  (let ((tab (importer-exprs imp)))
+    (unless (typep id '(and fixnum unsigned-byte)) (kfail "bad expr id ~S" id))
+    (itab-ensure tab (1+ (* 2 id)))
+    (let ((vec (itab-vec tab)))
+      (when (svref vec (* 2 id)) (kfail "duplicate expr id ~D" id))
+      (setf (svref vec (* 2 id)) e
+            (svref vec (1+ (* 2 id))) (expr-info e))
+      (when (>= id (itab-count tab)) (setf (itab-count tab) (1+ id)))
+      e)))
+
+(defun imp-expr (imp id)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((tab (importer-exprs imp)))
+    (or (and (typep id 'fixnum) (< -1 id (itab-count tab)) (svref (itab-vec tab) (* 2 id)))
+        (kfail "undefined expr id ~D" id))))
+
+(defun imp-expr-info (imp id)
+  "The info word of expression ID, which IMP-EXPR has found defined."
+  (declare (fixnum id) (optimize (speed 3) (safety 0)))
+  (the (unsigned-byte 62) (svref (itab-vec (importer-exprs imp)) (1+ (* 2 id)))))
+
+(defmacro with-exprs (imp bindings &body body)
+  "Bind each (NODE INFO ID) of BINDINGS to expression ID and its info word."
+  `(let* ,(loop for (node info id) in bindings
+                for k = (gensym)
+                append `((,k ,id) (,node (imp-expr ,imp ,k)) (,info (imp-expr-info ,imp ,k))))
+     ,@body))
 
 (defun binder-info-of (s)
   (cond ((equal s "default") :default) ((equal s "implicit") :implicit)
@@ -303,30 +401,30 @@
        (let* ((id (getf obj :ie))
               (o (if (eq k :ie) (cddr obj) obj))
               (tag (first o)) (v (second o)))
-         (table-set
-          (importer-exprs imp) id
+         (expr-set
+          imp id
           (case tag
             (:bvar (mk-bvar v))
             (:sort (mk-sort (imp-level imp v)))
             (:const (mk-const (imp-name imp (getf v :name))
                               (mapcar (lambda (l) (imp-level imp l)) (getf v :us))))
-            (:app (mk-app (imp-expr imp (getf v :fn)) (imp-expr imp (getf v :arg))))
-            (:lam (mk-lam (imp-expr imp (getf v :type)) (imp-expr imp (getf v :body))
-                          (imp-name imp (getf v :name)) (binder-info-of (getf v :binderInfo))))
-            (:forallE (mk-pi (imp-expr imp (getf v :type)) (imp-expr imp (getf v :body))
-                             (imp-name imp (getf v :name)) (binder-info-of (getf v :binderInfo))))
-            (:letE (mk-let (imp-expr imp (getf v :type)) (imp-expr imp (getf v :value))
-                           (imp-expr imp (getf v :body)) (imp-name imp (getf v :name))))
+            (:app (with-exprs imp ((f fi (getf v :fn)) (a ai (getf v :arg)))
+                    (raw-app f fi a ai)))
+            (:lam (with-exprs imp ((d di (getf v :type)) (b bi (getf v :body)))
+                    (raw-lam d di b bi (imp-name imp (getf v :name)) (binder-info-of (getf v :binderInfo)))))
+            (:forallE (with-exprs imp ((d di (getf v :type)) (b bi (getf v :body)))
+                        (raw-pi d di b bi (imp-name imp (getf v :name)) (binder-info-of (getf v :binderInfo)))))
+            (:letE (with-exprs imp ((ty ti (getf v :type)) (val vi (getf v :value)) (b bi (getf v :body)))
+                     (raw-let ty ti val vi b bi (imp-name imp (getf v :name)))))
             (:mdata (imp-expr imp (getf v :expr)))
-            (:proj (mk-proj (imp-name imp (getf v :typeName)) (getf v :idx)
-                            (imp-expr imp (getf v :struct))))
+            (:proj (with-exprs imp ((st si (getf v :struct)))
+                     (raw-proj (imp-name imp (getf v :typeName)) (getf v :idx) st si)))
             (:natVal (let ((s v))
                        (unless (and (stringp s) (> (length s) 0) (every #'digit-char-p s))
                          (kfail "bad natVal ~S" s))
                        (mk-natlit (parse-integer s))))
             (:strVal (mk-strlit v))
-            (t (kfail "bad expr record ~S" obj)))
-          "expr")))
+            (t (kfail "bad expr record ~S" obj))))))
       ((eq k :meta)
        (let ((ver (getf (getf (second obj) :format) :version)))
          (unless (member ver '("3.1.0" "3.2.0") :test #'equal)
@@ -539,59 +637,281 @@ unchanged, for any other kind of line."
                         (if (= tag (kx :max)) (mk-max-core a b) (mk-imax-core a b)))))
                     "level"))
         (t
-         (table-set (importer-exprs imp) id
+         (expr-set imp id
                     (tag-case
                      (:app (with-fields (sc (fn :fn) (arg :arg))
-                             (mk-app (imp-expr imp (scan-id fn)) (imp-expr imp (scan-id arg)))))
+                             (with-exprs imp ((f fi (scan-id fn)) (a ai (scan-id arg)))
+                               (raw-app f fi a ai))))
                      ((:lam :forallE)
                       (with-fields (sc (ty :type) (body :body) (name :name) (bi :binderInfo))
-                        (let ((d (imp-expr imp (scan-id ty))) (b (imp-expr imp (scan-id body)))
-                              (n (imp-name imp (scan-id name))))
-                          (if (= tag (kx :lam)) (mk-lam d b n bi) (mk-pi d b n bi)))))
+                        (with-exprs imp ((d di (scan-id ty)) (b bdi (scan-id body)))
+                          (let ((n (imp-name imp (scan-id name))))
+                            (if (= tag (kx :lam)) (raw-lam d di b bdi n bi) (raw-pi d di b bdi n bi))))))
                      (:letE (with-fields (sc (ty :type) (val :value) (body :body) (name :name))
-                              (mk-let (imp-expr imp (scan-id ty)) (imp-expr imp (scan-id val))
-                                      (imp-expr imp (scan-id body)) (imp-name imp (scan-id name)))))
+                              (with-exprs imp ((ty* ti (scan-id ty)) (val* vi (scan-id val))
+                                               (b bdi (scan-id body)))
+                                (raw-let ty* ti val* vi b bdi (imp-name imp (scan-id name))))))
                      (:proj (with-fields (sc (tn :typeName) (idx :idx) (st :struct))
-                              (mk-proj (imp-name imp (scan-id tn)) (scan-id idx)
-                                       (imp-expr imp (scan-id st)))))
+                              (with-exprs imp ((s si (scan-id st)))
+                                (raw-proj (imp-name imp (scan-id tn)) (scan-id idx) s si))))
                      (:const (with-fields (sc (name :name))
                                (let ((us (svref (scanner-slots sc) (kx :us))))
                                  (unless (listp us) (kfail "bad universe list"))
                                  (mk-const (imp-name imp (scan-id name))
                                            (mapcar (lambda (l) (imp-level imp (scan-id l))) us)))))
                      (:bvar (mk-bvar scalar))
-                     (:sort (mk-sort (imp-level imp scalar))))
-                    "expr"))))
+                     (:sort (mk-sort (imp-level imp scalar))))))))
     t))
 
-(defun read-file-octets (path)
-  (with-open-file (in path :element-type '(unsigned-byte 8))
-    (let* ((n (file-length in))
-           (buf (make-array (1+ n) :element-type '(unsigned-byte 8))))
-      (read-sequence buf in :end n)
-      (setf (aref buf n) 10)
-      (values buf n))))
+;;; ------------------------------------------------------------------
+;;; Fastest path: lines in the exporter's canonical form (keys in sorted
+;;; order, no blanks, plain strings, ids below 10^9) are matched byte by byte
+;;; against fixed patterns.  A line that deviates in any way returns NIL and
+;;; is read by SCAN-LINE or the generic reader instead.
+
+(defun fast-line (imp buf start)
+  "Import the line at START if it has a canonical shape; return the position
+of its terminating newline, or NIL.  Reads stop at the line's newline (every
+literal and scanned character differs from it) or within the padding."
+  (declare (type octets buf) (fixnum start)
+           (optimize (speed 3) (safety 0) (debug 0)))
+  (let ((i start))
+    (declare (fixnum i))
+    (macrolet ((fail () `(return-from fast-line nil))
+               (lit (str)
+                 `(if (and ,@(loop for c across str for k from 0
+                                   collect `(= (aref buf (+ i ,k)) ,(char-code c))))
+                      (incf i ,(length str))
+                      (fail)))
+               (num ()
+                 `(let ((v 0) (s i))
+                    (declare (type (unsigned-byte 40) v) (fixnum s))
+                    (loop (let ((c (aref buf i)))
+                            (if (<= 48 c 57)
+                                (progn (setf v (+ (* v 10) (- c 48))) (incf i))
+                                (return))))
+                    (when (or (= i s) (> (- i s) 9)) (fail))
+                    v))
+               (bi ()
+                 `(case (aref buf i)
+                    (100 (lit "default\"") :default)
+                    (105 (if (= (aref buf (1+ i)) 109)
+                             (progn (lit "implicit\"") :implicit)
+                             (progn (lit "instImplicit\"") :inst-implicit)))
+                    (115 (lit "strictImplicit\"") :strict-implicit)
+                    (t (fail))))
+               (eol () `(if (= (aref buf i) 10) i (fail)))
+               (set-expr (id val) `(expr-set imp ,id ,val)))
+      (case (aref buf (+ i 2))
+        (97                                ; {"app":{"arg":A,"fn":F},"ie":I}
+         (lit "{\"app\":{\"arg\":")
+         (let ((a (num))) (lit ",\"fn\":")
+           (let ((f (num))) (lit "},\"ie\":")
+             (let ((id (num))) (lit "}") (eol)
+               (with-exprs imp ((f* fi f) (a* ai a)) (set-expr id (raw-app f* fi a* ai)))))))
+        (102                               ; {"forallE":{"binderInfo":"..","body":B,"name":N,"type":T},"ie":I}
+         (lit "{\"forallE\":{\"binderInfo\":\"")
+         (let ((b (bi))) (lit ",\"body\":")
+           (let ((body (num))) (lit ",\"name\":")
+             (let ((n (num))) (lit ",\"type\":")
+               (let ((ty (num))) (lit "},\"ie\":")
+                 (let ((id (num))) (lit "}") (eol)
+                   (with-exprs imp ((d di ty) (bd bdi body))
+                     (set-expr id (raw-pi d di bd bdi (imp-name imp n) b)))))))))
+        (99                                ; {"const":{"name":N,"us":[..]},"ie":I}
+         (lit "{\"const\":{\"name\":")
+         (let ((n (num)) (us '())) (lit ",\"us\":[")
+           (unless (= (aref buf i) 93)
+             (loop (push (imp-level imp (num)) us)
+                   (if (= (aref buf i) 44) (incf i) (return))))
+           (lit "]},\"ie\":")
+           (let ((id (num))) (lit "}") (eol)
+             (set-expr id (mk-const (imp-name imp n) (nreverse us))))))
+        (98                                ; {"bvar":K,"ie":I}
+         (lit "{\"bvar\":")
+         (let ((k (num))) (lit ",\"ie\":")
+           (let ((id (num))) (lit "}") (eol)
+             (set-expr id (mk-bvar k)))))
+        (105
+         (case (aref buf (+ i 3))
+           (101                            ; {"ie":I,...}
+            (lit "{\"ie\":")
+            (let ((id (num)))
+              (case (aref buf (+ i 3))
+                (97                        ; ,"lam":{"binderInfo":"..","body":B,"name":N,"type":T}}
+                 (lit ",\"lam\":{\"binderInfo\":\"")
+                 (let ((b (bi))) (lit ",\"body\":")
+                   (let ((body (num))) (lit ",\"name\":")
+                     (let ((n (num))) (lit ",\"type\":")
+                       (let ((ty (num))) (lit "}}") (eol)
+                         (with-exprs imp ((d di ty) (bd bdi body))
+                           (set-expr id (raw-lam d di bd bdi (imp-name imp n) b))))))))
+                (111                       ; ,"sort":L}
+                 (lit ",\"sort\":")
+                 (let ((l (num))) (lit "}") (eol)
+                   (set-expr id (mk-sort (imp-level imp l)))))
+                (114                       ; ,"proj":{"idx":K,"struct":S,"typeName":T}}
+                 (lit ",\"proj\":{\"idx\":")
+                 (let ((k (num))) (lit ",\"struct\":")
+                   (let ((st (num))) (lit ",\"typeName\":")
+                     (let ((tn (num))) (lit "}}") (eol)
+                       (with-exprs imp ((s si st)) (set-expr id (raw-proj (imp-name imp tn) k s si)))))))
+                (101                       ; ,"letE":{"body":B,"name":N,"nondep":..,"type":T,"value":V}}
+                 (lit ",\"letE\":{\"body\":")
+                 (let ((body (num))) (lit ",\"name\":")
+                   (let ((n (num))) (lit ",\"nondep\":")
+                     (if (= (aref buf i) 116) (lit "true") (lit "false"))
+                     (lit ",\"type\":")
+                     (let ((ty (num))) (lit ",\"value\":")
+                       (let ((v (num))) (lit "}}") (eol)
+                         (with-exprs imp ((ty* ti ty) (v* vi v) (bd bdi body))
+                           (set-expr id (raw-let ty* ti v* vi bd bdi (imp-name imp n)))))))))
+                (t (fail)))))
+           (110                            ; {"in":I,"str":{..}} / {"in":I,"num":{..}}
+            (lit "{\"in\":")
+            (let ((id (num)))
+              (case (aref buf (+ i 2))
+                (115                       ; ,"str":{"pre":P,"str":"S"}}
+                 (lit ",\"str\":{\"pre\":")
+                 (let ((pre (num))) (lit ",\"str\":\"")
+                   (let ((s0 i) (ascii t))
+                     (declare (fixnum s0))
+                     (loop (let ((c (aref buf i)))
+                             (cond ((= c 34) (return))
+                                   ((or (= c 92) (= c 10)) (fail))
+                                   ((>= c 128) (setf ascii nil)))
+                             (incf i)))
+                     (let ((str (if ascii
+                                    (let ((s (make-string (- i s0) :element-type 'base-char)))
+                                      (loop for j from s0 below i for k from 0
+                                            do (setf (schar s k) (code-char (aref buf j))))
+                                      s)
+                                    (sb-ext:octets-to-string buf :start s0 :end i :external-format :utf-8))))
+                       (lit "\"}}") (eol)
+                       (table-set (importer-names imp) id (mk-name (imp-name imp pre) str) "name")))))
+                (110                       ; ,"num":{"i":K,"pre":P}}
+                 (lit ",\"num\":{\"i\":")
+                 (let ((k (num))) (lit ",\"pre\":")
+                   (let ((pre (num))) (lit "}}") (eol)
+                     (table-set (importer-names imp) id (mk-name (imp-name imp pre) k) "name"))))
+                (t (fail)))))
+           (108                            ; {"il":I,"succ":X} / "param" / "max":[A,B] / "imax"
+            (lit "{\"il\":")
+            (let ((id (num)))
+              (table-set (importer-levels imp) id
+                         (case (aref buf (+ i 2))
+                           (115 (lit ",\"succ\":")
+                                (let ((x (num))) (lit "}") (eol) (mk-succ (imp-level imp x))))
+                           (112 (lit ",\"param\":")
+                                (let ((x (num))) (lit "}") (eol) (mk-param (imp-name imp x))))
+                           (109 (lit ",\"max\":[")
+                                (let ((a (num))) (lit ",")
+                                  (let ((b (num))) (lit "]}") (eol)
+                                    (mk-max-core (imp-level imp a) (imp-level imp b)))))
+                           (105 (lit ",\"imax\":[")
+                                (let ((a (num))) (lit ",")
+                                  (let ((b (num))) (lit "]}") (eol)
+                                    (mk-imax-core (imp-level imp a) (imp-level imp b)))))
+                           (t (fail)))
+                         "level")))
+           (t (fail))))
+        (t (fail)))
+      i)))
+
+;;; The file is read in chunks.  Each chunk is cut after its last newline and
+;;; followed by +BUFFER-PADDING+ newlines, so the line matchers may read a
+;;; fixed distance ahead without bounds checks and never see a partial line.
+;;; The partial line after the cut is moved to the front for the next chunk.
+
+(defconstant +buffer-padding+ 256)
+(defconstant +chunk-size+ (* 8 1024 1024))
+
+(defun last-newline (buf start end)
+  "The index just after the last newline in BUF[START, END), or NIL."
+  (declare (type octets buf) (fixnum start end))
+  (loop for i of-type fixnum from (1- end) downto start
+        when (= (aref buf i) 10) return (1+ i)))
+
+(defun import-chunk (imp sc p lim line)
+  "Import the complete lines in the buffer of P up to LIM.  LINE counts the
+lines before this chunk; return the count after it."
+  (declare (fixnum lim line))
+  (let ((buf (jparser-buf p)))
+    (setf (jparser-pos p) 0 (jparser-end p) lim)
+    (handler-case
+        (loop while (< (jparser-pos p) lim)
+              do (let ((pos (jparser-pos p)))
+                   (declare (fixnum pos))
+                   (if (= (aref buf pos) 10)
+                       (setf (jparser-pos p) (1+ pos))
+                       (progn
+                         (incf line)
+                         (let ((end (fast-line imp buf pos)))
+                           (if end
+                               (setf (jparser-pos p) (1+ end))
+                               (progn (jp-skip-ws p)
+                                      (unless (= (jp-peek p) 10)
+                                        (or (scan-line imp p sc)
+                                            (import-line imp (jp-object p)))))))))))
+      (kernel-error (e)
+        (kfail "line ~D: ~A" line (kernel-error-message e))))
+    line))
+
+;;; The import allocates most of its memory at once and keeps all of it, so
+;;; the heap is backed by transparent huge pages while importing; this
+;;; saves most page faults.  Huge pages are turned off again for checking,
+;;; where they slow the garbage collector down.  The advice is only a hint:
+;;; it fails harmlessly where Linux THP is unavailable.
+
+(defconstant +madv-hugepage+ 14)
+(defconstant +madv-nohugepage+ 15)
+
+(defun heap-advise (advice)
+  #+linux
+  (ignore-errors
+   (sb-alien:alien-funcall
+    (sb-alien:extern-alien "madvise" (function sb-alien:int sb-alien:unsigned-long
+                                               sb-alien:unsigned-long sb-alien:int))
+    sb-vm:dynamic-space-start (sb-ext:dynamic-space-size) advice))
+  #-linux (declare (ignore advice)))
 
 (defun load-ndjson (path)
   "Parse PATH, intern everything into the permanent tables, return the
 list of top-level declarations (cinfos) in file order."
   (init-keys)
-  (multiple-value-bind (buf n) (read-file-octets path)
-    ;; Expression lines average a little over 50 bytes; size the permanent
-    ;; table once instead of rehashing it while importing.
-    (htab-reserve *perm-tab* (+ (htab-count *perm-tab*) (floor n 50)))
-    (let ((imp (make-importer))
-          (sc (make-scanner))
-          (p (make-jparser buf 0 n))
-          (*intern-perm* t)
-          (line 0))
-      (vector-push-extend *anonymous* (importer-names imp))
-      (vector-push-extend *level-zero* (importer-levels imp))
-      (loop while (< (jparser-pos p) n)
-            do (jp-skip-ws p)
-               (cond ((= (jp-peek p) 10) (incf (jparser-pos p)))
-                     (t (incf line)
-                        (handler-case (or (scan-line imp p sc) (import-line imp (jp-object p)))
-                          (kernel-error (e)
-                            (kfail "line ~D: ~A" line (kernel-error-message e)))))))
+  (heap-advise +madv-hugepage+)
+  (unwind-protect (import-file path)
+    (heap-advise +madv-nohugepage+)))
+
+(defun import-file (path)
+  ;; HAVE: bytes of a partial line kept at the front of BUF.
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let* ((imp (make-importer (+ 1024 (floor (file-length in) 50))))
+           (sc (make-scanner))
+           (buf (make-array (+ +chunk-size+ +buffer-padding+) :element-type '(unsigned-byte 8)))
+           (p (make-jparser buf 0 0))
+           (*intern-perm* t)
+           (have 0) (line 0) (eof nil))
+      (declare (fixnum have line))
+      (table-set (importer-names imp) 0 *anonymous* "name")
+      (table-set (importer-levels imp) 0 *level-zero* "level")
+      (loop
+        (let* ((cap (- (length buf) +buffer-padding+))
+               (end (read-sequence buf in :start have :end cap)))
+          (when (< end cap) (setf eof t))
+          (let ((lim (if eof end (last-newline buf have end))))
+            (cond ((null lim)
+                   ;; No line ends in the buffer: grow it and read on.
+                   (let ((new (make-array (+ (* 2 cap) +buffer-padding+) :element-type '(unsigned-byte 8))))
+                     (replace new buf :end2 end)
+                     (setf buf new (jparser-buf p) new have end)))
+                  (t
+                   (let ((rest (subseq buf lim end)))
+                     (fill buf 10 :start lim :end (+ lim +buffer-padding+))
+                     (setf line (import-chunk imp sc p lim line))
+                     (when eof (return))
+                     (replace buf rest)
+                     (setf have (length rest))))))))
       (values (coerce (importer-decls imp) 'list) imp))))
+
+

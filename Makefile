@@ -1,6 +1,6 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SBCL ?= sbcl
-SBCL_RUNTIME := --dynamic-space-size 64GB --control-stack-size 1GB
+SBCL_RUNTIME := --dynamic-space-size 64GB --control-stack-size 64MB
 KLEAN := $(ROOT)/build/klean
 STD ?= $(ROOT)/reference/nano-lean/.local/std-v4.34.1.ndjson
 NANO_LEAN ?= $(ROOT)/reference/nano-lean/target/release/nl-fast
@@ -10,11 +10,16 @@ OUT ?= $(ROOT)/out
 
 all: build
 
-# asdf:make compiles the klean system and dumps build/klean (program-op).
+# asdf:make dumps build/klean (program-op). The system is compiled in a
+# separate process first: compiling leaves garbage scattered over the heap,
+# which would otherwise be saved into the executable as zero pages.
 build: $(KLEAN)
 
 $(KLEAN): $(wildcard $(ROOT)/src/*.lisp) $(ROOT)/klean.asd
 	@mkdir -p $(ROOT)/build
+	$(SBCL) --non-interactive --eval '(require :asdf)' \
+	  --eval '(asdf:load-asd #p"$(ROOT)/klean.asd")' \
+	  --eval '(asdf:compile-system :klean)'
 	$(SBCL) $(SBCL_RUNTIME) --non-interactive --eval '(require :asdf)' \
 	  --eval '(asdf:load-asd #p"$(ROOT)/klean.asd")' \
 	  --eval '(asdf:make :klean)'

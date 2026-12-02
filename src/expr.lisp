@@ -11,42 +11,69 @@
 (defconstant +has-free-fvar+ 4)
 (defconstant +temp+ 8)           ; node (or a descendant) lives in the scratch table / is an fvar  ; an fvar that is not a let with a closed value
 
-(defstruct (expr (:constructor nil) (:copier nil))
-  (hash 0 :type (and fixnum unsigned-byte))
-  (bvr 0 :type (unsigned-byte 32))      ; loose bound variable range
-  (flags 0 :type (unsigned-byte 8)))
+;;; Every node keeps its hash (32 bits), its loose bound variable range (24
+;;; bits; Lean itself limits it to 20), its flags (4 bits) and, for binders,
+;;; the binder info (2 bits) in one fixnum, so an application takes 48 bytes.
 
-(defstruct (bvar (:include expr) (:constructor %mk-bvar (hash bvr flags idx)) (:copier nil))
+(defconstant +bvr-limit+ (ash 1 24))
+
+(defmacro pack-info (hash bvr flags &optional (bi 0))
+  `(logior (ash (logand ,hash #xFFFFFFFF) 30) (ash ,bvr 6) (ash ,bi 4) ,flags))
+
+;; The importer inlines the constructors of compound nodes.
+(declaim (sb-ext:maybe-inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
+
+(defstruct (expr (:constructor nil) (:copier nil))
+  (info 0 :type (unsigned-byte 62)))
+
+(defmacro info-hash (info) `(ldb (byte 32 30) ,info))
+(defmacro info-bvr (info) `(ldb (byte 24 6) ,info))
+(defmacro info-flags (info) `(ldb (byte 4 0) ,info))
+
+(declaim (inline expr-hash expr-bvr expr-flags))
+(defun expr-hash (e) (info-hash (expr-info e)))
+(defun expr-bvr (e) (info-bvr (expr-info e)))
+(defun expr-flags (e) (info-flags (expr-info e)))
+
+(defstruct (bvar (:include expr) (:constructor %mk-bvar (info idx)) (:copier nil))
   (idx 0 :type fixnum))
-(defstruct (sort (:include expr) (:constructor %mk-sort (hash bvr flags level)) (:copier nil))
+(defstruct (sort (:include expr) (:constructor %mk-sort (info level)) (:copier nil))
   (level nil :type level))
-(defstruct (const (:include expr) (:constructor %mk-const (hash bvr flags name levels)) (:copier nil))
+(defstruct (const (:include expr) (:constructor %mk-const (info name levels)) (:copier nil))
   (name nil :type name)
   (levels nil :type list))
-(defstruct (app (:include expr) (:constructor %mk-app (hash bvr flags fn arg)) (:copier nil))
+(defstruct (app (:include expr) (:constructor %mk-app (info fn arg)) (:copier nil))
   (fn nil :type expr)
   (arg nil :type expr))
 (defstruct (binder (:include expr) (:constructor nil) (:copier nil))
   (dom nil :type expr)
   (body nil :type expr)
-  (bname nil)
-  (bi :default :type symbol))
-(defstruct (lam (:include binder) (:constructor %mk-lam (hash bvr flags dom body bname bi)) (:copier nil)))
-(defstruct (pi (:include binder) (:constructor %mk-pi (hash bvr flags dom body bname bi)) (:copier nil)))
-(defstruct (let-e (:include expr) (:constructor %mk-let (hash bvr flags type val body bname)) (:copier nil))
+  (bname nil))
+(defstruct (lam (:include binder) (:constructor %mk-lam (info dom body bname))
+                (:copier nil)))
+(defstruct (pi (:include binder) (:constructor %mk-pi (info dom body bname))
+               (:copier nil)))
+
+(declaim (inline binder-bi bi-code))
+(defun binder-bi (e)
+  (svref #(:default :implicit :strict-implicit :inst-implicit) (ldb (byte 2 4) (expr-info e))))
+(defun bi-code (bi)
+  (case bi (:default 0) (:implicit 1) (:strict-implicit 2) (:inst-implicit 3) (t 0)))
+
+(defstruct (let-e (:include expr) (:constructor %mk-let (info type val body bname)) (:copier nil))
   (type nil :type expr)
   (val nil :type expr)
   (body nil :type expr)
   (bname nil))
-(defstruct (natlit (:include expr) (:constructor %mk-natlit (hash bvr flags val)) (:copier nil))
+(defstruct (natlit (:include expr) (:constructor %mk-natlit (info val)) (:copier nil))
   (val 0 :type unsigned-byte))
-(defstruct (strlit (:include expr) (:constructor %mk-strlit (hash bvr flags val)) (:copier nil))
+(defstruct (strlit (:include expr) (:constructor %mk-strlit (info val)) (:copier nil))
   (val "" :type simple-string))
-(defstruct (proj (:include expr) (:constructor %mk-proj (hash bvr flags sname idx struct)) (:copier nil))
+(defstruct (proj (:include expr) (:constructor %mk-proj (info sname idx struct)) (:copier nil))
   (sname nil :type name)
   (idx 0 :type fixnum)
   (struct nil :type expr))
-(defstruct (fvar (:include expr) (:constructor %mk-fvar (hash bvr flags id type value bname)) (:copier nil))
+(defstruct (fvar (:include expr) (:constructor %mk-fvar (info id type value bname)) (:copier nil))
   (id 0 :type fixnum)
   (type nil)
   (value nil)
@@ -74,7 +101,7 @@
               (make-array size :element-type 'fixnum :initial-element -1)
               (and logged (make-array (+ 2 (ash size -1)) :element-type 'fixnum))))
 
-(defvar *perm-tab* (make-htab (expt 2 24)))
+(defvar *perm-tab* (make-htab (expt 2 16)))
 (defvar *temp-tab* (make-htab 4096 t))
 (defvar *intern-perm* t "When true, new nodes go into the permanent table.")
 
@@ -98,10 +125,6 @@
         (dotimes (j n) (when (svref new j) (setf (aref log k) j) (incf k)))
         (setf (htab-log tab) log)))
     (setf (htab-vec tab) new (htab-hashes tab) newh)))
-
-(defun htab-reserve (tab n)
-  "Grow TAB so that it holds N entries without further growth."
-  (loop while (> (* 2 n) (length (htab-vec tab))) do (htab-grow tab)))
 
 (defun htab-insert (tab x)
   (declare (optimize (speed 3) (safety 0)))
@@ -152,7 +175,7 @@ after an unusually large declaration."
   "MAKE is evaluated with X bound to the hash and FL bound to the node flags
 (child flags, plus +temp+ when the node goes to the scratch table)."
   (let ((h (gensym)) (cf (gensym)))
-    `(let ((,h ,hashform) (,cf ,child-flags))
+    `(let ((,h (logand ,hashform #xFFFFFFFF)) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
        ;; A node with a scratch-table child can only be in the scratch table;
        ;; otherwise look in the permanent table first.
@@ -165,8 +188,18 @@ after an unusually large declaration."
                           (declare (ignorable ,x) (type fixnum fl))
                           ,make))))))
 
-(declaim (inline bvr-of))
 (defun lower-bvr (n) (if (> n 0) (1- n) 0))
+
+;;; Hashes and loose bound variable ranges of compound nodes, from those of
+;;; their children; shared with the importer, which builds these nodes
+;;; without indexing them.
+(defmacro app-hash (hf ha) `(mix (mix 9 ,hf) ,ha))
+(defmacro lam-hash (hdom hbody) `(mix (mix 15 ,hdom) ,hbody))
+(defmacro pi-hash (hdom hbody) `(mix (mix 17 ,hdom) ,hbody))
+(defmacro let-hash (htype hval hbody) `(mix (mix (mix 19 ,htype) ,hval) ,hbody))
+(defmacro proj-hash (sname idx hstruct) `(mix (mix (mix 25 (name-hash ,sname)) ,idx) ,hstruct))
+(defmacro binder-bvr (rdom rbody)
+  `(max ,rdom (let ((b ,rbody)) (if (> b 0) (1- b) 0))))
 
 ;;; ------------------------------------------------------------------
 ;;; Constructors
@@ -175,8 +208,9 @@ after an unusually large declaration."
 
 (defun mk-bvar (i)
   (declare (fixnum i))
+  (unless (< -1 i (1- +bvr-limit+)) (kfail "bound variable index ~D out of range" i))
   (hashcons (mix 3 i) bvar (x) (= (bvar-idx x) i)
-            (%mk-bvar x (1+ i) fl i)))
+            (%mk-bvar (pack-info x (1+ i) fl) i)))
 
 (defun levels-hash (ls)
   (let ((h 29))
@@ -184,7 +218,7 @@ after an unusually large declaration."
 
 (defun mk-sort (l)
   (hashcons (mix 5 (level-hash l)) sort (x) (eq (sort-level x) l)
-            (%mk-sort x 0 fl l)
+            (%mk-sort (pack-info x 0 fl) l)
             (if (level-has-param l) +has-lparam+ 0)))
 
 (defun mk-const (n ls)
@@ -196,28 +230,28 @@ key caches that outlive a declaration."
                                          (loop (cond ((null a) (return (null b)))
                                                      ((null b) (return nil))
                                                      ((not (eq (pop a) (pop b))) (return nil))))))
-            (%mk-const x 0 fl n ls)
+            (%mk-const (pack-info x 0 fl) n ls)
             (if (some #'level-has-param ls) +has-lparam+ 0))))
 
 (defun mk-app (f a)
   (declare (type expr f a))
-  (hashcons (mix (mix 9 (expr-hash f)) (expr-hash a)) app (x)
+  (hashcons (app-hash (expr-hash f) (expr-hash a)) app (x)
             (and (eq (app-fn x) f) (eq (app-arg x) a))
-            (%mk-app x (max (expr-bvr f) (expr-bvr a)) fl f a)
+            (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
             (logior (expr-flags f) (expr-flags a))))
 
 (defun mk-lam (dom body &optional bname (bi :default))
   (declare (type expr dom body))
-  (hashcons (mix (mix 15 (expr-hash dom)) (expr-hash body)) lam (x)
+  (hashcons (lam-hash (expr-hash dom) (expr-hash body)) lam (x)
             (and (eq (binder-dom x) dom) (eq (binder-body x) body))
-            (%mk-lam x (max (expr-bvr dom) (lower-bvr (expr-bvr body))) fl dom body bname bi)
+            (%mk-lam (pack-info x (binder-bvr (expr-bvr dom) (expr-bvr body)) fl (bi-code bi)) dom body bname)
             (logior (expr-flags dom) (expr-flags body))))
 
 (defun mk-pi (dom body &optional bname (bi :default))
   (declare (type expr dom body))
-  (hashcons (mix (mix 17 (expr-hash dom)) (expr-hash body)) pi (x)
+  (hashcons (pi-hash (expr-hash dom) (expr-hash body)) pi (x)
             (and (eq (binder-dom x) dom) (eq (binder-body x) body))
-            (%mk-pi x (max (expr-bvr dom) (lower-bvr (expr-bvr body))) fl dom body bname bi)
+            (%mk-pi (pack-info x (binder-bvr (expr-bvr dom) (expr-bvr body)) fl (bi-code bi)) dom body bname)
             (logior (expr-flags dom) (expr-flags body))))
 
 (defun mk-binder (lamp dom body &optional bname (bi :default))
@@ -225,27 +259,27 @@ key caches that outlive a declaration."
 
 (defun mk-let (type val body &optional bname)
   (declare (type expr type val body))
-  (hashcons (mix (mix (mix 19 (expr-hash type)) (expr-hash val)) (expr-hash body)) let-e (x)
+  (hashcons (let-hash (expr-hash type) (expr-hash val) (expr-hash body)) let-e (x)
             (and (eq (let-e-type x) type) (eq (let-e-val x) val) (eq (let-e-body x) body))
-            (%mk-let x (max (expr-bvr type) (expr-bvr val) (lower-bvr (expr-bvr body))) fl
+            (%mk-let (pack-info x (max (expr-bvr type) (expr-bvr val) (lower-bvr (expr-bvr body))) fl)
                      type val body bname)
             (logior (expr-flags type) (expr-flags val) (expr-flags body))))
 
 (defun mk-natlit (n)
   (declare (type unsigned-byte n))
   (hashcons (mix 21 (logand (sxhash n) most-positive-fixnum)) natlit (x) (= (natlit-val x) n)
-            (%mk-natlit x 0 fl n)))
+            (%mk-natlit (pack-info x 0 fl) n)))
 
 (defun mk-strlit (s)
   (let ((s (coerce s 'simple-string)))
     (hashcons (mix 23 (logand (sxhash s) most-positive-fixnum)) strlit (x) (string= (strlit-val x) s)
-              (%mk-strlit x 0 fl s))))
+              (%mk-strlit (pack-info x 0 fl) s))))
 
 (defun mk-proj (sname idx struct)
   (declare (type expr struct) (fixnum idx))
-  (hashcons (mix (mix (mix 25 (name-hash sname)) idx) (expr-hash struct)) proj (x)
+  (hashcons (proj-hash sname idx (expr-hash struct)) proj (x)
             (and (eq (proj-sname x) sname) (= (proj-idx x) idx) (eq (proj-struct x) struct))
-            (%mk-proj x (expr-bvr struct) fl sname idx struct)
+            (%mk-proj (pack-info x (expr-bvr struct) fl) sname idx struct)
             (expr-flags struct)))
 
 (defvar *fvar-counter* 0)
@@ -253,10 +287,10 @@ key caches that outlive a declaration."
 
 (defun mk-fvar (type &optional value bname)
   (let ((id (incf *fvar-counter*)))
-    (%mk-fvar (mix 27 id) 0
-              (if (and value (not (logtest (expr-flags value) +has-free-fvar+)))
-                  (logior +has-fvar+ +temp+)
-                  (logior +has-fvar+ +has-free-fvar+ +temp+))
+    (%mk-fvar (pack-info (mix 27 id) 0
+                         (if (and value (not (logtest (expr-flags value) +has-free-fvar+)))
+                             (logior +has-fvar+ +temp+)
+                             (logior +has-fvar+ +has-free-fvar+ +temp+)))
               id type value bname)))
 
 (defvar *prop* nil)
