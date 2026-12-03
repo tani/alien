@@ -33,7 +33,7 @@
     ;; scratch tables until they get large or an inductive block intervenes.
     (if (and *previous-decl* ordinary
              (< (cinfo-pos *previous-decl*) (cinfo-pos c))
-             (< (htab-count *temp-tab*) 65536))
+             (< (htab-count *temp-tab*) 16384))
         (unless (equal (cinfo-lparams c) (cinfo-lparams *previous-decl*))
           (stab-clear *check-cache*))
         (progn (reset-tc-caches) (reset-temp-tab)))
