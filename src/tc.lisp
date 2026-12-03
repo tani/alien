@@ -1399,6 +1399,26 @@ TN and SN are terms or SUSPs."
                  (or (eq (const-name f) *n-nat-succ*) (eq (const-name f) *n-nat-zero*)
                      (name-nat-op (const-name f))))))))
 
+(defun compare-nat-application (a b)
+  ;; A binary Nat primitive may force its closed operands to literals.
+  ;; First try exposing the same primitive on the other side. A failed
+  ;; congruence trial leaves both original terms available for arithmetic.
+  (when (and (app-p a) (app-p (app-fn a)))
+    (let ((f (app-fn (app-fn a))))
+      (when (and (const-p f) (name-nat-op (const-name f))
+                 (not (and (nat-lit-ext-p (app-arg a))
+                           (nat-lit-ext-p (app-arg (app-fn a))))))
+        (let ((definition (find-const (const-name f))))
+          (when definition
+            (loop repeat 16
+                  for g = (if (susp-p b) (susp-head b) (get-app-fn b))
+                  while (const-p g)
+                  when (eq (const-name f) (const-name g))
+                    return (same-delta-application a b definition)
+                  when (name-nat-op (const-name g)) return nil
+                  do (setf b (unfold-lazy b))
+                  while b)))))))
+
 (defun lazy-delta-reduction (tn sn)
   (let ((past (make-array 12)) (n 0))
     (declare (dynamic-extent past) (fixnum n))
@@ -1411,6 +1431,8 @@ TN and SN are terms or SUSPs."
         (let ((r (is-def-eq-offset tn sn)))
           (when r (return (values r tn sn))))
         (when (and (not (has-free-fvar-p tn)) (not (has-free-fvar-p sn)))
+          (when (or (compare-nat-application tn sn) (compare-nat-application sn tn))
+            (return (values :true tn sn)))
           (let ((tv (reduce-nat tn)))
             (when tv (return (values (if (is-def-eq-core tv sn) :true :false) tn sn))))
           (let ((sv (reduce-nat sn)))
