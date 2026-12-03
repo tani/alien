@@ -678,28 +678,60 @@ unchanged, for any other kind of line."
 ;;; against fixed patterns.  A line that deviates in any way returns NIL and
 ;;; is read by SCAN-LINE or the generic reader instead.
 
+(declaim (inline eight-digit-value))
+(defun eight-digit-value (word)
+  "Decode eight ASCII digits in a little-endian word. Leading zero bytes are allowed."
+  (declare (type (unsigned-byte 64) word))
+  (let* ((digits (logand word #x0f0f0f0f0f0f0f0f))
+         (pairs (logand (+ (* digits 10) (ash digits -8)) #x00ff00ff00ff00ff))
+         (quads (logand (+ (* pairs 100) (ash pairs -16)) #x0000ffff0000ffff)))
+    (+ (* (ldb (byte 16 0) quads) 10000) (ash quads -32))))
+
 (defun fast-line (imp buf start)
   "Import the line at START if it has a canonical shape; return the position
 of its terminating newline, or NIL.  Reads stop at the line's newline (every
 literal and scanned character differs from it) or within the padding."
   (declare (type octets buf) (fixnum start)
            (optimize (speed 3) (safety 0) (debug 0)))
-  (let ((i start))
+  (let ((i start) (ptr (sb-sys:vector-sap buf)))
     (declare (fixnum i))
     (macrolet ((fail () `(return-from fast-line nil))
                (lit (str)
-                 `(if (and ,@(loop for c across str for k from 0
-                                   collect `(= (aref buf (+ i ,k)) ,(char-code c))))
-                      (incf i ,(length str))
-                      (fail)))
+                 (let ((parts '()) (offset 0))
+                   (dolist (width '(8 4 2 1))
+                     (loop while (<= (+ offset width) (length str))
+                           do (let* ((reader (ecase width (8 'sb-sys:sap-ref-64) (4 'sb-sys:sap-ref-32)
+                                                         (2 'sb-sys:sap-ref-16) (1 'sb-sys:sap-ref-8)))
+                                     (bits (loop for j below width sum
+                                                 (ash (char-code (char str (+ offset j)))
+                                                      (* 8 #+little-endian j #-little-endian (- width j 1))))))
+                                (push `(= (,reader ptr (+ i ,offset)) ,bits) parts)
+                                (incf offset width))))
+                   `(if (and ,@(nreverse parts)) (incf i ,(length str)) (fail))))
                (num ()
+                 #+little-endian
+                 `(let* ((word (sb-sys:sap-ref-64 ptr i))
+                         (bad (logand #x8080808080808080
+                                      (logior (- word #x3030303030303030)
+                                              (+ word #x4646464646464646))))
+                         (n (if (zerop bad) 8 (ash (1- (integer-length (logand bad (- bad)))) -3))))
+                    (declare (type (integer 0 8) n))
+                    (when (zerop n) (fail))
+                    (let ((v (eight-digit-value (ldb (byte 64 0) (ash word (* 8 (- 8 n)))))))
+                      (incf i n)
+                      (when (and (= n 8) (<= 48 (aref buf i) 57))
+                        (setf v (+ (* v 10) (- (aref buf i) 48)))
+                        (incf i)
+                        (when (<= 48 (aref buf i) 57) (fail)))
+                      v))
+                 #-little-endian
                  `(let ((v 0) (s i))
                     (declare (type (unsigned-byte 40) v) (fixnum s))
-                    (loop (let ((c (aref buf i)))
-                            (if (<= 48 c 57)
-                                (progn (setf v (+ (* v 10) (- c 48))) (incf i))
-                                (return))))
-                    (when (or (= i s) (> (- i s) 9)) (fail))
+                    (loop while (<= 48 (aref buf i) 57)
+                          do (when (= (- i s) 9) (fail))
+                             (setf v (+ (* v 10) (- (aref buf i) 48)))
+                             (incf i))
+                    (when (= i s) (fail))
                     v))
                (bi ()
                  `(case (aref buf i)
@@ -847,23 +879,24 @@ lines before this chunk; return the count after it."
   (declare (fixnum lim line))
   (let ((buf (jparser-buf p)))
     (setf (jparser-pos p) 0 (jparser-end p) lim)
-    (handler-case
-        (loop while (< (jparser-pos p) lim)
-              do (let ((pos (jparser-pos p)))
-                   (declare (fixnum pos))
-                   (if (= (aref buf pos) 10)
-                       (setf (jparser-pos p) (1+ pos))
-                       (progn
-                         (incf line)
-                         (let ((end (fast-line imp buf pos)))
-                           (if end
-                               (setf (jparser-pos p) (1+ end))
-                               (progn (jp-skip-ws p)
-                                      (unless (= (jp-peek p) 10)
-                                        (or (scan-line imp p sc)
-                                            (import-line imp (jp-object p)))))))))))
-      (kernel-error (e)
-        (kfail "line ~D: ~A" line (kernel-error-message e))))
+    (sb-sys:with-pinned-objects (buf)
+      (handler-case
+          (loop while (< (jparser-pos p) lim)
+                do (let ((pos (jparser-pos p)))
+                     (declare (fixnum pos))
+                     (if (= (aref buf pos) 10)
+                         (setf (jparser-pos p) (1+ pos))
+                         (progn
+                           (incf line)
+                           (let ((end (fast-line imp buf pos)))
+                             (if end
+                                 (setf (jparser-pos p) (1+ end))
+                                 (progn (jp-skip-ws p)
+                                        (unless (= (jp-peek p) 10)
+                                          (or (scan-line imp p sc)
+                                              (import-line imp (jp-object p)))))))))))
+        (kernel-error (e)
+          (kfail "line ~D: ~A" line (kernel-error-message e)))))
     line))
 
 (defun load-ndjson (path)
