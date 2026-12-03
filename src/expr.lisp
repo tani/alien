@@ -25,7 +25,8 @@
 (declaim (sb-ext:maybe-inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
 
 (defstruct (expr (:constructor nil) (:copier nil))
-  (info 0 :type (unsigned-byte 62)))
+  (info 0 :type (unsigned-byte 62))
+  checked-type)                     ; (checking scope . inferred type)
 
 (defmacro info-hash (info) `(ldb (byte 32 30) ,info))
 (defmacro info-bvr (info) `(ldb (byte 24 6) ,info))
@@ -93,17 +94,18 @@
 ;;; Hash-consing tables (open addressing, linear probing)
 
 (deftype hvec () '(simple-array fixnum (*)))
+(deftype hash-words () '(simple-array (signed-byte 32) (*)))
 
 (defstruct (htab (:constructor %make-htab (vec hashes log)))
   (vec nil :type simple-vector)
-  (hashes nil :type hvec)               ; parallel hash array, -1 = empty
+  (hashes nil :type hash-words)               ; parallel hash array, -1 = empty
   (log nil :type (or null hvec))        ; slots in use, so the table can be cleared cheaply
   (count 0 :type fixnum))
 
 (defun make-htab (&optional (size 1024) logged)
   (declare (type (integer 2 #.(ash most-positive-fixnum -8)) size))
   (%make-htab (make-array size :initial-element nil)
-              (make-array size :element-type 'fixnum :initial-element -1)
+              (make-array size :element-type '(signed-byte 32) :initial-element -1)
               (and logged (make-array (+ 2 (ash size -1)) :element-type 'fixnum))))
 
 (defvar *perm-tab* (make-htab (expt 2 16)))
@@ -119,9 +121,9 @@
          (oldh (htab-hashes tab))
          (n (* 2 (length old)))
          (new (make-array n :initial-element nil))
-         (newh (make-array n :element-type 'fixnum :initial-element -1))
+         (newh (make-array n :element-type '(signed-byte 32) :initial-element -1))
          (mask (1- n)))
-    (declare (simple-vector old new) (hvec oldh newh) (fixnum n mask))
+    (declare (simple-vector old new) (hash-words oldh newh) (fixnum n mask))
     (loop for i fixnum below (length old)
           for x = (svref old i)
           when x do (let* ((h (aref oldh i)) (j (logand h mask)))
@@ -144,7 +146,7 @@ after an unusually large declaration."
           ((and (> size 65536) (< (* 64 n) size))
            (setf *temp-tab* (make-htab (max 4096 (ash 1 (integer-length (* 4 n)))) t)))
           (t (let ((vec (htab-vec tab)) (hs (htab-hashes tab)) (log (htab-log tab)))
-               (declare (simple-vector vec) (hvec hs log))
+               (declare (simple-vector vec) (hash-words hs) (hvec log))
                (dotimes (j n)
                  (let ((i (aref log j)))
                    (setf (svref vec i) nil (aref hs i) -1)))
@@ -154,14 +156,14 @@ after an unusually large declaration."
   "Search TAB for an entry with hash H satisfying TEST (with X bound)."
   (let ((vec (gensym)) (hs (gensym)) (mask (gensym)) (i (gensym)) (eh (gensym)))
     `(let* ((,vec (htab-vec ,tab)) (,hs (htab-hashes ,tab))
-            (,mask (1- (length ,vec))) (,i (logand ,h ,mask)))
+            (,mask (1- (length ,vec))) (,i (logand ,h ,mask #x7fffffff)))
        ;; I stays below the power-of-two table length, which HS shares.
-       (declare (fixnum ,i ,mask) (simple-vector ,vec) (hvec ,hs)
+       (declare (fixnum ,i ,mask) (simple-vector ,vec) (hash-words ,hs)
                 (optimize (speed 3) (safety 0)))
        (loop (let ((,eh (aref ,hs ,i)))
                (declare (fixnum ,eh))
                (cond ((= ,eh -1) (return nil))
-                     ((= ,eh ,h)
+                     ((= ,eh (logand ,h #x7fffffff))
                       (let ((,x (svref ,vec ,i)))
                         (when ,test (return ,x))))))
              (setf ,i (logand (1+ ,i) ,mask))))))
@@ -175,19 +177,19 @@ there is none, put MAKE's value in the empty slot the search ended at."
     `(let ((,tb ,tab))
        (when (> (htab-count ,tb) (ash (length (htab-vec ,tb)) -1)) (htab-grow ,tb))
        (let* ((,vec (htab-vec ,tb)) (,hs (htab-hashes ,tb))
-              (,mask (1- (length ,vec))) (,i (logand ,h ,mask)))
-         (declare (fixnum ,i ,mask) (simple-vector ,vec) (hvec ,hs)
+              (,mask (1- (length ,vec))) (,i (logand ,h ,mask #x7fffffff)))
+         (declare (fixnum ,i ,mask) (simple-vector ,vec) (hash-words ,hs)
                   (optimize (speed 3) (safety 0)))
          (loop (let ((,eh (aref ,hs ,i)))
                  (declare (fixnum ,eh))
                  (cond ((= ,eh -1)
                         (let ((,new ,make))
-                          (setf (svref ,vec ,i) ,new (aref ,hs ,i) ,h)
+                          (setf (svref ,vec ,i) ,new (aref ,hs ,i) (logand ,h #x7fffffff))
                           (let ((log (htab-log ,tb)))
                             (when log (setf (aref log (htab-count ,tb)) ,i)))
                           (incf (htab-count ,tb))
                           (return ,new)))
-                       ((= ,eh ,h)
+                       ((= ,eh (logand ,h #x7fffffff))
                         (let ((,x (svref ,vec ,i)))
                           (when ,test (return ,x))))))
                (setf ,i (logand (1+ ,i) ,mask)))))))
@@ -218,7 +220,14 @@ there is none, put MAKE's value in the empty slot the search ended at."
 ;;; Hashes and loose bound variable ranges of compound nodes, from those of
 ;;; their children; shared with the importer, which builds these nodes
 ;;; without indexing them.
-(defmacro app-hash (hf ha) `(mix (mix 9 ,hf) ,ha))
+;; Fold two 32-bit child hashes into one word. The high half of the
+;; product feeds the low bits used by the power-of-two probe tables.
+(declaim (inline app-hash))
+(defun app-hash (hf ha)
+  (declare (type (unsigned-byte 32) hf ha))
+  (let ((word (logand (+ (* hf #x9e3779b1) (* ha #x85ebca77) 9)
+                      #xffffffffffffffff)))
+    (ldb (byte 32 0) (logxor word (ash word -32)))))
 (defmacro lam-hash (hdom hbody) `(mix (mix 15 ,hdom) ,hbody))
 (defmacro pi-hash (hdom hbody) `(mix (mix 17 ,hdom) ,hbody))
 (defmacro let-hash (htype hval hbody) `(mix (mix (mix 19 ,htype) ,hval) ,hbody))
@@ -549,7 +558,7 @@ Memoisation starts once the traversal has visited 128 nodes."
                                     (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
           (go1 e d)))))
 
-(defun instantiate-rev (e subst &optional (n (length subst)) (start 0))
+(defun instantiate-slice (e subst n start)
   "Replace loose bvar j (relative) by subst[start+n-1-j] for j<n; lower others by n.
 SUBST[START..START+N) lists the values outermost binder first."
   (declare (simple-vector subst) (fixnum n start))
@@ -583,6 +592,42 @@ SUBST[START..START+N) lists the values outermost binder first."
                                                    (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
                                     (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
           (go1 e 0)))))
+
+
+;; Records contain the immutable expression, substitution length, up to four
+;; arguments (innermost first), and result. A collision simply evicts a record.
+(defun make-subst-cache () (make-array (* 8 32768) :initial-element nil))
+(defvar *subst-cache* (make-subst-cache))
+(declaim (type simple-vector *subst-cache*) (sb-ext:always-bound *subst-cache*))
+
+(defun instantiate-rev (e subst &optional (n (length subst)) (start 0))
+  (declare (simple-vector subst) (fixnum n start))
+  (let* ((bvr (expr-bvr e)) (k (min n bvr)))
+    (cond ((zerop k) e)
+          ((or (> k 4) *intern-perm*) (instantiate-slice e subst n start))
+          ((bvar-p e)
+           (let ((idx (bvar-idx e)))
+             (if (< idx n) (svref subst (- (+ start n) 1 idx))
+                 (mk-bvar (- idx n)))))
+          (t
+           (let* ((end (+ start n))
+                  (v0 (svref subst (- end 1)))
+                  (v1 (and (> k 1) (svref subst (- end 2))))
+                  (v2 (and (> k 2) (svref subst (- end 3))))
+                  (v3 (and (> k 3) (svref subst (- end 4))))
+                  (i (* 8 (logand 32767 (logxor (expr-hash e) (if v0 (expr-hash v0) 0)))))
+                  (tab *subst-cache*))
+             (declare (fixnum end i))
+             (if (and (eq (svref tab i) e) (eql (svref tab (+ i 1)) k)
+                      (eq (svref tab (+ i 2)) v0) (eq (svref tab (+ i 3)) v1)
+                      (eq (svref tab (+ i 4)) v2) (eq (svref tab (+ i 5)) v3))
+                 (svref tab (+ i 6))
+                 (let ((r (instantiate-slice e subst n start)))
+                   (setf (svref tab i) e (svref tab (+ i 1)) k
+                         (svref tab (+ i 2)) v0 (svref tab (+ i 3)) v1
+                         (svref tab (+ i 4)) v2 (svref tab (+ i 5)) v3
+                         (svref tab (+ i 6)) r)
+                   r)))))))
 
 (declaim (inline binder-telescope-length))
 (defun binder-telescope-length (e pred)
@@ -649,7 +694,11 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
   (mk-binding-fvars t (coerce fvars 'simple-vector) body))
 
 (defun instantiate-lparams (e params levels)
-  (if (or (null params) (not (has-lparam-p e)))
+  (declare (list params levels))
+  (if (or (null params) (not (has-lparam-p e))
+          (and (= (length params) (length levels))
+               (every (lambda (p l) (and (level-param-p l) (eq (level-a l) p)))
+                      params levels)))
       e
       (with-memo (lookup store)
         (labels ((lv (l) (level-instantiate l params levels))

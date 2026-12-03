@@ -488,7 +488,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
          (first-t (first types))
          (lparams (cinfo-lparams first-t))
          (nparams (cinfo-nparams first-t))
-         (*lparams* lparams)
+         (*lparams* lparams) (*check-token* (check-token lparams))
          (orig-names (mapcar #'cinfo-name types))
          (temp-names '()))
     (declare (list types))
@@ -620,7 +620,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (eq (and (cinfo-k rc) t) (and (ist-k-target st) t)))
       (kfail "recursor ~A: metadata mismatch" (name-to-string rn)))
     (let ((ty (cinfo-type rc)))
-      (unless (or (expr-equal ty gty) (let ((*lparams* want-lparams)) (is-def-eq ty gty)))
+      (unless (or (expr-equal ty gty) (with-lparams (want-lparams) (is-def-eq ty gty)))
         (kfail "recursor ~A: type mismatch~%  export:    ~A~%  generated: ~A"
                (name-to-string rn) (expr-to-string ty 30) (expr-to-string gty 30))))
     (let ((rules (cdr gen)))
@@ -642,7 +642,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (unless (and (eq cn2 (rec-rule-ctor rr)) (eql nf (rec-rule-nfields rr)))
                    (kfail "recursor ~A: rule metadata mismatch" (name-to-string rn)))
                  (unless (or (expr-equal grhs (rec-rule-rhs rr))
-                             (let ((*lparams* want-lparams)) (is-def-eq grhs (rec-rule-rhs rr))))
+                             (with-lparams (want-lparams) (is-def-eq grhs (rec-rule-rhs rr))))
                    (kfail "recursor ~A: rule for ~A mismatch~%  export:    ~A~%  generated: ~A"
                           (name-to-string rn) (name-to-string cn2)
                           (expr-to-string (rec-rule-rhs rr) 30) (expr-to-string grhs 30))))))))

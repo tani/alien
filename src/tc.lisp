@@ -22,17 +22,13 @@
                               *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*))
 
 ;;; Caches that outlive a declaration, for keys and results that are both in
-;;; the permanent table (so neither contains a free variable or a scratch
-;;; node).  The environment only grows, so a result stays valid.  Checking
-;;; inference also checks that universe parameters are declared, which
-;;; depends on the declaration, so it is kept only for terms without
-;;; universe parameters.
-(defvar *g-infer-cache* (make-stab 65536))
+;;; the permanent table. The visible environment grows monotonically within
+;;; a worker. Fully checked inference has a separate, scope-sensitive cache.
 (defvar *g-infer-only-cache* (make-stab 65536))
 (defvar *g-whnf-cache* (make-stab 65536))
 (defvar *g-eqv-cache* (make-stab 65536))
-(declaim (type stab *g-infer-cache* *g-infer-only-cache* *g-whnf-cache* *g-eqv-cache*)
-         (sb-ext:always-bound *g-infer-cache* *g-infer-only-cache* *g-whnf-cache* *g-eqv-cache*))
+(declaim (type stab *g-infer-only-cache* *g-whnf-cache* *g-eqv-cache*)
+         (sb-ext:always-bound *g-infer-only-cache* *g-whnf-cache* *g-eqv-cache*))
 
 (declaim (inline perm-p))
 (defun perm-p (e) (not (logtest (expr-flags e) +temp+)))
@@ -185,24 +181,40 @@ terms."
 ;;; ------------------------------------------------------------------
 ;;; Type inference
 
+(defvar *check-token* nil)
+;; Tokens identify both the declaration environment and its allowed universe
+;; names. In a worker the shared input DAG is read-only.
+(defvar *scope-tokens* (make-hash-table :test 'equal))
+(defvar *shared-input-p* nil)
+(defun check-token (params)
+  (or (gethash params *scope-tokens*)
+      (setf (gethash params *scope-tokens*) (list nil))))
+
+(defmacro with-lparams ((params) &body body)
+  `(let* ((*lparams* ,params) (*check-token* (check-token *lparams*))) ,@body))
+
 (defun infer (e &optional infer-only)
+  (when (fvar-p e) (return-from infer (fvar-type e)))
+  (when (and (const-p e) (null (const-levels e)))
+    (let ((c (get-const (const-name e))))
+      (unless (null (cinfo-lparams c))
+        (kfail "incorrect number of universe levels for ~A" (name-to-string (const-name e))))
+      (return-from infer (cinfo-type c))))
   (when (has-loose-bvars-p e) (kfail "unexpected loose bound variable"))
-  (if (perm-p e)
-      (if infer-only
-          (or (stab-get *g-infer-cache* e nil)
-              (stab-get *g-infer-only-cache* e nil)
-              (keep-perm *g-infer-only-cache* e nil
-                         (or (stab-get *infer-cache* e nil)
-                             (cached (*infer-only-cache* e) (infer-core e t)))))
-          (if (has-lparam-p e)
-              (cached (*infer-cache* e) (infer-core e nil))
-              (or (stab-get *g-infer-cache* e nil)
-                  (keep-perm *g-infer-cache* e nil
-                             (cached (*infer-cache* e) (infer-core e nil))))))
-      (if infer-only
-          (or (stab-get *infer-cache* e nil)
-              (cached (*infer-only-cache* e) (infer-core e t)))
-          (cached (*infer-cache* e) (infer-core e nil)))))
+  (let* ((cached (if *shared-input-p* (stab-get *infer-cache* e nil) (expr-checked-type e)))
+         (token (if (has-lparam-p e) *check-token* *scope-tokens*)))
+    (cond ((and cached (eq (car cached) token)) (cdr cached))
+          ((not infer-only)
+           (let* ((r (infer-core e nil)) (entry (cons token r)))
+             (if *shared-input-p*
+                 (stab-put *infer-cache* e nil entry)
+                 (setf (expr-checked-type e) entry))
+             r))
+          ((perm-p e)
+           (or (stab-get *g-infer-only-cache* e nil)
+               (keep-perm *g-infer-only-cache* e nil
+                          (cached (*infer-only-cache* e) (infer-core e t)))))
+          (t (cached (*infer-only-cache* e) (infer-core e t))))))
 
 (defun infer-core (e infer-only)
   (etypecase e
@@ -226,28 +238,65 @@ terms."
     (unless infer-only (mapc #'check-level (const-levels e)))
     (const-type-inst e c)))
 
+(defun matches-domain (pattern actual args end count)
+  "Recognize an application domain after substituting preceding arguments.
+Returning NIL requests the full substitution and conversion check."
+  (declare (simple-vector args) (fixnum end count))
+  (let ((fuel 64))
+    (declare (fixnum fuel))
+    (labels ((match (p a)
+               (cond ((not (has-loose-bvars-p p)) (eq p a))
+                   ((bvar-p p)
+                    (let ((k (bvar-idx p)))
+                      (and (< k count) (eq a (svref args (- end 1 k))))))
+                   ((and (app-p p) (app-p a) (plusp (decf fuel)))
+                    (and (match (app-arg p) (app-arg a))
+                         (match (app-fn p) (app-fn a)))))))
+      (match pattern actual))))
+
+(defvar *prefix-cache* (make-array (* 4 8192) :initial-element nil))
+(declaim (type simple-vector *prefix-cache*))
+
 (defun infer-app (e)
   "Check an application spine F A1 ... An at once.  Each argument's type is
 compared with the binder domain instantiated with the preceding arguments;
 the body is instantiated once at the end (or whenever whnf is needed to
 expose the next binder)."
-  (multiple-value-bind (f args) (get-app-args e)
-    (let* ((n (length args))
-           (fty (infer f nil))
-           (j 0))
-      (declare (fixnum n j))
-      (dotimes (i n)
+  (let* ((n (get-app-num-args e))
+         (short (if (<= n 64) n 0))
+         (stack-args (make-array short)) (stack-prefixes (make-array short))
+         (args (if (= short n) stack-args (make-array n)))
+         (prefixes (if (= short n) stack-prefixes (make-array n)))
+         (begin 0) (j 0) (f e) (fty nil) (cache *prefix-cache*))
+    (declare (dynamic-extent stack-args stack-prefixes) (fixnum n begin j))
+    (loop for i fixnum downfrom (1- n) to 0 do
+      (setf (svref args i) (app-arg f) (svref prefixes i) f
+            f (app-fn f))
+      (when (and (not fty) (app-p f))
+        (let ((k (* 4 (logand (expr-hash f) 8191))))
+          (when (and (eq f (svref cache k))
+                     (eq *check-token* (svref cache (+ k 1))))
+            (setf begin i j (the fixnum (svref cache (+ k 2)))
+                  fty (svref cache (+ k 3)))))))
+    (unless fty (setf fty (infer f nil)))
+    (loop for i fixnum from begin below n do
         (unless (pi-p fty)
-          (setf fty (ensure-pi (instantiate-rev fty args (- i j) j))
+          (setf fty (ensure-pi (instantiate-rev fty args (the fixnum (- i j)) j))
                 j i))
-        (let* ((a (svref args i))
-               (d (if (= j i) (binder-dom fty) (instantiate-rev (binder-dom fty) args (- i j) j))))
-          (unless (check-has-type a d)
-            (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
-                   (expr-to-string (mk-app-vec f args 0 (1+ i)))
-                   (expr-to-string (infer a nil)) (expr-to-string d)))
-          (setf fty (binder-body fty))))
-      (instantiate-rev fty args (- n j) j))))
+        (let* ((a (svref args i)) (domain (binder-dom fty))
+               (actual (unless (lam-p a) (infer a nil))))
+          (unless (and actual (matches-domain domain actual args i (the fixnum (- i j))))
+            (let ((d (instantiate-rev domain args (the fixnum (- i j)) j)))
+              (unless (if actual (is-def-eq actual d) (check-has-type a d))
+                (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
+                       (expr-to-string (mk-app-vec f args 0 (1+ i)))
+                       (expr-to-string (or actual (infer a nil))) (expr-to-string d)))))
+          (setf fty (binder-body fty))
+          (when (< i (1- n))
+            (let* ((prefix (svref prefixes i)) (k (* 4 (logand (expr-hash prefix) 8191))))
+              (setf (svref cache k) prefix (svref cache (+ k 1)) *check-token*
+                    (svref cache (+ k 2)) j (svref cache (+ k 3)) fty)))))
+    (instantiate-rev fty args (the fixnum (- n j)) j)))
 
 
 (defun check-has-type (e expected)
@@ -568,7 +617,9 @@ materialising its constructor arguments."
 (declaim (inline env-entry))
 (defun env-entry (term env)
   "An entry for TERM under ENV: TERM itself when it does not depend on ENV."
-  (if (or (null env) (= 0 (expr-bvr term))) term (cons term env)))
+  (cond ((or (null env) (zerop (expr-bvr term))) term)
+        ((bvar-p term) (or (nth (bvar-idx term) env) (cons term env)))
+        (t (cons term env))))
 
 (defun entry-value (x)
   (if (consp x)
@@ -582,11 +633,16 @@ materialising its constructor arguments."
 (defun materialize (e env)
   "Substitute ENV (innermost binder first) into the loose bound variables of E."
   (declare (list env))
+  (when (or (null env) (not (has-loose-bvars-p e))) (return-from materialize e))
+  (when (bvar-p e)
+    (let ((v (nth (bvar-idx e) env)))
+      (when v (return-from materialize (entry-value v)))))
   (let ((n (min (expr-bvr e) (length env))))
     (declare (fixnum n))
     (if (= n 0)
         e
-        (let ((vec (make-array n)))
+        (let* ((small (make-array (if (<= n 64) n 0))) (vec (if (<= n 64) small (make-array n))))
+          (declare (dynamic-extent small))
           (loop for i fixnum below n for x in env do (setf (svref vec i) x))
           (with-memo (lookup store)
             (labels ((go1 (e d)
@@ -961,11 +1017,6 @@ TN and SN are terms or SUSPs."
                      (name-nat-op (const-name f))))))))
 
 (defun lazy-delta-reduction (tn sn)
-  "Lazy delta reduction of TN and SN; the returned terms are materialised."
-  (multiple-value-bind (r tn sn) (lazy-delta-reduction-1 tn sn)
-    (values r (force tn) (force sn))))
-
-(defun lazy-delta-reduction-1 (tn sn)
   (loop
     ;; Literal arithmetic and offsets apply only to Nat terms, never to a
     ;; suspended application of another definition.
