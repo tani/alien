@@ -405,19 +405,6 @@ inferred type nor instantiates it again."
   ;; the entire argument DAG every time we open a surrounding lambda.
   (declare (simple-vector locals) (fixnum n))
   (loop
-    (multiple-value-bind (arg head arity) (shared-argument e)
-      (unless arg (return))
-      (let* ((ft (infer head nil))
-             (dom (and (pi-p ft) (binder-dom ft))))
-        (unless dom (return))
-        (dotimes (i (the fixnum arity))
-          (unless (and (pi-p ft) (eq dom (binder-dom ft))
-                       (not (has-loose-bvars-p (binder-body ft))))
-            (return-from check-open-body
-              (check-has-type (instantiate-rev e locals n) expected)))
-          (setf ft (binder-body ft)))
-        (unless (is-def-eq ft expected) (return-from check-open-body nil))
-        (setf expected dom e arg wf t)))
     (loop while (and (lam-p e) (pi-p expected))
           do (let ((d (instantiate-rev (binder-dom e) locals n))
                    (domain (binder-dom expected)))
@@ -431,8 +418,114 @@ inferred type nor instantiates it again."
                  (setf (svref locals n) local
                        expected (instantiate1 (binder-body expected) local)
                        e (binder-body e))
-                 (incf n)))))
-  (check-has-type (instantiate-rev e locals n) expected))
+                 (incf n))))
+    (multiple-value-bind (arg head arity) (shared-argument e)
+      (unless arg (return))
+      (let* ((ft (infer head nil))
+             (dom (and (pi-p ft) (binder-dom ft))))
+        (unless dom (return))
+        (dotimes (i (the fixnum arity))
+          (unless (and (pi-p ft) (eq dom (binder-dom ft))
+                       (not (has-loose-bvars-p (binder-body ft))))
+            (return-from check-open-body
+              (check-has-type (instantiate-rev e locals n) expected)))
+          (setf ft (binder-body ft)))
+        (unless (is-def-eq ft expected) (return-from check-open-body nil))
+        (setf expected dom e arg wf t))))
+  (check-open e locals n expected wf))
+
+;;; Checking under the locals of enclosing lambdas.  Instantiating a body
+;;; copies every lambda inside it, and each of those is copied again when
+;;; it is opened in turn.  An application is instead checked argument by
+;;; argument under LOCALS: an argument is instantiated only when its bound
+;;; variable occurs in the rest of the function type (so later domains or
+;;; the result type need its value); an open lambda or application in any
+;;; other position is checked against its domain in place.
+
+(defvar *occurs-cache* (make-array (* 2 8192) :initial-element nil))
+(declaim (type simple-vector *occurs-cache*) (sb-ext:always-bound *occurs-cache*))
+
+(defun bvar-occurs-p (e k)
+  "Does loose bound variable K occur in E?"
+  (declare (fixnum k))
+  (with-memo (lookup store)
+    (labels ((go1 (e k)
+               (declare (fixnum k))
+               (cond ((<= (expr-bvr e) k) nil)
+                     ((bvar-p e) (= (bvar-idx e) k))
+                     (t (let ((r (lookup e k)))
+                          (if r
+                              (eq r :yes)
+                              (let ((v (typecase e
+                                         (app (or (go1 (app-arg e) k) (go1 (app-fn e) k)))
+                                         (binder (or (go1 (binder-dom e) k) (go1 (binder-body e) (1+ k))))
+                                         (let-e (or (go1 (let-e-type e) k) (go1 (let-e-val e) k)
+                                                    (go1 (let-e-body e) (1+ k))))
+                                         (proj (go1 (proj-struct e) k)))))
+                                (store e k (if v :yes :no))
+                                v)))))))
+      (go1 e k))))
+
+(defun binder-dependent-p (body)
+  "Does the variable bound around BODY occur in it?"
+  (if (zerop (expr-bvr body))
+      nil
+      (let* ((c *occurs-cache*) (i (* 2 (logand 8191 (expr-hash body)))))
+        (if (eq (svref c i) body)
+            (svref c (1+ i))
+            (let ((r (bvar-occurs-p body 0)))
+              (setf (svref c i) body (svref c (1+ i)) r)
+              r)))))
+
+(defun check-open (e locals n expected wf)
+  "Whether E, whose loose bound variables stand for LOCALS[0, N) (innermost
+last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
+  (declare (simple-vector locals) (fixnum n))
+  (cond ((zerop (expr-bvr e)) (check-has-type e expected))
+        ((lam-p e)
+         (let* ((pi (pi-p expected)) (p (if pi expected (whnf expected))))
+           (if (pi-p p)
+               (let ((*fvar-depth* *fvar-depth*))
+                 (check-open-body e p locals n (and pi wf)))
+               (check-has-type (instantiate-rev e locals n) expected))))
+        ((and (app-p e) (open-lambda-argument-p e))
+         (is-def-eq (infer-open-app e locals n) expected))
+        (t (check-has-type (instantiate-rev e locals n) expected))))
+
+(defun open-lambda-argument-p (e)
+  (loop while (app-p e)
+        do (let ((a (app-arg e)))
+             (when (and (lam-p a) (has-loose-bvars-p a)) (return t)))
+           (setf e (app-fn e))))
+
+(defun infer-open-app (e locals n)
+  "The type of the application E under LOCALS, as for CHECK-OPEN."
+  (declare (simple-vector locals) (fixnum n))
+  (multiple-value-bind (f args) (get-app-args e)
+    (let* ((nargs (length args))
+           (fty (infer (instantiate-rev f locals n) nil))
+           (vals (make-array nargs :initial-element nil))
+           (j 0))
+      (declare (fixnum nargs j))
+      (dotimes (i nargs)
+        (unless (pi-p fty)
+          (setf fty (ensure-pi (instantiate-rev fty vals (the fixnum (- i j)) j)) j i))
+        (let* ((a (svref args i))
+               (dom (instantiate-rev (binder-dom fty) vals (the fixnum (- i j)) j))
+               (body (binder-body fty)))
+          ;; VALS[I] stays NIL only when nothing refers to it.
+          (if (and (lam-p a) (has-loose-bvars-p a) (not (binder-dependent-p body)))
+              (unless (check-open a locals n dom t)
+                (kfail "application type mismatch: ~A~%  expected ~A"
+                       (expr-to-string (instantiate-rev e locals n)) (expr-to-string dom)))
+              (let ((v (instantiate-rev a locals n)))
+                (setf (svref vals i) v)
+                (unless (check-has-type v dom)
+                  (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
+                         (expr-to-string (instantiate-rev e locals n))
+                         (expr-to-string (infer v nil)) (expr-to-string dom)))))
+          (setf fty body)))
+      (instantiate-rev fty vals (the fixnum (- nargs j)) j))))
 
 (defun check-lambda-has-type (e expected)
   (let* ((wf (pi-p expected))
