@@ -18,6 +18,11 @@
   ((message :initarg :message :reader kernel-error-message))
   (:report (lambda (c s) (write-string (kernel-error-message c) s))))
 
+(define-condition invalid-declaration (kernel-error) ())
+
+(defun reject-declaration (fmt &rest args)
+  (error 'invalid-declaration :message (apply #'format nil fmt args)))
+
 (declaim (ftype (function (t &rest t) nil) kfail)) ; never returns
 (defun kfail (fmt &rest args)
   (error 'kernel-error :message (apply #'format nil fmt args)))

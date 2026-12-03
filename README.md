@@ -24,6 +24,7 @@ sbcl --dynamic-space-size 16GB --control-stack-size 64MB --non-interactive \
 |---|---|
 | `(asdf:test-system :klean)` / `make fixtures` | nano-lean の判定付きフィクスチャ 34 件で、受理・拒否が参照チェッカーと一致するか確かめる |
 | `make mutate` | Std の先頭から宣言を 1 つずつ壊し、ちょうどその宣言だけが拒否されるか確かめる |
+| `python3 tests/arena.py results.json /path/to/lean-kernel-arena/_build/tests` | 公開結果の SHA-256 と各入力を照合し、1 ワーカーで全件の判定と制限時間を検証する（Python 3.11 以降） |
 | `make check-std` | Std 全体を検査する (結果は `out/klean-std.log`) |
 | `make profile-std` | sb-sprof で CPU プロファイルを取る (結果は `out/klean-std.sprof.txt`) |
 | `make perf-nano-lean` | 比較のため、nano-lean を perf で計測する |

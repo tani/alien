@@ -589,18 +589,35 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (declare (ignore aux-names))
                  (unless (= (length exported) n)
                    (kfail "expected ~D recursors, export has ~D" n (length exported)))
-                 (loop for g in gen
-                       for i of-type fixnum from 0
-                       for rn in final-rec-names
-                       do (let ((rc (find rn exported :key #'cinfo-name)))
-                            (unless rc (kfail "missing recursor ~A" (name-to-string rn)))
-                            (compare-recursor st rc g rn orig-names aux aux-rec-map aux-ctor-map
-                                              (- (length ext) (length types)) i)))
+                 (let ((nnested (- n (length types))))
+                   (labels ((restore (e) (if (zerop nnested) e
+                                             (restore-nested e nparams aux aux-rec-map aux-ctor-map)))
+                            (with-signatures (fn)
+                              ;; Recursive calls in a computation rule may target any
+                              ;; member of this block. Expose only generated signatures.
+                              (let ((saved nil))
+                                (unwind-protect
+                                     (progn
+                                       (loop for name in final-rec-names for g in gen
+                                             do (push (cons name (name-decl name)) saved)
+                                                (setf (name-decl name)
+                                                      (make-cinfo :name name :kind :axiom :added t
+                                                                  :lparams (if (level-param-p (ist-elim-level st))
+                                                                               (cons (level-a (ist-elim-level st)) lparams)
+                                                                               lparams)
+                                                                  :type (restore (car g)))))
+                                       (funcall fn))
+                                  (dolist (pair saved) (setf (name-decl (car pair)) (cdr pair)))))))
+                     (loop for g in gen for i of-type fixnum from 0 for rn in final-rec-names
+                           do (let ((rc (find rn exported :key #'cinfo-name)))
+                                (unless rc (kfail "missing recursor ~A" (name-to-string rn)))
+                                (compare-recursor st rc g rn orig-names aux aux-rec-map aux-ctor-map
+                                                  nnested i #'with-signatures)))))
                  (dolist (rc exported) (setf (cinfo-added rc) t))))
           ;; remove temporary aux declarations
           (dolist (tn temp-names) (setf (name-decl tn) nil))))))))
 
-(defun compare-recursor (st rc gen rn orig-names aux aux-rec-map aux-ctor-map nnested d)
+(defun compare-recursor (st rc gen rn orig-names aux aux-rec-map aux-ctor-map nnested d with-signatures)
   (declare (fixnum nnested d) (cons gen) (list aux))
   (let* ((nparams (ist-nparams st))
          (elim (ist-elim-level st))
@@ -621,7 +638,9 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (eq (and (cinfo-k rc) t) (and (ist-k-target st) t)))
       (kfail "recursor ~A: metadata mismatch" (name-to-string rn)))
     (let ((ty (cinfo-type rc)))
-      (unless (or (expr-equal ty gty) (with-lparams (want-lparams) (is-def-eq ty gty)))
+      (unless (or (expr-equal ty gty) (with-lparams (want-lparams)
+                                         (ensure-sort (infer ty nil))
+                                         (is-def-eq ty gty)))
         (kfail "recursor ~A: type mismatch~%  export:    ~A~%  generated: ~A"
                (name-to-string rn) (expr-to-string ty 30) (expr-to-string gty 30))))
     (let ((rules (cdr gen)))
@@ -643,7 +662,11 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (unless (and (eq cn2 (rec-rule-ctor rr)) (eql nf (rec-rule-nfields rr)))
                    (kfail "recursor ~A: rule metadata mismatch" (name-to-string rn)))
                  (unless (or (expr-equal grhs (rec-rule-rhs rr))
-                             (with-lparams (want-lparams) (is-def-eq grhs (rec-rule-rhs rr))))
+                             (funcall with-signatures
+                                      (lambda ()
+                                        (with-lparams (want-lparams)
+                                          (and (is-def-eq (infer (rec-rule-rhs rr) nil) (infer grhs nil))
+                                               (is-def-eq grhs (rec-rule-rhs rr)))))))
                    (kfail "recursor ~A: rule for ~A mismatch~%  export:    ~A~%  generated: ~A"
                           (name-to-string rn) (name-to-string cn2)
                           (expr-to-string (rec-rule-rhs rr) 30) (expr-to-string grhs 30))))))))

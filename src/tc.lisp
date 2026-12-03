@@ -8,6 +8,7 @@
 
 ;;; Per-declaration caches (STABs keyed by expression, or by a pair of
 ;;; expressions for the equality caches).
+(defvar *rec-rhs-cache* (make-stab))
 (defvar *infer-cache* (make-stab))
 (defvar *infer-only-cache* (make-stab))
 (defvar *whnf-core-cache* (make-stab))
@@ -39,6 +40,7 @@
          (sb-ext:always-bound *check-cache* *g-check-cache*))
 
 (defun reset-tc-caches ()
+  (stab-clear *rec-rhs-cache*)
   (mapc #'stab-clear (list *check-cache* *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
                            *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
 
@@ -597,15 +599,29 @@ to a constructor application, or NIL.  Only that field is materialised."
       (dotimes (i (cinfo-nfields ctor) r)
         (setf r (mk-app r (mk-proj (const-name hd) i e)))))))
 
-(defun to-cnstr-when-structure (iname e)
+(defun to-cnstr-when-structure (iname e &optional large-elimination)
   (if (or (not iname) (not (is-structure-like iname)) (constructor-app-p e))
       e
       (let ((e-type (whnf (infer e t))))
         (if (not (is-const-of (get-app-fn e-type) iname))
             e
-            (if (eq (whnf (infer e-type t)) *prop*)
+            (if (and (not large-elimination) (eq (whnf (infer e-type t)) *prop*))
                 e
                 (expand-eta-struct e-type e))))))
+
+(defun constant-structure-minor-p (rec args)
+  ;; A single constructor with a field-independent branch can reduce even
+  ;; when its major premise has no WHNF. The eta expansion supplies the
+  ;; fields as projections, which this branch never forces.
+  (when (and (= 1 (cinfo-nminors rec)) (= 1 (cinfo-nmotives rec))
+             (zerop (cinfo-nindices rec)) (cinfo-rules rec))
+    (let* ((rule (first (cinfo-rules rec)))
+           (minor (nth (1+ (cinfo-nparams rec)) args))
+           (body (if (consp minor) (car minor) minor)))
+      (and (plusp (rec-rule-nfields rule))
+           (loop repeat (rec-rule-nfields rule)
+                 always (lam-p body) do (setf body (binder-body body)))
+           (zerop (expr-bvr body))))))
 
 (defun rec-rule-step (f rec args cheap-rec cheap-proj)
   "Iota step for recursor F (whose info is REC) applied to ARGS, a list of
@@ -621,9 +637,17 @@ materialising its constructor arguments."
       (when cell
         (let ((major (car cell)) (mf nil) (margs nil))
           (when (cinfo-k rec) (setf major (to-cnstr-when-k (entry-value major) rec)))
-          (setf major (if cheap-rec
-                          (whnf-core (entry-value major) cheap-rec cheap-proj)
-                          (whnf-lazy major)))
+          (let ((expanded
+                  (when (constant-structure-minor-p rec args)
+                    (let* ((name (rec-major-induct rec)) (ic (and name (find-const name))))
+                      (when (and ic (is-structure-like name))
+                        (let* ((term (entry-value major))
+                               (ctor (to-cnstr-when-structure
+                                      name term (> (length (cinfo-lparams rec)) (length (cinfo-lparams ic))))))
+                          (when (constructor-app-p ctor) ctor)))))))
+            (setf major (or expanded (if cheap-rec
+                                        (whnf-core (entry-value major) cheap-rec cheap-proj)
+                                        (whnf-lazy major)))))
           (if (susp-p major)
               (setf mf (susp-head major) margs (susp-stack major))
               (progn
@@ -641,7 +665,8 @@ materialising its constructor arguments."
               (let ((nfields (rec-rule-nfields rule)) (nargs (length margs)))
                 (when (and (<= nfields nargs)
                            (= (length (const-levels f)) (length (cinfo-lparams rec))))
-                  (values (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f))
+                  (values (cached (*rec-rhs-cache* f (rec-rule-rhs rule))
+                            (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f)))
                           (copy-list (nthcdr (the fixnum (- nargs nfields)) margs))))))))))))
 
 ;;; ------------------------------------------------------------------
@@ -896,7 +921,7 @@ and the result is a SUSP when it is again an application of a definition."
 (defun reduce-nat (e)
   "Literal arithmetic: E is Nat.succ or a binary Nat operation applied to
 literals (after WHNF).  The values may be bignums."
-  (when (has-free-fvar-p e) (return-from reduce-nat nil))
+
   (generic-arithmetic
   (let ((nargs (get-app-num-args e)))
     (cond
@@ -936,9 +961,7 @@ literals (after WHNF).  The values may be bignums."
 
 (defun whnf-lazy (x)
   "Reduce a major premise to a constructor with suspended arguments when possible.
-Open closures run in their environment. Materialized premises use the WHNF caches."
-  (when (and (consp x) (not (eq (cdr x) t)))
-    (return-from whnf-lazy (run-head (car x) (cdr x) nil nil nil :ctor)))
+Cache the result by the instantiated premise so separate closures share a reduction."
   (let ((term (entry-value x)))
     (if (typep term '(or bvar sort pi lam natlit strlit))
         term

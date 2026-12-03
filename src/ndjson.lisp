@@ -440,7 +440,7 @@
 (defun imp-lparams (imp ids)
   (let ((ps (mapcar (lambda (i) (imp-name imp i)) ids)))
     (unless (= (length ps) (length (remove-duplicates ps)))
-      (kfail "duplicate universe parameters"))
+      (reject-declaration "duplicate universe parameters"))
     ps))
 
 (defun new-cinfo (imp kind v &rest args)
@@ -449,8 +449,8 @@
                    :lparams (imp-lparams imp (getf v :levelParams))
                    :type (imp-expr imp (getf v :type))
                    args)))
-    (when (name-decl n) (kfail "duplicate declaration ~A" (name-to-string n)))
-    (when (jbool (getf v :isUnsafe)) (kfail "unsafe declaration ~A" (name-to-string n)))
+    (when (name-decl n) (reject-declaration "duplicate declaration ~A" (name-to-string n)))
+    (when (jbool (getf v :isUnsafe)) (reject-declaration "unsafe declaration ~A" (name-to-string n)))
     (setf (name-decl n) c)
     c))
 
@@ -459,7 +459,7 @@
     (:axiom (new-cinfo imp :axiom v))
     (:def
      (unless (equal (getf v :safety) "safe")
-       (kfail "non-safe definition ~A" (name-to-string (imp-name imp (getf v :name)))))
+       (reject-declaration "non-safe definition ~A" (name-to-string (imp-name imp (getf v :name)))))
      (let ((h (getf v :hints)))
        (new-cinfo imp :def v :value (imp-expr imp (getf v :value))
                              :all (mapcar (lambda (i) (imp-name imp i)) (getf v :all))
@@ -896,7 +896,7 @@ lines before this chunk; return the count after it."
                                           (or (scan-line imp p sc)
                                               (import-line imp (jp-object p)))))))))))
         (kernel-error (e)
-          (kfail "line ~D: ~A" line (kernel-error-message e)))))
+          (error (type-of e) :message (format nil "line ~D: ~A" line (kernel-error-message e))))))
     line))
 
 (defun load-ndjson (path)

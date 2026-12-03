@@ -78,7 +78,10 @@
       (ecase (cinfo-kind c)
         (:axiom (check-type-expr (cinfo-type c)))
         ((:def :thm :opaque)
-         (check-type-expr (cinfo-type c))
+         (let ((sort (check-type-expr (cinfo-type c))))
+           (when (and (eq (cinfo-kind c) :thm)
+                      (not (level-equiv (sort-level sort) *level-zero*)))
+             (kfail "theorem type must be a proposition")))
          (unless (check-has-type (cinfo-value c) (cinfo-type c))
            (kfail "declaration type mismatch~%  value has type ~A~%  but is expected to have type ~A"
                   (expr-to-string (infer (cinfo-value c) nil)) (expr-to-string (cinfo-type c)))))
