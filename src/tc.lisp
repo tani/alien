@@ -493,6 +493,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
         (t (check-has-type (instantiate-rev e locals n) expected))))
 
 (defun open-lambda-argument-p (e)
+  "Does the application E have an open lambda argument?"
   (loop while (app-p e)
         do (let ((a (app-arg e)))
              (when (and (lam-p a) (has-loose-bvars-p a)) (return t)))
@@ -514,7 +515,9 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
                (dom (instantiate-rev (binder-dom fty) vals (the fixnum (- i j)) j))
                (body (binder-body fty)))
           ;; VALS[I] stays NIL only when nothing refers to it.
-          (if (and (lam-p a) (has-loose-bvars-p a) (not (binder-dependent-p body)))
+          (if (and (has-loose-bvars-p a)
+                   (or (lam-p a) (and (app-p a) (open-lambda-argument-p a)))
+                   (not (binder-dependent-p body)))
               (unless (check-open a locals n dom t)
                 (kfail "application type mismatch: ~A~%  expected ~A"
                        (expr-to-string (instantiate-rev e locals n)) (expr-to-string dom)))
