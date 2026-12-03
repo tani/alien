@@ -138,6 +138,7 @@ terms."
 (defun nat-lit-ext-p (e)
   (or (natlit-p e) (and (const-p e) (eq (const-name e) *n-nat-zero*))))
 
+(declaim (ftype (function (t) (values unsigned-byte &optional)) nat-lit-ext-val))
 (defun nat-lit-ext-val (e)
   (if (natlit-p e) (natlit-val e) 0))
 
@@ -145,9 +146,9 @@ terms."
 
 (defun nat-lit-to-constructor (e)
   (let ((n (natlit-val e)))
-    (if (= n 0)
+    (if (eql n 0)
         (mk-const *n-nat-zero* '())
-        (mk-app (mk-const *n-nat-succ* '()) (mk-natlit (1- n))))))
+        (mk-app (mk-const *n-nat-succ* '()) (mk-natlit (generic-arithmetic (1- n)))))))
 
 (defun string-lit-to-constructor (e)
   (let* ((char (mk-const *n-char* '()))
@@ -439,11 +440,12 @@ to a constructor application, or NIL.  Only that field is materialised."
 
 (defun ctor-field (c idx)
   "Field IDX of C, a term or a SUSP, when it is a constructor application."
+  (declare (fixnum idx))
   (let ((mk (if (susp-p c) (susp-head c) (get-app-fn c))))
     (when (const-p mk)
       (let ((ci (find-const (const-name mk))))
         (when (and ci (eq (cinfo-kind ci) :ctor))
-          (let ((k (+ (cinfo-nparams ci) idx)))
+          (let ((k (fx+ (cinfo-nparams ci) idx)))
             (if (susp-p c)
                 (let ((cell (nthcdr k (susp-stack c))))
                   (and cell (entry-value (car cell))))
@@ -513,8 +515,9 @@ to the parameters, motives and minor premises, then to the returned list of
 constructor fields (machine entries), then to the arguments after the major
 premise; or NIL when no rule applies.  The major premise is reduced without
 materialising its constructor arguments."
-  (let ((major-idx (+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)
-                      (cinfo-nindices rec))))
+  (declare (list args))
+  (let ((major-idx (fx+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)
+                        (cinfo-nindices rec))))
     (let ((cell (nthcdr major-idx args)))
       (when cell
         (let ((major (car cell)) (mf nil) (margs nil))
@@ -540,7 +543,7 @@ materialising its constructor arguments."
                 (when (and (<= nfields nargs)
                            (= (length (const-levels f)) (length (cinfo-lparams rec))))
                   (values (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f))
-                          (copy-list (nthcdr (- nargs nfields) margs))))))))))))
+                          (copy-list (nthcdr (the fixnum (- nargs nfields)) margs))))))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Lazy head reduction
@@ -578,6 +581,7 @@ materialising its constructor arguments."
 
 (defun materialize (e env)
   "Substitute ENV (innermost binder first) into the loose bound variables of E."
+  (declare (list env))
   (let ((n (min (expr-bvr e) (length env))))
     (declare (fixnum n))
     (if (= n 0)
@@ -598,7 +602,7 @@ materialising its constructor arguments."
                                                       (if (or (= d 0) (not (has-loose-bvars-p v)))
                                                           v
                                                           (lift-loose v d)))
-                                                    (mk-bvar (- (bvar-idx e) n)))))
+                                                    (mk-bvar (the fixnum (- (bvar-idx e) n))))))
                                         (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
                                         (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
                                                      (binder-bname e) (binder-bi e)))
@@ -620,6 +624,7 @@ constructor as a SUSP."
   ;; while no step has been taken since, BASE applied to BASE-REST is the
   ;; state.  Materialising BASE itself keeps its closed subterms, so the
   ;; result shares them with the substituting reduction.
+  (declare (list env stack))
   (let ((base nil) (base-env nil) (base-rest nil))
     (flet ((moved () (setf base nil))
            (state ()
@@ -657,8 +662,8 @@ constructor as a SUSP."
                           (rec-rule-step e c stack cheap-rec cheap-proj)
                         (if (null rhs)
                             (return)
-                            (let* ((nkeep (+ (cinfo-nparams c) (cinfo-nmotives c) (cinfo-nminors c)))
-                                   (rest (nthcdr (+ nkeep (cinfo-nindices c) 1) stack)))
+                            (let* ((nkeep (fx+ (cinfo-nparams c) (cinfo-nmotives c) (cinfo-nminors c)))
+                                   (rest (nthcdr (fx+ nkeep (cinfo-nindices c) 1) stack)))
                               (moved)
                               (setf e rhs env nil
                                     stack (nconc (subseq stack 0 nkeep) fields rest))))))
@@ -735,7 +740,10 @@ and the result is a SUSP when it is again an application of a definition."
 (defun nat-bool (b) (mk-const (if b *n-bool-true* *n-bool-false*) '()))
 
 (defun reduce-nat (e)
+  "Literal arithmetic: E is Nat.succ or a binary Nat operation applied to
+literals (after WHNF).  The values may be bignums."
   (when (has-free-fvar-p e) (return-from reduce-nat nil))
+  (generic-arithmetic
   (let ((nargs (get-app-num-args e)))
     (cond
       ((= nargs 1)
@@ -770,7 +778,7 @@ and the result is a SUSP when it is again an application of a definition."
                            (:shr (mk-natlit (if (> y (integer-length x)) 0 (ash x (- y)))))
                            (:pow (when (and (<= y (expt 2 24))
                                             (<= (* (integer-length x) y) (expt 2 26)))
-                                   (mk-natlit (expt x y))))))))))))))))))
+                                   (mk-natlit (expt x y)))))))))))))))))))
 
 (defun whnf-lazy (x)
   "WHNF of X, a term or machine entry, for iota and projection steps: an
@@ -857,10 +865,10 @@ reduced over and over."
         ((and (pi-p t1) (pi-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
         ((and (sort-p t1) (sort-p s1))
          (if (level-equiv (sort-level t1) (sort-level s1)) :true :false))
-        ((and (natlit-p t1) (natlit-p s1)) (if (= (natlit-val t1) (natlit-val s1)) :true :false))
+        ((and (natlit-p t1) (natlit-p s1)) (if (nat= (natlit-val t1) (natlit-val s1)) :true :false))
         ((and (strlit-p t1) (strlit-p s1)) (if (string= (strlit-val t1) (strlit-val s1)) :true :false))
         ((and (nat-lit-ext-p t1) (nat-lit-ext-p s1))
-         (if (= (nat-lit-ext-val t1) (nat-lit-ext-val s1)) :true :false))
+         (if (nat= (nat-lit-ext-val t1) (nat-lit-ext-val s1)) :true :false))
         (t nil)))
 
 (defun is-def-eq-proof-irrel (t1 s1)
@@ -871,13 +879,14 @@ reduced over and over."
 
 (defun nat-succ-of (e)
   "If E is a successor (Nat.succ x or positive literal), return the predecessor."
-  (cond ((natlit-p e) (and (> (natlit-val e) 0) (mk-natlit (1- (natlit-val e)))))
+  (cond ((natlit-p e) (let ((v (natlit-val e)))
+                        (and (not (eql v 0)) (mk-natlit (generic-arithmetic (1- v))))))
         ((and (app-p e) (const-p (app-fn e)) (eq (const-name (app-fn e)) *n-nat-succ*))
          (app-arg e))
         (t nil)))
 
 (defun nat-zero-p (e)
-  (or (and (natlit-p e) (= (natlit-val e) 0))
+  (or (and (natlit-p e) (eql (natlit-val e) 0))
       (and (const-p e) (eq (const-name e) *n-nat-zero*))))
 
 (defun is-def-eq-offset (t1 s1)
@@ -891,7 +900,7 @@ reduced over and over."
 (defun hint-compare (c1 c2)
   "<0: unfold the first, >0: unfold the second, 0: both."
   (let ((h1 (cinfo-hints c1)) (h2 (cinfo-hints c2)))
-    (cond ((and (integerp h1) (integerp h2))
+    (cond ((and (typep h1 'fixnum) (typep h2 'fixnum))
            (cond ((= h1 h2) 0) ((> h1 h2) -1) (t 1)))
           ((eq h1 h2) 0)
           ((eq h1 :opaque) 1)
@@ -983,13 +992,13 @@ TN and SN are terms or SUSPs."
 (defun try-eta-struct-core (t1 s1)
   (let ((ci (constructor-app-p s1)))
     (and ci
-         (= (get-app-num-args s1) (+ (cinfo-nparams ci) (cinfo-nfields ci)))
+         (= (get-app-num-args s1) (fx+ (cinfo-nparams ci) (cinfo-nfields ci)))
          (is-structure-like (cinfo-induct ci))
          (is-def-eq (infer t1 t) (infer s1 t))
          (multiple-value-bind (f args) (get-app-args s1)
            (declare (ignore f))
-           (loop for i from (cinfo-nparams ci) below (length args)
-                 always (is-def-eq (mk-proj (cinfo-induct ci) (- i (cinfo-nparams ci)) t1)
+           (loop for i of-type fixnum from (cinfo-nparams ci) below (length args)
+                 always (is-def-eq (mk-proj (cinfo-induct ci) (the fixnum (- i (cinfo-nparams ci))) t1)
                                    (svref args i)))))))
 
 (defun is-def-eq-unit-like (t1 s1)

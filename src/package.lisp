@@ -18,6 +18,7 @@
   ((message :initarg :message :reader kernel-error-message))
   (:report (lambda (c s) (write-string (kernel-error-message c) s))))
 
+(declaim (ftype (function (t &rest t) nil) kfail)) ; never returns
 (defun kfail (fmt &rest args)
   (error 'kernel-error :message (apply #'format nil fmt args)))
 
@@ -32,5 +33,27 @@ xorshift-multiply rounds."
          (h (logxor h (ash h -29))))
     (declare (type (unsigned-byte 64) h))
     (logand h most-positive-fixnum)))
+
+(defmacro generic-arithmetic (&body body)
+  "BODY on purpose does generic arithmetic (natural number literals, which may
+be bignums, or cold diagnostic code), so the compiler's efficiency notes
+about it are muffled."
+  `(locally (declare (sb-ext:muffle-conditions sb-ext:compiler-note)) ,@body))
+
+(declaim (inline nat=))
+(defun nat= (a b)
+  "= on integers, open-coded for fixnums."
+  (declare (integer a b))
+  (if (and (typep a 'fixnum) (typep b 'fixnum))
+      (= a b)
+      (generic-arithmetic (= a b))))
+
+(defmacro fx+ (&rest args)
+  "+ on fixnums whose sum is known to be a fixnum (counts and indices)."
+  (if (null args)
+      0
+      (let ((r `(the fixnum ,(first args))))
+        (dolist (a (rest args) r)
+          (setf r `(the fixnum (+ ,r (the fixnum ,a))))))))
 
 (defmacro while (test &body body) `(loop (unless ,test (return)) ,@body))

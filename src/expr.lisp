@@ -66,10 +66,13 @@
   (val nil :type expr)
   (body nil :type expr)
   (bname nil))
-(defstruct (natlit (:include expr) (:constructor %mk-natlit (info val)) (:copier nil))
-  (val 0 :type unsigned-byte))
+;; VAL is a natural number, possibly a bignum; the slot comparisons that
+;; DEFSTRUCT generates are generic.
+(generic-arithmetic
+  (defstruct (natlit (:include expr) (:constructor %mk-natlit (info val)) (:copier nil))
+    (val 0 :type unsigned-byte)))
 (defstruct (strlit (:include expr) (:constructor %mk-strlit (info val)) (:copier nil))
-  (val "" :type simple-string))
+  (val "" :type (simple-array character (*))))
 (defstruct (proj (:include expr) (:constructor %mk-proj (info sname idx struct)) (:copier nil))
   (sname nil :type name)
   (idx 0 :type fixnum)
@@ -98,6 +101,7 @@
   (count 0 :type fixnum))
 
 (defun make-htab (&optional (size 1024) logged)
+  (declare (type (integer 2 #.(ash most-positive-fixnum -8)) size))
   (%make-htab (make-array size :initial-element nil)
               (make-array size :element-type 'fixnum :initial-element -1)
               (and logged (make-array (+ 2 (ash size -1)) :element-type 'fixnum))))
@@ -135,7 +139,7 @@
   "Empty the scratch table: clear the logged slots, or shrink the table
 after an unusually large declaration."
   (let* ((tab *temp-tab*) (n (htab-count tab)) (size (length (htab-vec tab))))
-    (declare (fixnum n size))
+    (declare (type (unsigned-byte 40) n) (fixnum size))
     (cond ((= n 0))
           ((and (> size 65536) (< (* 64 n) size))
            (setf *temp-tab* (make-htab (max 4096 (ash 1 (integer-length (* 4 n)))) t)))
@@ -210,7 +214,6 @@ there is none, put MAKE's value in the empty slot the search ended at."
                       (probe-tab *perm-tab* ,h (,x) (test ,x)))
                  (probe-or-insert-tab *temp-tab* ,h (,x) (test ,x) (make (logior ,cf +temp+)))))))))
 
-(defun lower-bvr (n) (if (> n 0) (1- n) 0))
 
 ;;; Hashes and loose bound variable ranges of compound nodes, from those of
 ;;; their children; shared with the importer, which builds these nodes
@@ -231,8 +234,10 @@ there is none, put MAKE's value in the empty slot the search ended at."
 (defun mk-bvar (i)
   (declare (fixnum i))
   (unless (< -1 i (1- +bvr-limit+)) (kfail "bound variable index ~D out of range" i))
-  (hashcons (mix 3 i) bvar (x) (= (bvar-idx x) i)
-            (%mk-bvar (pack-info x (1+ i) fl) i)))
+  (let ((i i))
+    (declare (type (integer 0 (#.(1- +bvr-limit+))) i))
+   (hashcons (mix 3 i) bvar (x) (= (bvar-idx x) i)
+            (%mk-bvar (pack-info x (1+ i) fl) i))))
 
 (defun levels-hash (ls)
   (let ((h 29))
@@ -283,19 +288,28 @@ key caches that outlive a declaration."
   (declare (type expr type val body))
   (hashcons (let-hash (expr-hash type) (expr-hash val) (expr-hash body)) let-e (x)
             (and (eq (let-e-type x) type) (eq (let-e-val x) val) (eq (let-e-body x) body))
-            (%mk-let (pack-info x (max (expr-bvr type) (expr-bvr val) (lower-bvr (expr-bvr body))) fl)
+            (%mk-let (pack-info x (max (expr-bvr type) (expr-bvr val) (binder-bvr 0 (expr-bvr body))) fl)
                      type val body bname)
             (logior (expr-flags type) (expr-flags val) (expr-flags body))))
 
 (defun mk-natlit (n)
   (declare (type unsigned-byte n))
-  (hashcons (mix 21 (logand (sxhash n) most-positive-fixnum)) natlit (x) (= (natlit-val x) n)
-            (%mk-natlit (pack-info x 0 fl) n)))
+  (generic-arithmetic
+  (hashcons (mix 21 (logand (sxhash n) most-positive-fixnum)) natlit (x) (nat= (natlit-val x) n)
+            (%mk-natlit (pack-info x 0 fl) n))))
 
+(declaim (ftype (function (string) (values (simple-array character (*)) &optional))
+                to-character-string))
 (defun mk-strlit (s)
-  (let ((s (coerce s 'simple-string)))
+  (declare (string s))
+  (let ((s (if (typep s '(simple-array character (*))) s (to-character-string s))))
     (hashcons (mix 23 (logand (sxhash s) most-positive-fixnum)) strlit (x) (string= (strlit-val x) s)
               (%mk-strlit (pack-info x 0 fl) s))))
+
+(defun to-character-string (s)
+  "S as a (SIMPLE-ARRAY CHARACTER (*)), copied unless it already is one."
+  (declare (string s))
+  (generic-arithmetic (coerce s '(simple-array character (*)))))
 
 (defun mk-proj (sname idx struct)
   (declare (type expr struct) (fixnum idx))
@@ -360,6 +374,8 @@ so is the variable."
   (loop while (app-p e) do (setf e (app-fn e)))
   e)
 
+(declaim (ftype (function (t) (values (unsigned-byte 32) &optional)) get-app-num-args)
+         (ftype (function (t) (values t simple-vector &optional)) get-app-args))
 (defun get-app-num-args (e)
   (let ((n 0)) (declare (fixnum n))
     (loop while (app-p e) do (setf e (app-fn e)) (incf n))
@@ -381,6 +397,7 @@ so is the variable."
 (defun is-const-of (e n) (and (const-p e) (eq (const-name e) n)))
 
 (defun is-app-of (e n nargs)
+  (declare (fixnum nargs))
   (and (= (get-app-num-args e) nargs) (is-const-of (get-app-fn e) n)))
 
 ;;; ------------------------------------------------------------------
@@ -402,6 +419,7 @@ so is the variable."
   (count 0 :type fixnum))
 
 (defun make-stab (&optional (size 256))
+  (declare (type (integer 2 #.(ash most-positive-fixnum -8)) size))
   (%make-stab (make-array size :initial-element nil)
               (make-array size :initial-element nil)
               (make-array size :initial-element nil)
@@ -461,7 +479,7 @@ so is the variable."
 (defun stab-clear (tab)
   (declare (optimize (speed 3) (safety 0)))
   (let ((n (stab-count tab)) (size (length (stab-k1 tab))))
-    (declare (fixnum n size))
+    (declare (type (unsigned-byte 40) n) (fixnum size))
     (if (and (> size 65536) (< (* 64 n) size))
         ;; shrink after an unusually large declaration
         (let ((new (make-stab (max 256 (ash 1 (integer-length (* 4 n)))))))
@@ -479,7 +497,7 @@ so is the variable."
 (defvar *memo-pool* (make-array 8 :adjustable t :fill-pointer 0))
 (defvar *memo-depth* 0)
 (declaim (fixnum *memo-depth*)
-         (type (and vector (not simple-array)) *memo-pool*)
+         (type (and (vector t) (not simple-array)) *memo-pool*)
          (sb-ext:always-bound *memo-pool* *memo-depth*))
 
 (defun memo-acquire (depth)
@@ -548,8 +566,9 @@ SUBST[START..START+N) lists the values outermost binder first."
                            (store e d
                                   (etypecase e
                                     (bvar (let ((j (- (bvar-idx e) d)))
+                                            (declare (fixnum j))
                                             (if (< j n)
-                                                (let ((v (svref subst (+ start (- n 1 j)))))
+                                                (let ((v (svref subst (the fixnum (+ start (- n 1 j))))))
                                                   ;; closed values (the common case) need no lifting
                                                   (if (or (= d 0) (not (has-loose-bvars-p v)))
                                                       v
@@ -565,18 +584,18 @@ SUBST[START..START+N) lists the values outermost binder first."
                                     (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
           (go1 e 0)))))
 
+(declaim (inline binder-telescope-length))
 (defun binder-telescope-length (e pred)
-  "Number of leading binders of E satisfying PRED."
+  "Number of leading binders of E satisfying PRED.  Inlined, so that the
+predicate (LAM-P, PI-P or LET-E-P) is open-coded."
+  (declare (function pred))
   (let ((n 0))
+    (declare (fixnum n))
     (loop while (funcall pred e) do (incf n) (setf e (if (let-e-p e) (let-e-body e) (binder-body e))))
     n))
 
 (defun instantiate1 (e v)
   (let ((s (make-array 1))) (setf (svref s 0) v) (instantiate-rev e s 1)))
-
-(defun instantiate-list (e args)
-  "Instantiate with ARGS in application order (first arg = outermost binder)."
-  (instantiate-rev e (coerce args 'simple-vector)))
 
 (defun abstract-fvars (e fvars &optional (n (length fvars)))
   "Replace fvars[k] by bvar (d + n-1-k)."
@@ -622,8 +641,12 @@ SUBST[START..START+N) lists the values outermost binder first."
                            (mk-binder lamp ty r (fvar-bname fv))))))
     r))
 
-(defun mk-pi-fvars (fvars body) (mk-binding-fvars nil (coerce fvars 'simple-vector) body))
-(defun mk-lambda-fvars (fvars body) (mk-binding-fvars t (coerce fvars 'simple-vector) body))
+(defun mk-pi-fvars (fvars body)
+  (declare (list fvars))
+  (mk-binding-fvars nil (coerce fvars 'simple-vector) body))
+(defun mk-lambda-fvars (fvars body)
+  (declare (list fvars))
+  (mk-binding-fvars t (coerce fvars 'simple-vector) body))
 
 (defun instantiate-lparams (e params levels)
   (if (or (null params) (not (has-lparam-p e)))
@@ -652,6 +675,7 @@ SUBST[START..START+N) lists the values outermost binder first."
 
 (defun expr-has-const-p (e pred)
   "Does E contain a constant whose name satisfies PRED?"
+  (declare (function pred))
   (let ((seen (make-hash-table :test 'eq)))
     (labels ((go1 (e)
                (unless (gethash e seen)
@@ -695,7 +719,7 @@ SUBST[START..START+N) lists the values outermost binder first."
                       (expr-equal (binder-body a) (binder-body b))))
              (let-e (and (let-e-p b) (expr-equal (let-e-type a) (let-e-type b))
                          (expr-equal (let-e-val a) (let-e-val b)) (expr-equal (let-e-body a) (let-e-body b))))
-             (natlit (and (natlit-p b) (= (natlit-val a) (natlit-val b))))
+             (natlit (and (natlit-p b) (nat= (natlit-val a) (natlit-val b))))
              (strlit (and (strlit-p b) (string= (strlit-val a) (strlit-val b))))
              (proj (and (proj-p b) (eq (proj-sname a) (proj-sname b)) (= (proj-idx a) (proj-idx b))
                         (expr-equal (proj-struct a) (proj-struct b))))
@@ -705,8 +729,10 @@ SUBST[START..START+N) lists the values outermost binder first."
 ;;; Printing (for diagnostics only)
 
 (defun expr-to-string (e &optional (depth 12))
+  (declare (fixnum depth))
   (with-output-to-string (s)
     (labels ((p (e d)
+               (declare (fixnum d))
                (if (<= d 0)
                    (write-string "…" s)
                    (etypecase e

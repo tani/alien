@@ -4,6 +4,7 @@
 ;;; sb-sprof integration (statistical profiler).
 
 (defun call-with-profiling (thunk out mode)
+  (declare (function thunk))
   (sb-sprof:with-profiling (:max-samples 400000
                             :mode mode
                             :sample-interval 0.002
@@ -25,19 +26,22 @@
                      :direction :output :if-exists :supersede)
     (sb-vm:map-allocated-objects
      (lambda (obj type size)
-       (declare (ignore size))
+       (declare (ignore size) (fixnum type))
        (when (= type sb-vm:code-header-widetag)
-         (loop for i below (sb-kernel:code-n-entries obj)
+         (loop for i of-type fixnum below (the fixnum (sb-kernel:code-n-entries obj))
                for f = (sb-kernel:%code-entry-point obj i)
-               for next = (if (< (1+ i) (sb-kernel:code-n-entries obj))
+               for next = (if (< (1+ i) (the fixnum (sb-kernel:code-n-entries obj)))
                               (sb-kernel:%code-entry-point obj (1+ i))
                               nil)
                for start = (sb-vm:simple-fun-entry-sap f)
-               for end = (if next
+               for end of-type sb-ext:word
+                 = (if next
                              (sb-sys:sap-int (sb-vm:simple-fun-entry-sap next))
-                             (+ (sb-sys:sap-int (sb-kernel:code-instructions obj))
-                                (sb-kernel:%code-text-size obj)))
-               do (format s "~X ~X ~A~%" (sb-sys:sap-int start)
-                          (max 1 (- end (sb-sys:sap-int start)))
-                          (substitute #\_ #\Space (princ-to-string (sb-kernel:%simple-fun-name f)))))))
+                             (logand sb-ext:most-positive-word
+                                     (+ (sb-sys:sap-int (sb-kernel:code-instructions obj))
+                                        (the fixnum (sb-kernel:%code-text-size obj)))))
+               do (generic-arithmetic   ; printing boxes the addresses
+                    (format s "~X ~X ~A~%" (sb-sys:sap-int start)
+                            (max 1 (logand sb-ext:most-positive-word (- end (sb-sys:sap-int start))))
+                            (substitute #\_ #\Space (princ-to-string (sb-kernel:%simple-fun-name f))))))))
      :all)))

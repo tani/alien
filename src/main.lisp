@@ -5,7 +5,13 @@
 
 (defvar *stats* (list :checked 0 :failed 0))
 
-(defun now () (/ (get-internal-real-time) (float internal-time-units-per-second 1d0)))
+(declaim (inline now))
+(defun now ()
+  "Seconds since an arbitrary origin, as a double-float."
+  ;; Inlined where it is used; only the out-of-line copy boxes its result.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (/ (float (the fixnum (get-internal-real-time)) 1d0)
+     (float internal-time-units-per-second 1d0)))
 
 (defun init-globals ()
   (let ((*intern-perm* t))
@@ -29,31 +35,35 @@
 (defvar *slow-threshold* nil
   "When set (KLEAN_SLOW, in milliseconds), report sequentially checked
 declarations that take longer than this many seconds.")
+(declaim (type (or null double-float) *slow-threshold*))
 
 (defun progress-stats ()
   "Allocation and GC totals for the progress line, when KLEAN_STATS is set."
   (when (uiop:getenv "KLEAN_STATS")
-    (format nil "consed ~DM gc ~,2Fs heap ~DM"
+    (generic-arithmetic                 ; boxes the float for FORMAT
+     (format nil "consed ~DM gc ~,2Fs heap ~DM"
             (floor (sb-ext:get-bytes-consed) 1048576)
             (/ sb-ext:*gc-run-time* (float internal-time-units-per-second))
-            (floor (sb-kernel:dynamic-usage) 1048576))))
+            (floor (sb-kernel:dynamic-usage) 1048576)))))
 
 (defun check-one (c &key (verbose nil))
   (when verbose (format *error-output* "~&checking ~A~%" (name-to-string (cinfo-name c))) (finish-output *error-output*))
   (let ((msg (if *slow-threshold*
                  (let* ((t0 (now)) (m (check-decl-result c)) (dt (- (now) t0)))
-                   (when (> dt *slow-threshold*)
-                     (format *error-output* "~&slow ~,3F ~A~%" dt (name-to-string (cinfo-name c))))
+                   (when (> dt (the double-float *slow-threshold*))
+                     (generic-arithmetic  ; boxes DT for FORMAT
+                      (format *error-output* "~&slow ~,3F ~A~%" dt (name-to-string (cinfo-name c)))))
                    m)
                  (check-decl-result c))))
     (mark-added c)
     (when msg (report-error c msg))
     (null msg)))
 
+(declaim (ftype (function (cinfo) (values fixnum &optional)) decl-count))
 (defun decl-count (c)
   (if (eq (cinfo-kind c) :induct)
       (let ((b (cinfo-block c)))
-        (+ (length (ind-block-types b)) (length (ind-block-ctors b)) (length (ind-block-recs b))))
+        (fx+ (length (ind-block-types b)) (length (ind-block-ctors b)) (length (ind-block-recs b))))
       1))
 
 (defun set-decl-pos (c pos)
@@ -75,11 +85,13 @@ declarations that take longer than this many seconds.")
 ;;; environment) is only read.
 
 (defun cpu-count ()
-  (or (ignore-errors
-       (sb-alien:alien-funcall
-        (sb-alien:extern-alien "sysconf" (function sb-alien:long sb-alien:int))
-        84))                            ; _SC_NPROCESSORS_ONLN
-      1))
+  (let ((n (or (ignore-errors
+                (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "sysconf" (function sb-alien:long sb-alien:int))
+                 84))                   ; _SC_NPROCESSORS_ONLN
+               1)))
+    (declare (type (signed-byte 64) n))
+    (if (< 0 n 65536) n 1)))
 
 (defun clone-htab (tab)
   (let ((new (copy-structure tab)))
@@ -88,12 +100,14 @@ declarations that take longer than this many seconds.")
           (htab-log new) nil)
     new))
 
-(defun copy-equal-table (table)
-  (let ((new (make-hash-table :test 'equal :size (max 16 (hash-table-count table)))))
+(defun copy-table (table)
+  (let ((new (make-hash-table :test (hash-table-test table)
+                              :size (max 16 (hash-table-count table)))))
     (maphash (lambda (k v) (setf (gethash k new) v)) table)
     new))
 
 (defun call-with-worker-state (fn)
+  (declare (function fn))
   (let ((*perm-tab* (clone-htab *perm-tab*))
         (*temp-tab* (make-htab 4096 t))
         (*intern-perm* nil)
@@ -111,14 +125,15 @@ declarations that take longer than this many seconds.")
         (*global-const-value-cache* (make-stab 65536))
         (*g-infer-cache* (make-stab 65536)) (*g-infer-only-cache* (make-stab 65536))
         (*g-whnf-cache* (make-stab 65536)) (*g-eqv-cache* (make-stab 65536))
-        (*level-table* (copy-equal-table *level-table*))
+        (*level-table* (copy-table *level-table*))
         (*normalize-cache* (make-hash-table :test 'eq))
-        (*leq-cache* (make-hash-table :test 'equal)))
+        (*leq-cache* (make-hash-table :test 'eql)))
     (funcall fn)))
 
 (defun check-in-parallel (work jobs)
   "WORK is a vector of (position . cinfo).  Return a vector of results
 (NIL or an error message) in the same order."
+  (declare (simple-vector work) (fixnum jobs))
   (let* ((n (length work))
          (results (make-array n :initial-element nil))
          (next (list 0)))
@@ -136,6 +151,7 @@ declarations that take longer than this many seconds.")
     results))
 
 (defun check-file (path &key only limit verbose (progress t) (skip 0) (jobs 1))
+  (declare (type (or null fixnum) limit) (fixnum skip jobs))
   (init-globals)
   (let* ((t0 (now))
          (decls (load-ndjson path))
@@ -144,9 +160,12 @@ declarations that take longer than this many seconds.")
          (only-names only)
          (parallel (and (> jobs 1) (not verbose)))
          (work '()))
-    (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
-            (length decls) (htab-count *perm-tab*) (- t1 t0))
+    (declare (list decls) (fixnum ok bad constants))
+    (generic-arithmetic                 ; boxes the time for FORMAT
+     (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
+             (length decls) (htab-count *perm-tab*) (- t1 t0)))
     (let ((t2 (now)) (i 0))
+      (declare (fixnum i))
       (dolist (c decls)
         (when (and limit (>= i limit)) (return))
         (incf i)
@@ -162,8 +181,10 @@ declarations that take longer than this many seconds.")
               (t
                (incf constants (decl-count c))
                (if (check-one c :verbose verbose) (incf ok) (incf bad))
-               (when (and progress (not parallel) (zerop (mod (+ ok bad) 10000)))
-                 (format *error-output* "~&  ~D declarations checked (~,1Fs)~@[ ~A~]~%" (+ ok bad) (- (now) t2) (progress-stats))))))
+               (when (and progress (not parallel) (zerop (mod (fx+ ok bad) 10000)))
+                 (generic-arithmetic    ; boxes the time for FORMAT
+                  (format *error-output* "~&  ~D declarations checked (~,1Fs)~@[ ~A~]~%"
+                          (fx+ ok bad) (- (now) t2) (progress-stats)))))))
       (when work
         (let* ((work (coerce (nreverse work) 'simple-vector))
                (results (check-in-parallel work jobs)))
@@ -171,8 +192,9 @@ declarations that take longer than this many seconds.")
                 for msg across results
                 do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
       (let ((t3 (now)))
-        (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
-                ok constants bad (- t1 t0) (- t3 t2))
+        (generic-arithmetic             ; boxes the times for FORMAT
+         (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
+                 ok constants bad (- t1 t0) (- t3 t2)))
         (values bad ok)))))
 
 ;;; Garbage collector settings.  The run allocates about 10 GB, nearly all
@@ -206,42 +228,52 @@ declarations that take longer than this many seconds.")
 (defvar *heap-noexec* nil "Start and end of the range made non-executable.")
 
 (defun heap-mprotect (start end prot)
+  (declare (sb-ext:word start end) (fixnum prot))
   (sb-alien:alien-funcall
    (sb-alien:extern-alien "mprotect" (function sb-alien:int sb-alien:unsigned-long
                                                sb-alien:unsigned-long sb-alien:int))
-   start (- end start) prot))
+   start (the sb-ext:word (- end start)) prot))
 
 (defun heap-noexec ()
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note)) ; *HEAP-NOEXEC* boxes the addresses
   (let* ((pb sb-vm:gencgc-page-bytes)
-         (start (+ sb-vm:dynamic-space-start
-                   (* pb (+ (sb-alien:extern-alien "next_free_page" sb-alien:long) 64))))
-         (end (+ sb-vm:dynamic-space-start (sb-ext:dynamic-space-size))))
+         (next-free (the (unsigned-byte 32) (sb-alien:extern-alien "next_free_page" sb-alien:long)))
+         (start (+ sb-vm:dynamic-space-start (* pb (+ next-free 64))))
+         (end (+ sb-vm:dynamic-space-start (the (unsigned-byte 40) (sb-ext:dynamic-space-size)))))
+    (declare (sb-ext:word start end))
     (when (and (< start end)
                (= 0 (heap-mprotect start end 3))) ; PROT_READ | PROT_WRITE
       (setf *heap-noexec* (cons start end))
       (sb-int:encapsulate 'sb-c:allocate-code-object 'heap-exec
                           (lambda (f &rest args)
+                            (declare (function f))
                             (let ((r *heap-noexec*))
                               (when r
                                 (setf *heap-noexec* nil)
                                 (heap-mprotect (car r) (cdr r) 7))) ; PROT_ALL
                             (apply f args))))))
 
+(declaim (ftype (function () nil) usage)) ; exits
 (defun usage ()
   (format *error-output* "usage: klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
   (sb-ext:exit :code 2))
+
+(defun parse-count (s)
+  "S, a command line argument, as a non-negative fixnum; else exit with usage."
+  (let ((n (and s (ignore-errors (parse-integer s)))))
+    (if (typep n '(and fixnum unsigned-byte)) n (usage))))
 
 (defun main (&optional (args (uiop:command-line-arguments)))
   (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu)
         (jobs (min 8 (cpu-count))))
     (loop while args
-          do (let ((a (pop args)))
+          do (let ((a (to-character-string (pop args))))
                (cond ((or (string= a "-j") (string= a "--jobs"))
-                      (setf jobs (max 1 (parse-integer (or (pop args) (usage))))))
+                      (setf jobs (max 1 (parse-count (pop args)))))
                      ((string= a "--only") (push (or (pop args) (usage)) only))
-                     ((string= a "--limit") (setf limit (parse-integer (or (pop args) (usage)))))
+                     ((string= a "--limit") (setf limit (parse-count (pop args))))
                      ((string= a "--verbose") (setf verbose t))
-                     ((string= a "--skip") (setf skip (parse-integer (or (pop args) (usage)))))
+                     ((string= a "--skip") (setf skip (parse-count (pop args))))
                      ((string= a "--profile") (setf profile (or (pop args) (usage))))
                      ((string= a "--profile-mode")
                       (setf mode (intern (string-upcase (or (pop args) (usage))) :keyword)))
@@ -250,9 +282,11 @@ declarations that take longer than this many seconds.")
     (unless file (usage))
     (when (uiop:getenv "KLEAN_PERFMAP") (write-perf-map))
     (let ((s (uiop:getenv "KLEAN_SLOW")))
-      (when (and s (> (length s) 0)) (setf *slow-threshold* (/ (parse-integer s) 1000d0))))
+      (when (and s (> (length (the string s)) 0))
+        (generic-arithmetic             ; boxes the threshold
+         (setf *slow-threshold* (/ (float (the fixnum (parse-count s)) 1d0) 1000d0)))))
     (let ((f (uiop:getenv "KLEAN_GCFILE")))
-      (when (and f (> (length f) 0)) (setf (sb-ext:gc-logfile) f)))
+      (when (and f (> (length (the string f)) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
     (unless (uiop:getenv "KLEAN_HEAP_EXEC") (heap-noexec))
     (let ((bad
@@ -264,7 +298,7 @@ declarations that take longer than this many seconds.")
                    profile mode)
                   result)
                 (check-file file :only only :limit limit :verbose verbose :skip skip :jobs jobs))))
-      (sb-ext:exit :code (if (and bad (zerop bad)) 0 1) :abort nil))))
+      (sb-ext:exit :code (if (eql bad 0) 0 1) :abort nil))))
 
 (defun toplevel ()
   (handler-case (main)

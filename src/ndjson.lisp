@@ -22,7 +22,7 @@
     :rhs :isRec :isReflexive :numNested :exporter :format :lean :version :githash
     :isImpredicative :isK :hasProjections :hasEta :hasLargeElim))
 
-(defun key-index-of (k) (or (position k *keys*) (error "unknown key ~S" k))))
+(defun key-index-of (k) (or (position k (the list *keys*) :test #'eq) (error "unknown key ~S" k))))
 
 
 (defun key-name (k)
@@ -42,9 +42,11 @@
 (defmacro kx (k) (key-index-of k))
 
 (defconstant +key-slots+ 512)
-(defvar *key-kws* (coerce *keys* 'simple-vector))
+(defvar *key-kws* (coerce (the list *keys*) 'simple-vector))
 (defvar *key-slot-bytes* (make-array +key-slots+ :initial-element nil))
 (defvar *key-slot-idx* (make-array +key-slots+ :element-type 'fixnum :initial-element -1))
+(declaim (type simple-vector *key-kws* *key-slot-bytes*)
+         (type (simple-array fixnum (#.+key-slots+)) *key-slot-idx*))
 
 (declaim (inline key-hash))
 (defun key-hash (buf start end)
@@ -59,7 +61,7 @@
 (defun init-keys ()
   (fill *key-slot-bytes* nil)
   (fill *key-slot-idx* -1)
-  (loop for k in *keys* for idx from 0
+  (loop for k in *keys* for idx of-type fixnum from 0
         do (let* ((s (handler-case (key-name k) (error () (string-downcase (symbol-name k)))))
                   (b (sb-ext:string-to-octets s :external-format :utf-8))
                   (slot (key-hash b 0 (length b))))
@@ -148,9 +150,11 @@
         (decode-escaped buf start i))))
 
 (defun decode-escaped (buf start end)
+  (declare (octets buf) (fixnum start end))
   (let ((out (make-array 16 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
         (chars (make-array 16 :element-type 'character :adjustable t :fill-pointer 0))
         (i start))
+    (declare (fixnum i))
     (flet ((flush ()
              (when (> (fill-pointer out) 0)
                (loop for c across (sb-ext:octets-to-string (coerce out 'octets) :external-format :utf-8)
@@ -202,7 +206,7 @@
       (let ((v (if (<= (- i start) 18)
                    n
                    (parse-integer (map 'string #'code-char (subseq buf start i))))))
-        (if neg (- v) v)))))
+        (if neg (if (typep v 'fixnum) (- v) (generic-arithmetic (- v))) v)))))
 
 (defun jp-value (p)
   (jp-skip-ws p)
@@ -253,15 +257,16 @@
 ;;; Import
 
 ;;; ID tables: a simple vector and a fill count (export IDs are dense).
-(defstruct (itab (:constructor make-itab (&optional (size 1024) &aux (vec (make-array size :initial-element nil)))))
+(defstruct (itab (:constructor make-itab (&optional (size 1024) &aux (vec (make-array (the (unsigned-byte 41) size) :initial-element nil)))))
   (vec nil :type simple-vector)
   (count 0 :type fixnum))
 
 (defstruct (importer (:copier nil) (:constructor make-importer (&optional (expr-size 1024))))
   (names (make-itab))
   (levels (make-itab))
-  (exprs (make-itab (* 2 expr-size)))   ; node and info word per id, see EXPR-SET
-  (decls (make-array 1024 :adjustable t :fill-pointer 0)))
+  (exprs (make-itab (* 2 (the (unsigned-byte 40) expr-size))))   ; node and info word per id, see EXPR-SET
+  (decls (make-array 1024 :adjustable t :fill-pointer 0)
+         :type (and (vector t) (not simple-array))))
 
 (declaim (inline itab-ensure table-set imp-name imp-level imp-expr))
 (defun itab-ensure (tab k)
@@ -344,7 +349,7 @@
 (defun expr-set (imp id e)
   (declare (type expr e) (optimize (speed 3) (safety 0)))
   (let ((tab (importer-exprs imp)))
-    (unless (typep id '(and fixnum unsigned-byte)) (kfail "bad expr id ~S" id))
+    (unless (typep id '(unsigned-byte 40)) (kfail "bad expr id ~S" id))
     (itab-ensure tab (1+ (* 2 id)))
     (let ((vec (itab-vec tab)))
       (when (svref vec (* 2 id)) (kfail "duplicate expr id ~D" id))
@@ -460,7 +465,9 @@
                              :all (mapcar (lambda (i) (imp-name imp i)) (getf v :all))
                              :hints (cond ((equal h "opaque") :opaque)
                                           ((equal h "abbrev") :abbrev)
-                                          ((and (consp h) (getf h :regular)))
+                                          ((and (consp h)
+                                                (typep (getf h :regular) '(and fixnum unsigned-byte)))
+                                           (getf h :regular))
                                           (t (kfail "bad hints ~S" h))))))
     (:thm (new-cinfo imp :thm v :value (imp-expr imp (getf v :value)) :hints :opaque))
     (:opaque (new-cinfo imp :opaque v :value (imp-expr imp (getf v :value))))
@@ -516,7 +523,7 @@
 ;;; generic reader.
 
 (defstruct (scanner (:constructor make-scanner ()))
-  (slots (make-array (length *keys*) :initial-element nil) :type simple-vector)
+  (slots (make-array (length (the list *keys*)) :initial-element nil) :type simple-vector)
   (touched (make-array 16 :element-type 'fixnum) :type (simple-array fixnum (16)))
   (ntouched 0 :type fixnum))
 
@@ -573,7 +580,7 @@
     `(let* ((,slots (scanner-slots ,sc))
             ,@(loop for (var key) in specs
                     collect `(,var (or (svref ,slots (kx ,key))
-                                       (kfail "missing field ~A" ,(string key))))))
+                                       (kfail "missing field ~A" ,(symbol-name key))))))
        ,@body)))
 
 (defun scan-id (v)
@@ -622,7 +629,8 @@ unchanged, for any other kind of line."
                              (unless (stringp str) (kfail "bad name string"))
                              (mk-name (imp-name imp pre) str)))
                      (:num (with-fields (sc (pre :pre) (i :i))
-                             (unless (typep i 'unsigned-byte) (kfail "bad name index"))
+                             (unless (if (typep i 'fixnum) (>= i 0) (generic-arithmetic (typep i 'unsigned-byte)))
+                               (kfail "bad name index"))
                              (mk-name (imp-name imp pre) i))))
                     "name"))
         ((= idk (kx :il))
@@ -783,7 +791,7 @@ literal and scanned character differs from it) or within the padding."
                                    ((>= c 128) (setf ascii nil)))
                              (incf i)))
                      (let ((str (if ascii
-                                    (let ((s (make-string (- i s0) :element-type 'base-char)))
+                                    (let ((s (make-string (- i s0) :element-type 'character)))
                                       (loop for j from s0 below i for k from 0
                                             do (setf (schar s k) (code-char (aref buf j))))
                                       s)
@@ -867,7 +875,7 @@ list of top-level declarations (cinfos) in file order."
 (defun import-file (path)
   ;; HAVE: bytes of a partial line kept at the front of BUF.
   (with-open-file (in path :element-type '(unsigned-byte 8))
-    (let* ((imp (make-importer (+ 1024 (floor (file-length in) 50))))
+    (let* ((imp (make-importer (+ 1024 (floor (the (unsigned-byte 50) (file-length in)) 50))))
            (sc (make-scanner))
            (buf (make-array (+ +chunk-size+ +buffer-padding+) :element-type '(unsigned-byte 8)))
            (p (make-jparser buf 0 0))

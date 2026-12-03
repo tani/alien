@@ -31,17 +31,37 @@
                       (setf (svref new i) x)))
     (setf *name-table* new)))
 
+;;; String parts are always (SIMPLE-ARRAY CHARACTER (*)), so hashing and
+;;; comparing them needs no dispatch on the element type.
+(deftype part-string () '(simple-array character (*)))
+
+(defun part-equal (q part)
+  (typecase part
+    (part-string (and (typep q 'part-string) (string= q part)))
+    (fixnum (eql q part))
+    (t (and (integerp q) (integerp part) (nat= q part)))))
+
+(defun to-part-string (s)
+  (declare (string s))
+  (generic-arithmetic (coerce s 'part-string)))
+
 (defun mk-name (prefix part)
-  (let* ((h (mix (name-hash prefix) (logand (sxhash part) most-positive-fixnum)))
+  "The name PREFIX.PART, where PART is a string or a natural number."
+  (declare (type name prefix))
+  (when (and (stringp part) (not (typep part 'part-string)))
+    (setf part (to-part-string part)))
+  (let* ((h (mix (name-hash prefix)
+                 (logand (typecase part
+                           (part-string (sxhash part))
+                           (fixnum (sxhash part))
+                           (t (sxhash (the integer part))))
+                         most-positive-fixnum)))
          (vec *name-table*) (mask (1- (length vec))) (i (logand h mask)))
     (declare (fixnum h mask i))
     (loop (let ((x (svref vec i)))
             (cond ((null x) (return))
                   ((and (= (name-hash x) h) (eq (name-prefix x) prefix)
-                        (let ((q (name-part x)))
-                          (if (stringp part)
-                              (and (stringp q) (string= q part))
-                              (eql q part))))
+                        (part-equal (name-part x) part))
                    (return-from mk-name x))))
           (setf i (logand (1+ i) mask)))
     (let ((n (%make-name prefix part h (prog1 *name-counter* (incf *name-counter*)))))
@@ -51,7 +71,9 @@
 
 (defun name-from-string (s)
   "Build a name from a dotted string (no escaping; numeric components are not parsed)."
-  (let ((n *anonymous*) (start 0))
+  (declare (string s))
+  (let ((s (if (typep s 'part-string) s (to-part-string s))) (n *anonymous*) (start 0))
+    (declare (part-string s) (fixnum start))
     (loop for i = (position #\. s :start start)
           do (setf n (mk-name n (subseq s start i)))
              (if i (setf start (1+ i)) (return n)))))

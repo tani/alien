@@ -8,17 +8,20 @@
 ;;; Follows Lean 4's inductive.cpp (add_inductive_fn, elim_nested_inductive).
 
 (defstruct (itype (:copier nil))
-  name type ctors)                      ; ctors: list of (name . type)
+  name type (ctors nil :type list))     ; ctors: list of (name . type)
 
 (defstruct (ind-state (:conc-name ist-) (:copier nil))
-  lparams levels nparams types          ; types: vector of itype
-  params                                ; simple-vector of param fvars
-  ind-consts                            ; simple-vector of const exprs
-  nindices                              ; simple-vector of fixnum
+  (lparams nil :type list) (levels nil :type list)
+  (nparams 0 :type fixnum)
+  (types #() :type simple-vector)       ; of itype
+  (params #() :type simple-vector)      ; param fvars
+  (ind-consts #() :type simple-vector)  ; const exprs
+  (nindices #() :type simple-vector)    ; of fixnum
   result-level is-not-zero elim-level k-target
-  rec-infos)
+  (rec-infos #() :type simple-vector))
 
-(defstruct (rec-info (:copier nil)) motive indices major minors)
+(defstruct (rec-info (:copier nil))
+  motive (indices nil :type list) major (minors nil :type list))
 
 ;;; ------------------------------------------------------------------
 ;;; Helpers
@@ -29,11 +32,12 @@
 
 (defun valid-ind-app-idx (st e)
   "If E is `I_idx params indices` for a type of the block, return idx."
+  (declare (ind-state st))
   (multiple-value-bind (hd args) (get-app-args e)
     (when (const-p hd)
       (let ((idx (position hd (ist-ind-consts st) :test #'eq)))
         (when (and idx
-                   (= (length args) (+ (ist-nparams st) (svref (ist-nindices st) idx)))
+                   (= (length args) (fx+ (ist-nparams st) (svref (ist-nindices st) idx)))
                    (loop for i below (ist-nparams st)
                          always (eq (svref args i) (svref (ist-params st) i))))
           idx)))))
@@ -45,6 +49,7 @@
     (valid-ind-app-idx st ty)))
 
 (defun check-positivity (st ty ctor-name i)
+  (declare (fixnum i))
   (let ((ty (whnf ty)))
     (cond ((not (ind-occ-p st ty)))
           ((pi-p ty)
@@ -65,8 +70,9 @@
         (params '()))
     (loop for it across types
           for first = t then nil
-          for idx from 0
+          for idx of-type fixnum from 0
           do (let ((ty (itype-type it)) (i 0) (nidx 0))
+               (declare (fixnum i nidx))
                (ensure-sort (infer ty nil))
                (loop while (pi-p ty)
                      do (if (< i nparams)
@@ -98,9 +104,10 @@
 (defun check-constructors (st)
   (let ((nparams (ist-nparams st)))
     (loop for it across (ist-types st)
-          for idx from 0
+          for idx of-type fixnum from 0
           do (dolist (c (itype-ctors it))
                (let ((n (car c)) (ty (cdr c)) (i 0))
+                 (declare (fixnum i))
                  (ensure-sort (infer ty nil))
                  (loop while (pi-p ty)
                        do (if (< i nparams)
@@ -149,6 +156,7 @@
                      ((= nintros 0) nil)
                      (t (let ((ty (cdr (first (itype-ctors (svref types 0)))))
                               (i 0) (to-check '()))
+                          (declare (fixnum i))
                           (loop while (pi-p ty)
                                 do (let ((fv (mk-fvar (binder-dom ty))))
                                      (when (>= i (ist-nparams st))
@@ -166,6 +174,7 @@
         (if (elim-only-at-universe-zero st)
             *level-zero*
             (let ((u (mk-name *anonymous* "u")) (i 1))
+              (declare (fixnum i))
               (loop while (member u (ist-lparams st))
                     do (setf u (mk-name *anonymous* (format nil "u_~D" i))) (incf i))
               (mk-param u)))))
@@ -177,6 +186,7 @@
                (level-zero-p (ist-result-level st))
                (= (length (itype-ctors (svref types 0))) 1)
                (let ((ty (cdr (first (itype-ctors (svref types 0))))) (i 0))
+                 (declare (fixnum i))
                  (loop while (pi-p ty)
                        do (when (>= i (ist-nparams st)) (return-from init-k-target
                                                           (setf (ist-k-target st) nil)))
@@ -198,9 +208,11 @@
       (declare (ignore f))
       (values idx (coerce (subseq args (ist-nparams st)) 'list)))))
 
+(declaim (ftype (function (t t) (values list list t &optional)) ctor-fields))
 (defun ctor-fields (st ctor-type)
   "Instantiate params; return (values fields rec-fields result-type)."
   (let ((ty ctor-type) (i 0) (bu '()) (u '()))
+    (declare (fixnum i))
     (loop while (pi-p ty)
           do (if (< i (ist-nparams st))
                  (setf ty (instantiate1 (binder-body ty) (svref (ist-params st) i)))
@@ -225,8 +237,9 @@
   (let* ((types (ist-types st))
          (infos (make-array (length types))))
     (loop for it across types
-          for d from 0
+          for d of-type fixnum from 0
           do (let ((ty (itype-type it)) (i 0) (indices '()))
+               (declare (fixnum i))
                (loop while (pi-p ty)
                      do (if (< i (ist-nparams st))
                             (setf ty (instantiate1 (binder-body ty) (svref (ist-params st) i)))
@@ -245,7 +258,7 @@
     (setf (ist-rec-infos st) infos)
     ;; minor premises
     (loop for it across types
-          for d from 0
+          for d of-type fixnum from 0
           do (dolist (c (itype-ctors it))
                (multiple-value-bind (bu u rty) (ctor-fields st (cdr c))
                  (multiple-value-bind (it-idx it-indices) (get-i-indices st rty)
@@ -270,8 +283,9 @@
          (levels (rec-levels st))
          (params (coerce (ist-params st) 'list))
          (minor-idx 0))
+    (declare (fixnum minor-idx) (simple-vector rec-names))
     (loop for it across (ist-types st)
-          for d from 0
+          for d of-type fixnum from 0
           collect
           (let* ((inf (svref infos d))
                  (capp (mk-app (mk-app-list (rec-info-motive inf) (rec-info-indices inf)) (rec-info-major inf)))
@@ -303,8 +317,9 @@
 (defstruct (nested-state (:conc-name ns-) (:copier nil))
   block-names                           ; names of types being declared (grows)
   aux                                   ; list of (nested-app . aux-name), in creation order
-  new-types                             ; adjustable vector of itype
-  levels lparams nparams prefix (counter 0))
+  (new-types (make-array 0 :adjustable t :fill-pointer 0)
+   :type (and (vector t) (not simple-array))) ; of itype
+  levels lparams (nparams 0 :type fixnum) prefix (counter 0 :type fixnum))
 
 (defun ns-is-nested-app (ns e)
   (when (app-p e)
@@ -361,6 +376,7 @@
             result))))))
 
 (defun instantiate-pi-params (ty np args)
+  (declare (fixnum np))
   (dotimes (i np)
     (unless (pi-p ty) (kfail "ill-formed nested inductive"))
     (setf ty (binder-body ty)))
@@ -368,6 +384,7 @@
 
 (defun replace-pre (e f)
   "Pre-order replace: F gets (node offset) and returns a replacement or nil."
+  (declare (function f))
   (with-memo (lookup store)
     (labels ((go1 (e d)
                (declare (fixnum d))
@@ -386,6 +403,7 @@
                                 (t e)))))))
       (go1 e 0))))
 
+(declaim (ftype (function (list list fixnum) (values simple-vector list list &optional)) elim-nested))
 (defun elim-nested (types lparams nparams)
   "TYPES: list of itype. Returns (values ext-types-vector aux-alist)."
   (let* ((levels (mapcar #'mk-param lparams))
@@ -395,6 +413,7 @@
                                 :levels levels :lparams lparams :nparams nparams
                                 :prefix (itype-name (first types))))
          (as '()))
+    (declare (list as))
     ;; params as fvars, from the first type
     (let ((ty (itype-type (first types))))
       (dotimes (i nparams)
@@ -420,6 +439,7 @@
 (defun restore-nested (e nparams aux aux-rec-map aux-ctor-map)
   "Undo auxiliary types: AUX = list of (nested-app-with-As . auxname); nested apps
 are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
+  (declare (fixnum nparams) (list aux))
   (let ((as '()) (lamp (lam-p e)))
     (dotimes (i nparams)
       (let ((a (mk-fvar (instantiate-rev (binder-dom e) (coerce (reverse as) 'simple-vector)))))
@@ -471,6 +491,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
          (*lparams* lparams)
          (orig-names (mapcar #'cinfo-name types))
          (temp-names '()))
+    (declare (list types))
     (dolist (ty types)
       (unless (equal (cinfo-lparams ty) lparams) (kfail "inductive types must share universe parameters"))
       (unless (= (cinfo-nparams ty) nparams) (kfail "inductive types must share parameter count"))
@@ -479,7 +500,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
     (let ((all-ctors (ind-block-ctors blk)))
       (dolist (ty types)
         (loop for cn in (cinfo-ctors ty)
-              for i from 0
+              for i of-type fixnum from 0
               do (let ((cc (find cn all-ctors :key #'cinfo-name)))
                    (unless (and cc (eq (cinfo-induct cc) (cinfo-name ty)) (= (cinfo-cidx cc) i)
                                 (equal (cinfo-lparams cc) lparams) (= (cinfo-nparams cc) nparams))
@@ -505,7 +526,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                (let ((is-rec (block-is-rec st))
                      (is-refl (block-is-reflexive st)))
                  (loop for it across ext
-                       for i from 0
+                       for i of-type fixnum from 0
                        do (let ((c (or (and (< i (length types)) (nth i types))
                                        (let ((c (make-cinfo :kind :induct :name (itype-name it) :type (itype-type it))))
                                          (push (itype-name it) temp-names)
@@ -519,7 +540,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                                     (cinfo-ctors c) (mapcar #'car (itype-ctors it))
                                     (cinfo-is-rec c) is-rec))
                             (when (< i (length types))
-                              (unless (= (cinfo-nindices c) (svref (ist-nindices st) i))
+                              (unless (= (cinfo-nindices c) (the fixnum (svref (ist-nindices st) i)))
                                 (kfail "numIndices mismatch for ~A" (name-to-string (cinfo-name c))))
                               (unless (eq (and (cinfo-is-rec c) t) (and is-rec t))
                                 (kfail "isRec mismatch for ~A" (name-to-string (cinfo-name c))))
@@ -531,11 +552,12 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                (check-constructors st)
                ;; check constructor field counts and register (aux) constructors
                (loop for it across ext
-                     for i from 0
+                     for i of-type fixnum from 0
                      do (loop for (cn . cty) in (itype-ctors it)
-                              for ci from 0
-                              do (let ((nf (- (loop for x = cty then (binder-body x) while (pi-p x) count t)
+                              for ci of-type fixnum from 0
+                              do (let ((nf (- (the fixnum (loop for x = cty then (binder-body x) while (pi-p x) count t))
                                               nparams)))
+                                   (declare (fixnum nf))
                                    (if (< i (length types))
                                        (let ((c (name-decl cn)))
                                          (unless (= nf (cinfo-nfields c))
@@ -567,7 +589,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (unless (= (length exported) n)
                    (kfail "expected ~D recursors, export has ~D" n (length exported)))
                  (loop for g in gen
-                       for i from 0
+                       for i of-type fixnum from 0
                        for rn in final-rec-names
                        do (let ((rc (find rn exported :key #'cinfo-name)))
                             (unless rc (kfail "missing recursor ~A" (name-to-string rn)))
@@ -578,6 +600,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
           (dolist (tn temp-names) (setf (name-decl tn) nil))))))))
 
 (defun compare-recursor (st rc gen rn orig-names aux aux-rec-map aux-ctor-map nnested d)
+  (declare (fixnum nnested d) (cons gen) (list aux))
   (let* ((nparams (ist-nparams st))
          (elim (ist-elim-level st))
          (want-lparams (if (level-param-p elim)
@@ -593,7 +616,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
     (unless (and (= (cinfo-nparams rc) nparams)
                  (= (cinfo-nindices rc) (length (rec-info-indices (svref infos d))))
                  (= (cinfo-nmotives rc) (length infos))
-                 (= (cinfo-nminors rc) (loop for inf across infos sum (length (rec-info-minors inf))))
+                 (= (cinfo-nminors rc) (loop for inf across infos sum (length (rec-info-minors inf)) of-type fixnum))
                  (eq (and (cinfo-k rc) t) (and (ist-k-target st) t)))
       (kfail "recursor ~A: metadata mismatch" (name-to-string rn)))
     (let ((ty (cinfo-type rc)))
@@ -601,6 +624,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
         (kfail "recursor ~A: type mismatch~%  export:    ~A~%  generated: ~A"
                (name-to-string rn) (expr-to-string ty 30) (expr-to-string gty 30))))
     (let ((rules (cdr gen)))
+      (declare (list rules))
       (unless (= (length rules) (length (cinfo-rules rc)))
         (kfail "recursor ~A: rule count mismatch" (name-to-string rn)))
       (loop for (cn nf rhs) in rules
@@ -615,7 +639,7 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                                     cn))
                               cn))
                      (grhs (funcall restore rhs)))
-                 (unless (and (eq cn2 (rec-rule-ctor rr)) (= nf (rec-rule-nfields rr)))
+                 (unless (and (eq cn2 (rec-rule-ctor rr)) (eql nf (rec-rule-nfields rr)))
                    (kfail "recursor ~A: rule metadata mismatch" (name-to-string rn)))
                  (unless (or (expr-equal grhs (rec-rule-rhs rr))
                              (let ((*lparams* want-lparams)) (is-def-eq grhs (rec-rule-rhs rr))))
