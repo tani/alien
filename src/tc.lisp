@@ -355,6 +355,52 @@ inferred type nor instantiates it again."
                 (when global (stab-put *g-check-cache* e expected t)))
               r)))))
 
+(defun shared-argument (e)
+  ;; The same open expression occupies every argument slot of a closed
+  ;; function. Keep its surrounding binders pending while checking it.
+  (when (and (app-p e) (has-loose-bvars-p (app-arg e)) (app-p (app-fn e)))
+    (let ((a (app-arg e)) (f e) (n 0))
+      (declare (fixnum n))
+      (loop while (app-p f)
+            do (unless (eq a (app-arg f)) (return-from shared-argument nil))
+               (incf n)
+               (setf f (app-fn f)))
+      (unless (has-loose-bvars-p f) (values a f n)))))
+
+(defun check-open-body (e expected locals n)
+  ;; EXPECTED is closed. LOCALS holds all the variables in scope in E.
+  ;; A nondependent application with identical arguments and domains has
+  ;; just one distinct argument judgment. Descending into it avoids copying
+  ;; the entire argument DAG every time we open a surrounding lambda.
+  (declare (simple-vector locals) (fixnum n))
+  (loop
+    (multiple-value-bind (arg head arity) (shared-argument e)
+      (unless arg (return))
+      (let* ((ft (infer head nil))
+             (dom (and (pi-p ft) (binder-dom ft))))
+        (unless dom (return))
+        (dotimes (i (the fixnum arity))
+          (unless (and (pi-p ft) (eq dom (binder-dom ft))
+                       (not (has-loose-bvars-p (binder-body ft))))
+            (return-from check-open-body
+              (check-has-type (instantiate-rev e locals n) expected)))
+          (setf ft (binder-body ft)))
+        (unless (is-def-eq ft expected) (return-from check-open-body nil))
+        (setf expected dom e arg)))
+    (loop while (and (lam-p e) (pi-p expected))
+          do (let ((d (instantiate-rev (binder-dom e) locals n))
+                   (domain (binder-dom expected)))
+               (ensure-sort (infer d nil))
+               (unless (is-def-eq d domain) (return-from check-open-body nil))
+               (when (= n (length locals))
+                 (setf locals (adjust-array locals (* 2 (max 1 n)))))
+               (let ((local (mk-local domain nil (binder-bname e))))
+                 (setf (svref locals n) local
+                       expected (instantiate1 (binder-body expected) local)
+                       e (binder-body e))
+                 (incf n)))))
+  (check-has-type (instantiate-rev e locals n) expected))
+
 (defun check-lambda-has-type (e expected)
   (let ((p (if (pi-p expected) expected (whnf expected)))
         (*fvar-depth* *fvar-depth*))
@@ -372,7 +418,7 @@ inferred type nor instantiates it again."
                      (setf (svref vec n) (mk-local dp nil (binder-bname e)))
                      (incf n)
                      (setf e (binder-body e) p (binder-body p))))
-          (check-has-type (instantiate-rev e vec n) (instantiate-rev p vec n))))))
+          (check-open-body e (instantiate-rev p vec n) vec n)))))
 
 (defun infer-app-only (e)
   (multiple-value-bind (f args) (get-app-args e)
