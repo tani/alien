@@ -306,19 +306,27 @@ key caches that outlive a declaration."
             (%mk-const (pack-info x 0 fl) n ls)
             (if (some #'level-has-param ls) +has-lparam+ 0))))
 
+(defun intern-app (f a hash)
+  (declare (type expr f a) (type (unsigned-byte 32) hash))
+  (hashcons hash app (x)
+            (and (eq (app-fn x) f) (eq (app-arg x) a))
+            (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
+            (logior (expr-flags f) (expr-flags a)) nil))
+
+;; Most applications built while checking were built moments before (the
+;; same subterm instantiated again), so the recent table answers about 70% of
+;; calls.  That path is inlined into the callers.
+(declaim (inline mk-app))
 (defun mk-app (f a)
   (declare (type expr f a))
-  (let ((hash (app-hash (expr-hash f) (expr-hash a))))
-    (flet ((intern-app ()
-             (hashcons hash app (x)
-                       (and (eq (app-fn x) f) (eq (app-arg x) a))
-                       (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
-                       (logior (expr-flags f) (expr-flags a)) nil)))
-      (if (or *intern-perm* (null *recent-applications*))
-          (intern-app)
-          (let* ((tab *recent-applications*) (i (logand hash 4095)) (app (svref tab i)))
-            (if (and app (eq (app-fn app) f) (eq (app-arg app) a)) app
-                (setf (svref tab i) (intern-app))))))))
+  (let ((hash (app-hash (expr-hash f) (expr-hash a)))
+        (tab (and (not *intern-perm*) *recent-applications*)))
+    (if tab
+        (let* ((i (logand hash 4095)) (app (svref tab i)))
+          (if (and app (eq (app-fn (truly-the app app)) f) (eq (app-arg (truly-the app app)) a))
+              app
+              (setf (svref tab i) (intern-app f a hash))))
+        (intern-app f a hash))))
 
 (defun mk-lam (dom body &optional bname (bi :default))
   (declare (type expr dom body))
