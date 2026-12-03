@@ -108,6 +108,9 @@
               (make-array size :element-type '(signed-byte 32) :initial-element -1)
               (and logged (make-array (+ 2 (ash size -1)) :element-type 'fixnum))))
 
+;; Workers share the imported index and add entries to their own permanent table.
+(defvar *input-tab* nil)
+(declaim (type (or null htab) *input-tab*) (sb-ext:always-bound *input-tab*))
 (defvar *perm-tab* (make-htab (expt 2 16)))
 (defvar *temp-tab* (make-htab 4096 t))
 (defvar *intern-perm* t "When true, new nodes go into the permanent table.")
@@ -206,16 +209,13 @@ there is none, put MAKE's value in the empty slot the search ended at."
                   (declare (ignorable ,x) (inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
                   ,make)))
          (declare (inline test make))
-         (if *intern-perm*
-             (probe-or-insert-tab *perm-tab* ,h (,x) (test ,x) (make ,cf))
-             ;; A node with a scratch-table child can only be in the scratch
-             ;; table.  Otherwise the permanent table is searched first, so
-             ;; that a node built in the scratch table before its permanent
-             ;; twin existed is not returned in its place.
-             (or (and (not (logtest ,cf +temp+))
-                      (probe-tab *perm-tab* ,h (,x) (test ,x)))
-                 (probe-or-insert-tab *temp-tab* ,h (,x) (test ,x) (make (logior ,cf +temp+)))))))))
-
+         (or (and *input-tab* (not (logtest ,cf +temp+))
+                  (probe-tab *input-tab* ,h (,x) (test ,x)))
+             (if *intern-perm*
+                 (probe-or-insert-tab *perm-tab* ,h (,x) (test ,x) (make ,cf))
+                 (or (and (not (logtest ,cf +temp+))
+                          (probe-tab *perm-tab* ,h (,x) (test ,x)))
+                     (probe-or-insert-tab *temp-tab* ,h (,x) (test ,x) (make (logior ,cf +temp+))))))))))
 
 ;;; Hashes and loose bound variable ranges of compound nodes, from those of
 ;;; their children; shared with the importer, which builds these nodes
@@ -566,23 +566,20 @@ SUBST[START..START+N) lists the values outermost binder first."
       e
       (with-memo (lookup store)
         (labels ((go1 (e d)
-                   ;; E is always a node and D a binder depth (callers of
-                   ;; INSTANTIATE-REV keep START+N within SUBST).
-                   (declare (fixnum d) (optimize (speed 3) (safety 0)))
-                   (if (<= (expr-bvr e) d)
-                       e
-                       (or (lookup e d)
-                           (store e d
-                                  (etypecase e
-                                    (bvar (let ((j (- (bvar-idx e) d)))
-                                            (declare (fixnum j))
-                                            (if (< j n)
-                                                (let ((v (svref subst (the fixnum (+ start (- n 1 j))))))
-                                                  ;; closed values (the common case) need no lifting
-                                                  (if (or (= d 0) (not (has-loose-bvars-p v)))
-                                                      v
-                                                      (lift-loose v d)))
-                                                (mk-bvar (- (bvar-idx e) n)))))
+                   (declare (fixnum d))
+                   (cond ((<= (expr-bvr e) d) e)
+                         ((bvar-p e)
+                          (let ((j (the fixnum (- (bvar-idx e) d))))
+                            (if (< j n)
+                                (let ((v (svref subst (the fixnum (+ start (- n 1 j))))))
+                                  (if (or (zerop d) (not (has-loose-bvars-p v))) v (lift-loose v d)))
+                                (mk-bvar (the fixnum (- (bvar-idx e) n))))))
+                         (t (walk e d))))
+                 (walk (e d)
+                   (declare (fixnum d) (inline go1))
+                   (or (lookup e d)
+                       (store e d
+                              (etypecase e
                                     (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
                                     (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
                                                  (binder-bname e) (binder-bi e)))
@@ -590,7 +587,7 @@ SUBST[START..START+N) lists the values outermost binder first."
                                                (binder-bname e) (binder-bi e)))
                                     (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
                                                    (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
-                                    (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
+                                    (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d))))))))
           (go1 e 0)))))
 
 
@@ -709,16 +706,27 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
                        (or (lookup e 0)
                            (store e 0
                                  (etypecase e
-                                   (sort (mk-sort (lv (sort-level e))))
-                                   (const (mk-const (const-name e) (mapcar #'lv (const-levels e))))
-                                   (app (mk-app (go1 (app-fn e)) (go1 (app-arg e))))
-                                   (lam (mk-lam (go1 (binder-dom e)) (go1 (binder-body e))
-                                                (binder-bname e) (binder-bi e)))
-                                   (pi (mk-pi (go1 (binder-dom e)) (go1 (binder-body e))
-                                              (binder-bname e) (binder-bi e)))
-                                   (let-e (mk-let (go1 (let-e-type e)) (go1 (let-e-val e))
-                                                  (go1 (let-e-body e)) (let-e-bname e)))
-                                   (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e))))
+                                   (sort (let ((l (lv (sort-level e))))
+                                           (if (eq l (sort-level e)) e (mk-sort l))))
+                                   (const (let* ((old (const-levels e)) (new (mapcar #'lv old)))
+                                            (if (equal old new) e (mk-const (const-name e) new))))
+                                   (app (let ((f (go1 (app-fn e))) (a (go1 (app-arg e))))
+                                          (cond ((and (eq f (app-fn e)) (eq a (app-arg e))) e)
+                                                (*intern-perm*
+                                                 (locally (declare (inline %mk-app))
+                                                   (%mk-app (pack-info (app-hash (expr-hash f) (expr-hash a))
+                                                                       (max (expr-bvr f) (expr-bvr a))
+                                                                       (logior (expr-flags f) (expr-flags a))) f a)))
+                                                (t (mk-app f a)))))
+                                   (binder (let ((d (go1 (binder-dom e))) (b (go1 (binder-body e))))
+                                             (cond ((and (eq d (binder-dom e)) (eq b (binder-body e))) e)
+                                                   ((lam-p e) (mk-lam d b (binder-bname e) (binder-bi e)))
+                                                   (t (mk-pi d b (binder-bname e) (binder-bi e))))))
+                                   (let-e (let ((ty (go1 (let-e-type e))) (v (go1 (let-e-val e))) (b (go1 (let-e-body e))))
+                                            (if (and (eq ty (let-e-type e)) (eq v (let-e-val e)) (eq b (let-e-body e))) e
+                                                (mk-let ty v b (let-e-bname e)))))
+                                   (proj (let ((st (go1 (proj-struct e))))
+                                           (if (eq st (proj-struct e)) e (mk-proj (proj-sname e) (proj-idx e) st))))
                                    (fvar e)))))))
           (go1 e)))))
 

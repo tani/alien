@@ -35,7 +35,7 @@
         (progn (reset-tc-caches) (reset-temp-tab)))
     (setf *previous-decl* nil)
     (handler-case
-        (progn (check-decl c)
+        (progn (let ((*negative-eq-scope* (and ordinary c))) (check-decl c))
                (when ordinary (setf *previous-decl* c))
                nil)
       (kernel-error (e)
@@ -62,18 +62,28 @@ declarations that take longer than this many seconds.")
             (/ sb-ext:*gc-run-time* (float internal-time-units-per-second))
             (floor (sb-kernel:dynamic-usage) 1048576)))))
 
+(defun check-with-timing (c)
+  (if *slow-threshold*
+      (let* ((t0 (now)) (msg (check-decl-result c)) (dt (- (now) t0)))
+        (when (> dt (the double-float *slow-threshold*))
+          (generic-arithmetic
+           (format *error-output* "~&slow ~,3F ~A~%" dt (name-to-string (cinfo-name c)))))
+        msg)
+      (check-decl-result c)))
+
 (defun check-one (c &key (verbose nil))
   (when verbose (format *error-output* "~&checking ~A~%" (name-to-string (cinfo-name c))) (finish-output *error-output*))
-  (let ((msg (if *slow-threshold*
-                 (let* ((t0 (now)) (m (check-decl-result c)) (dt (- (now) t0)))
-                   (when (> dt (the double-float *slow-threshold*))
-                     (generic-arithmetic  ; boxes DT for FORMAT
-                      (format *error-output* "~&slow ~,3F ~A~%" dt (name-to-string (cinfo-name c)))))
-                   m)
-                 (check-decl-result c))))
+  (let ((msg (check-with-timing c)))
     (mark-added c)
     (when msg (report-error c msg))
     (null msg)))
+
+(defun report-progress (n start)
+  (declare (fixnum n) (double-float start))
+  (when (zerop (mod n 10000))
+    (generic-arithmetic
+     (format *error-output* "~&  ~D declarations checked (~,1Fs)~@[ ~A~]~%"
+             n (- (now) start) (progress-stats)))))
 
 (declaim (ftype (function (cinfo) (values fixnum &optional)) decl-count))
 (defun decl-count (c)
@@ -109,27 +119,17 @@ declarations that take longer than this many seconds.")
     (declare (type (signed-byte 64) n))
     (if (< 0 n 65536) n 1)))
 
-(defun clone-htab (tab)
-  (let ((new (copy-structure tab)))
-    (setf (htab-vec new) (copy-seq (htab-vec tab))
-          (htab-hashes new) (copy-seq (htab-hashes tab))
-          (htab-log new) nil)
-    new))
-
-(defun copy-table (table)
-  (let ((new (make-hash-table :test (hash-table-test table)
-                              :size (max 16 (hash-table-count table)))))
-    (maphash (lambda (k v) (setf (gethash k new) v)) table)
-    new))
-
 (defun call-with-worker-state (fn)
   (declare (function fn))
-  (let ((*shared-input-p* t)
+  (let ((*shared-input-p* (not *log-checked-nodes*)) (*checked-nodes* nil)
+        (*negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
         (*scope-tokens* (make-hash-table :test 'equal))
         (*prefix-cache* (make-array (* 4 8192) :initial-element nil))
         (*subst-cache* (make-subst-cache))
+        (*materialize-cache* (make-materialize-cache))
         (*previous-decl* nil)
-        (*perm-tab* (clone-htab *perm-tab*))
+        (*input-tab* *perm-tab*)
+        (*perm-tab* (make-htab 32768))
         (*temp-tab* (make-htab 4096 t))
         (*intern-perm* nil)
         (*memo-pool* (make-array 8 :adjustable t :fill-pointer 0))
@@ -146,15 +146,17 @@ declarations that take longer than this many seconds.")
         (*global-const-value-cache* (make-stab 65536))
         (*g-infer-only-cache* (make-stab 65536))
         (*g-whnf-cache* (make-stab 65536)) (*g-eqv-cache* (make-stab 65536))
-        (*level-table* (copy-table *level-table*))
+        (*input-levels* *level-table*)
+        (*level-table* (make-hash-table :test 'eql))
         (*normalize-cache* (make-hash-table :test 'eq))
         (*leq-cache* (make-hash-table :test 'eql)))
-    (funcall fn)))
+    (unwind-protect (funcall fn)
+      (dolist (e *checked-nodes*) (setf (expr-checked-type e) nil)))))
 
-(defun check-in-parallel (work jobs)
+(defun check-in-parallel (work jobs progress completed start)
   "WORK is a vector of (position . cinfo).  Return a vector of results
 (NIL or an error message) in the same order."
-  (declare (simple-vector work) (fixnum jobs))
+  (declare (simple-vector work) (fixnum jobs completed) (double-float start))
   (let* ((n (length work))
          (results (make-array n :initial-element nil))
          (next (list 0)))
@@ -162,33 +164,51 @@ declarations that take longer than this many seconds.")
     ;; results vector lives on the heap, so copy diagnostic strings there.
     ;; Small inputs avoid arena setup. SBCL builds without system TLABs
     ;; return a placeholder from NEW-ARENA and use the normal heap path.
-    (labels ((batch (arena)
+    (labels ((check-at (k)
+               (destructuring-bind (pos . c) (svref work k)
+                 (let* ((*visible-limit* pos) (msg (check-with-timing c)))
+                   (when progress (report-progress (fx+ completed (fx+ k 1)) start))
+                   (when msg
+                     (setf (svref results k)
+                           (sb-vm:in-same-arena (results "worker diagnostic")
+                             (copy-seq (the string msg))))))))
+             (batch (arena)
                (call-with-worker-state
                 (lambda ()
-                  (loop for step of-type fixnum from 0
-                        for k of-type fixnum = (sb-ext:atomic-incf (car next))
-                        do (when (>= k n) (return t))
-                           (destructuring-bind (pos . c) (svref work k)
-                             (let* ((*visible-limit* pos) (msg (check-decl-result c)))
-                               (when msg
-                                 (setf (svref results k)
-                                       (sb-vm:in-same-arena (results "worker diagnostic")
-                                         (copy-seq msg))))))
-                           (when (and arena (zerop (logand step 7))
-                                      (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) (ash 1 27)))
-                             (return nil))))))
+                  (let ((*worker-arena* arena) (*arena-poll* 0))
+                    (loop for step of-type fixnum from 0
+                          for k of-type fixnum = (sb-ext:atomic-incf (car next))
+                          do (when (>= k n) (return :done))
+                             (when (catch 'retry-on-heap (check-at k) nil)
+                               (return k))
+                             (when (and arena (zerop (logand step 7))
+                                        (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) (ash 1 27)))
+                               (return nil)))))))
              (worker ()
-               (let ((arena (and (> n 8192) (sb-vm:new-arena (* 160 1024 1024) (ash 1 26) 256))))
+               (let ((arena (and (> n 8192) (sb-vm:new-arena (* 160 1024 1024) (ash 1 26) 256 :hidable t))))
                  (if (typep arena 'sb-vm:arena)
                      (unwind-protect
-                          (loop until (sb-vm:with-arena (arena) (batch arena))
-                                do (sb-vm:rewind-arena arena))
-                       (sb-vm:destroy-arena arena))
+                          (loop for result = (sb-vm:with-arena (arena) (batch arena))
+                                until (eq result :done)
+                                do (sb-sys:without-gcing (sb-vm:rewind-arena arena))
+                                   (when result
+                                     (call-with-worker-state (lambda () (check-at result)))))
+                       (sb-sys:without-gcing (sb-vm:destroy-arena arena)))
                      (batch nil)))))
-      (let ((threads (loop repeat (min jobs n)
-                           collect (sb-thread:make-thread #'worker :name "klean worker"))))
-        (mapc #'sb-thread:join-thread threads)))
+      (if (= jobs 1)
+          (let ((*log-checked-nodes* t)) (worker))
+          (let ((threads (loop repeat (min jobs n)
+                               collect (sb-thread:make-thread #'worker :name "klean worker"))))
+            (mapc #'sb-thread:join-thread threads))))
     results))
+
+;; MAIN owns one input and exits after checking it. Keep that input alive
+;; for the process lifetime; library calls allocate in the normal heap.
+(defvar *cli-import-arena* nil)
+(defun load-check-input (path)
+  (if (typep *cli-import-arena* 'sb-vm:arena)
+      (sb-vm:with-arena (*cli-import-arena*) (load-ndjson path))
+      (load-ndjson path)))
 
 (defun check-file (path &key only limit verbose (progress t) (skip 0) (jobs 1))
   (declare (type (or null fixnum) limit) (fixnum skip jobs))
@@ -196,13 +216,14 @@ declarations that take longer than this many seconds.")
   (let* ((*scope-tokens* (make-hash-table :test 'equal))
          (*prefix-cache* (make-array (* 4 8192) :initial-element nil))
          (*subst-cache* (make-subst-cache))
+         (*materialize-cache* (make-materialize-cache))
          (*previous-decl* nil)
          (t0 (now))
-         (decls (load-ndjson path))
+         (decls (load-check-input path))
          (t1 (now))
          (ok 0) (bad 0) (constants 0)
          (only-names only)
-         (parallel (and (> jobs 1) (not verbose)))
+         (parallel (and (or (> jobs 1) (> (length decls) 8192)) (not verbose)))
          (work '()))
     (declare (list decls) (fixnum ok bad constants))
     (generic-arithmetic                 ; boxes the time for FORMAT
@@ -225,13 +246,11 @@ declarations that take longer than this many seconds.")
               (t
                (incf constants (decl-count c))
                (if (check-one c :verbose verbose) (incf ok) (incf bad))
-               (when (and progress (not parallel) (zerop (mod (fx+ ok bad) 10000)))
-                 (generic-arithmetic    ; boxes the time for FORMAT
-                  (format *error-output* "~&  ~D declarations checked (~,1Fs)~@[ ~A~]~%"
-                          (fx+ ok bad) (- (now) t2) (progress-stats)))))))
+               (when (and progress (or (not parallel) (= jobs 1)))
+                 (report-progress (fx+ ok bad) t2)))))
       (when work
         (let* ((work (coerce (nreverse work) 'simple-vector))
-               (results (check-in-parallel work jobs)))
+               (results (check-in-parallel work jobs (and progress (= jobs 1)) (fx+ ok bad) t2)))
           (loop for (nil . c) across work
                 for msg across results
                 do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
@@ -333,7 +352,8 @@ declarations that take longer than this many seconds.")
       (when (and f (> (length (the string f)) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
     (unless (uiop:getenv "KLEAN_HEAP_EXEC") (heap-noexec))
-    (let ((bad
+    (let* ((*cli-import-arena* (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
+           (bad
             (if profile
                 (let ((result nil))
                   (call-with-profiling

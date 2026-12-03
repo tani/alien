@@ -30,12 +30,15 @@
     (declare (ignore out))
     (values (case code (0 :accepted) ((1 3) :rejected) (t :error)) err)))
 
-(defun run-fixtures (&key (dir (fixture-dir)) (verbose t))
+(defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
     (error "~A not found; build it first with (asdf:make :klean)" (executable)))
   (let ((pass 0) (fail 0))
-    (dolist (verdict (directory (merge-pathnames "*.verdict" dir)))
+    (dolist (verdict (append (directory (merge-pathnames "*.verdict" dir))
+                             (unless supplied-dir-p
+                               (directory (merge-pathnames "*.verdict"
+                                                           (asdf:system-relative-pathname "klean" "tests/fixtures/"))))))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))
         (when (probe-file input)
           (let ((expected (expected-verdict verdict)))

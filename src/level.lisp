@@ -12,6 +12,7 @@
   (has-param nil :type boolean)
   (depth 0 :type fixnum))
 
+(defvar *input-levels* nil)
 (defvar *level-table* (make-hash-table :test 'eql)
   "Levels by hash: each value lists the levels with that hash.")
 (defvar *level-zero* (%make-level 0 nil nil 11 nil 0))
@@ -30,7 +31,8 @@
                  (2 (mix (mix 17 (level-hash a)) (level-hash b)))
                  (3 (mix (mix 19 (level-hash a)) (level-hash b)))
                  (t (mix 23 (name-hash a)))))
-         (bucket (gethash hash *level-table*)))
+         (bucket (or (gethash hash *level-table*)
+                     (and *input-levels* (gethash hash *input-levels*)))))
     (or (loop for l in bucket
               when (and (= (level-kind l) kind) (eq (level-a l) a) (eq (level-b l) b))
                 return l)
@@ -43,7 +45,7 @@
                                   (1 (1+ (level-depth a)))
                                   ((2 3) (1+ (max (level-depth a) (level-depth b))))
                                   (4 0)))))
-          (push l (gethash hash *level-table*))
+          (setf (gethash hash *level-table*) (cons l bucket))
           l))))
 
 (defun mk-succ (l) (intern-level 1 l nil))

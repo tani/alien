@@ -84,7 +84,7 @@ permanent."
            (stab-put ,tab ,k ,k2 (progn ,@body))))))
 
 (defstruct (susp (:constructor make-susp (head stack thunk)))
-  "A machine state stopped at HEAD (a definition or a constructor) applied
+  "A machine state stopped at a constant HEAD applied
 to the entries on STACK, not yet materialised; THUNK materialises it.  Lazy
 delta reduction unfolds such states further, and iota and projection steps
 take constructor fields from them, without building the intermediate
@@ -186,6 +186,8 @@ terms."
 ;; names. In a worker the shared input DAG is read-only.
 (defvar *scope-tokens* (make-hash-table :test 'equal))
 (defvar *shared-input-p* nil)
+(defvar *log-checked-nodes* nil)
+(defvar *checked-nodes* nil)
 (defun check-token (params)
   (or (gethash params *scope-tokens*)
       (setf (gethash params *scope-tokens*) (list nil))))
@@ -193,7 +195,17 @@ terms."
 (defmacro with-lparams ((params) &body body)
   `(let* ((*lparams* ,params) (*check-token* (check-token *lparams*))) ,@body))
 
-(defun infer (e &optional infer-only)
+(defstruct (application-type (:constructor defer-application-type (body args)))
+  (body nil :type expr) (args nil :type simple-vector) result)
+
+(defun force-application-type (value)
+  (if (application-type-p value)
+      (or (application-type-result value)
+          (setf (application-type-result value)
+                (instantiate-rev (application-type-body value) (application-type-args value))))
+      value))
+
+(defun infer (e &optional infer-only deferred)
   (when (fvar-p e) (return-from infer (fvar-type e)))
   (when (and (const-p e) (null (const-levels e)))
     (let ((c (get-const (const-name e))))
@@ -203,12 +215,13 @@ terms."
   (when (has-loose-bvars-p e) (kfail "unexpected loose bound variable"))
   (let* ((cached (if *shared-input-p* (stab-get *infer-cache* e nil) (expr-checked-type e)))
          (token (if (has-lparam-p e) *check-token* *scope-tokens*)))
-    (cond ((and cached (eq (car cached) token)) (cdr cached))
+    (cond ((and cached (eq (car cached) token)) (if deferred (cdr cached) (force-application-type (cdr cached))))
           ((not infer-only)
-           (let* ((r (infer-core e nil)) (entry (cons token r)))
+           (let* ((r (if (and deferred (app-p e)) (infer-app e t) (infer-core e nil))) (entry (cons token r)))
              (if *shared-input-p*
                  (stab-put *infer-cache* e nil entry)
-                 (setf (expr-checked-type e) entry))
+                 (progn (when *log-checked-nodes* (push e *checked-nodes*))
+                        (setf (expr-checked-type e) entry)))
              r))
           ((perm-p e)
            (or (stab-get *g-infer-only-cache* e nil)
@@ -257,7 +270,25 @@ Returning NIL requests the full substitution and conversion check."
 (defvar *prefix-cache* (make-array (* 4 8192) :initial-element nil))
 (declaim (type simple-vector *prefix-cache*))
 
-(defun infer-app (e)
+(defun matches-deferred-domain (p a args end count)
+  (declare (simple-vector args) (fixnum end count) (type application-type a))
+  (let* ((vals (application-type-args a)) (n (length vals)) (fuel 128))
+    (declare (fixnum n fuel))
+    (labels ((match (p q)
+               (when (bvar-p p)
+                 (let ((i (bvar-idx p)))
+                   (unless (< i count) (return-from match nil))
+                   (setf p (svref args (the fixnum (- end i 1)))) ))
+               (when (bvar-p q)
+                 (let ((i (bvar-idx q)))
+                   (unless (< i n) (return-from match nil))
+                   (setf q (svref vals (the fixnum (- n i 1)))) ))
+               (cond ((and (eq p q) (not (has-loose-bvars-p p))) t)
+                     ((and (app-p p) (app-p q) (plusp (decf fuel)))
+                      (and (match (app-fn p) (app-fn q)) (match (app-arg p) (app-arg q)))))))
+      (match p (application-type-body a)))))
+
+(defun infer-app (e &optional deferred)
   "Check an application spine F A1 ... An at once.  Each argument's type is
 compared with the binder domain instantiated with the preceding arguments;
 the body is instantiated once at the end (or whenever whnf is needed to
@@ -284,19 +315,26 @@ expose the next binder)."
           (setf fty (ensure-pi (instantiate-rev fty args (the fixnum (- i j)) j))
                 j i))
         (let* ((a (svref args i)) (domain (binder-dom fty))
-               (actual (unless (lam-p a) (infer a nil))))
-          (unless (and actual (matches-domain domain actual args i (the fixnum (- i j))))
+               (actual (unless (lam-p a) (infer a nil t))))
+          (unless (and actual
+                       (or (if (application-type-p actual)
+                               (matches-deferred-domain domain actual args i (the fixnum (- i j)))
+                               (matches-domain domain actual args i (the fixnum (- i j))))
+                           (domain-congruence domain args i (the fixnum (- i j)) actual)))
             (let ((d (instantiate-rev domain args (the fixnum (- i j)) j)))
-              (unless (if actual (is-def-eq actual d) (check-has-type a d))
+              (unless (if actual (is-def-eq (force-application-type actual) d) (check-has-type a d))
                 (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
                        (expr-to-string (mk-app-vec f args 0 (1+ i)))
-                       (expr-to-string (or actual (infer a nil))) (expr-to-string d)))))
+                       (expr-to-string (or (force-application-type actual) (infer a nil))) (expr-to-string d)))))
           (setf fty (binder-body fty))
           (when (< i (1- n))
             (let* ((prefix (svref prefixes i)) (k (* 4 (logand (expr-hash prefix) 8191))))
               (setf (svref cache k) prefix (svref cache (+ k 1)) *check-token*
                     (svref cache (+ k 2)) j (svref cache (+ k 3)) fty)))))
-    (instantiate-rev fty args (the fixnum (- n j)) j)))
+    (let ((k (expr-bvr fty)))
+      (if (and deferred (app-p fty) (< 0 k) (<= k (- n j)))
+          (defer-application-type fty (subseq args (the fixnum (- n k)) n))
+          (instantiate-rev fty args (the fixnum (- n j)) j)))))
 
 
 (defun check-has-type (e expected)
@@ -480,14 +518,14 @@ inferred type nor instantiates it again."
         (ctor-field c (proj-idx e)))
       (reduce-proj-entry (proj-struct e) (proj-idx e))))
 
-(defun reduce-proj-entry (x idx)
+(defun reduce-proj-entry (x idx &optional keep-entry)
   "Field IDX of the structure X (a term or machine entry) once it reduces
 to a constructor application, or NIL.  Only that field is materialised."
   (let ((c (whnf-lazy x)))
     (when (strlit-p c) (setf c (whnf (string-lit-to-constructor c))))
-    (ctor-field c idx)))
+    (ctor-field c idx keep-entry)))
 
-(defun ctor-field (c idx)
+(defun ctor-field (c idx &optional keep-entry)
   "Field IDX of C, a term or a SUSP, when it is a constructor application."
   (declare (fixnum idx))
   (let ((mk (if (susp-p c) (susp-head c) (get-app-fn c))))
@@ -497,7 +535,7 @@ to a constructor application, or NIL.  Only that field is materialised."
           (let ((k (fx+ (cinfo-nparams ci) idx)))
             (if (susp-p c)
                 (let ((cell (nthcdr k (susp-stack c))))
-                  (and cell (entry-value (car cell))))
+                  (and cell (if keep-entry (car cell) (entry-value (car cell)))))
                 (let ((nargs (get-app-num-args c)))
                   (when (< k nargs)
                     (let ((x c))
@@ -523,10 +561,22 @@ to a constructor application, or NIL.  Only that field is materialised."
         (when (and ic (eq (cinfo-kind ic) :induct) (cinfo-ctors ic) (>= (length args) nparams))
           (mk-app-vec (mk-const (first (cinfo-ctors ic)) (const-levels hd)) args 0 nparams))))))
 
+(defun rec-major-induct (rec)
+  ;; A nested recursor may eliminate a container outside the inductive block.
+  ;; Its major premise's domain identifies that type.
+  (let ((ty (cinfo-type rec)))
+    (dotimes (i (fx+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)
+                     (cinfo-nindices rec)))
+      (unless (pi-p ty) (return-from rec-major-induct nil))
+      (setf ty (binder-body ty)))
+    (when (pi-p ty)
+      (let ((head (get-app-fn (binder-dom ty))))
+        (when (const-p head) (const-name head))))))
+
 (defun to-cnstr-when-k (e rec)
   (let* ((app-type (whnf (infer e t)))
          (hd (get-app-fn app-type)))
-    (if (not (and (const-p hd) (eq (const-name hd) (first (cinfo-all rec)))))
+    (if (not (and (const-p hd) (eq (const-name hd) (rec-major-induct rec))))
         e
         (let ((new (mk-nullary-cnstr app-type (cinfo-nparams rec))))
           (if (null new)
@@ -548,7 +598,7 @@ to a constructor application, or NIL.  Only that field is materialised."
         (setf r (mk-app r (mk-proj (const-name hd) i e)))))))
 
 (defun to-cnstr-when-structure (iname e)
-  (if (or (not (is-structure-like iname)) (constructor-app-p e))
+  (if (or (not iname) (not (is-structure-like iname)) (constructor-app-p e))
       e
       (let ((e-type (whnf (infer e t))))
         (if (not (is-const-of (get-app-fn e-type) iname))
@@ -582,7 +632,7 @@ materialising its constructor arguments."
                        (setf major (let ((x (string-lit-to-constructor major)))
                                      (if cheap-rec (whnf-core x cheap-rec cheap-proj) (whnf x)))))
                       ((not (constructor-app-p major))
-                       (setf major (to-cnstr-when-structure (first (cinfo-all rec)) major))))
+                       (setf major (to-cnstr-when-structure (rec-major-induct rec) major))))
                 (multiple-value-bind (hd as) (get-app-args major)
                   (setf mf hd margs (coerce as 'list)))))
           (let ((rule (and (const-p mf)
@@ -630,13 +680,56 @@ materialising its constructor arguments."
             v))
       x))
 
+(defun make-materialize-cache ()
+  (make-array (* 4 16384) :initial-element nil))
+
+(defvar *materialize-cache* (make-materialize-cache))
+(declaim (type simple-vector *materialize-cache*) (sb-ext:always-bound *materialize-cache*))
+
+(defun equal-closure-environments (a b n)
+  (declare (fixnum n))
+  (let ((fuel 64))
+    (declare (fixnum fuel))
+    (labels ((agree (a b n)
+               (declare (fixnum n))
+               (loop repeat n
+                     unless (and a b) return (eq a b)
+                     do (when (eq a b) (return t))
+                        (when (minusp (decf fuel)) (return nil))
+                        (let ((x (pop a)) (y (pop b)))
+                          (unless (or (eq x y)
+                                      (let ((u (if (consp x) (car x) x))
+                                            (v (if (consp y) (car y) y)))
+                                        (and (eq u v)
+                                             (agree (and (consp x) (not (eq (cdr x) t)) (cdr x))
+                                                    (and (consp y) (not (eq (cdr y) t)) (cdr y))
+                                                    (expr-bvr u)))))
+                            (return nil)))
+                     finally (return t))))
+      (agree a b n))))
+
 (defun materialize (e env)
+  "Memoize substitutions sharing a body and the entries it can reference."
+  (when (or (null env) (not (has-loose-bvars-p e))) (return-from materialize e))
+  (when (or (bvar-p e) *intern-perm*) (return-from materialize (materialize-body e env)))
+  (let* ((entry (car env))
+         (hash (expr-hash (if (consp entry) (car entry) entry)))
+         (i (* 4 (logand 16383 (logxor (expr-hash e) hash))))
+         (cache *materialize-cache*))
+    (if (and (eq e (svref cache i))
+             (equal-closure-environments env (svref cache (+ i 1)) (expr-bvr e)))
+        (svref cache (+ i 2))
+        (let ((r (materialize-body e env)))
+          (setf (svref cache i) e (svref cache (+ i 1)) env (svref cache (+ i 2)) r)
+          r))))
+
+(defun materialize-body (e env)
   "Substitute ENV (innermost binder first) into the loose bound variables of E."
   (declare (list env))
-  (when (or (null env) (not (has-loose-bvars-p e))) (return-from materialize e))
+  (when (or (null env) (not (has-loose-bvars-p e))) (return-from materialize-body e))
   (when (bvar-p e)
     (let ((v (nth (bvar-idx e) env)))
-      (when v (return-from materialize (entry-value v)))))
+      (when v (return-from materialize-body (entry-value v)))))
   (let ((n (min (expr-bvr e) (length env))))
     (declare (fixnum n))
     (if (= n 0)
@@ -673,7 +766,7 @@ materialising its constructor arguments."
 (defun run-head (e env stack cheap-rec cheap-proj &optional mode)
   "Head-reduce E under ENV applied to the entries on STACK (first argument
 first) by beta, zeta, projection and iota steps; return the result as a term.
-MODE :DELTA returns an application of a definition as a SUSP.  MODE :CTOR
+MODE :DELTA can return a neutral constant application as a SUSP.  MODE :CTOR
 also unfolds definitions (as WHNF does) and returns an application of a
 constructor as a SUSP."
   ;; BASE is the last application whose spine was unwound (under BASE-ENV);
@@ -707,8 +800,13 @@ constructor as a SUSP."
           (fvar (if (fvar-value e) (progn (moved) (setf e (fvar-value e) env nil)) (return)))
           (proj (let ((r (if cheap-proj
                              (reduce-proj (materialize e env) cheap-rec cheap-proj)
-                             (reduce-proj-entry (env-entry (proj-struct e) env) (proj-idx e)))))
-                  (if r (progn (moved) (setf e r env nil)) (return))))
+                             (reduce-proj-entry (env-entry (proj-struct e) env) (proj-idx e) t))))
+                  (if r
+                      (progn (moved)
+                             (cond ((not (consp r)) (setf e r env nil))
+                                   ((eq (cdr r) t) (setf e (car r) env nil))
+                                   (t (setf e (car r) env (cdr r)))))
+                      (return))))
           (const (let ((c (and (or stack (eq mode :ctor)) (find-const (const-name e)))))
                    (case (and c (cinfo-kind c))
                      (:rec
@@ -743,7 +841,7 @@ constructor as a SUSP."
                              (moved)
                              (setf e (const-value-inst e c) env nil))
                             ((and mode stack c
-                                  (if (eq mode :ctor) (eq (cinfo-kind c) :ctor) (cinfo-has-value-p c)))
+                                  (or (eq mode :delta) (eq (cinfo-kind c) :ctor)))
                              (let ((b base) (be base-env) (br base-rest) (e e) (env env) (st stack))
                                (return-from run-head
                                  (make-susp e stack
@@ -837,12 +935,10 @@ literals (after WHNF).  The values may be bignums."
                                    (mk-natlit (expt x y)))))))))))))))))))
 
 (defun whnf-lazy (x)
-  "WHNF of X, a term or machine entry, for iota and projection steps: an
-application of a constructor comes back as a SUSP whose arguments are
-not materialised; anything else as the WHNF term (possibly in a form that
-differs from WHNF's but is definitionally equal).  X itself is
-materialised, so that the WHNF caches apply: the same major premise is
-reduced over and over."
+  "Reduce a major premise to a constructor with suspended arguments when possible.
+Open closures run in their environment. Materialized premises use the WHNF caches."
+  (when (and (consp x) (not (eq (cdr x) t)))
+    (return-from whnf-lazy (run-head (car x) (cdr x) nil nil nil :ctor)))
   (let ((term (entry-value x)))
     (if (typep term '(or bvar sort pi lam natlit strlit))
         term
@@ -873,19 +969,40 @@ reduced over and over."
 ;;; ------------------------------------------------------------------
 ;;; Definitional equality
 
+(defvar *worker-arena* nil)
+(defvar *arena-poll* 0)
+(declaim (type fixnum *arena-poll*) (sb-ext:always-bound *worker-arena* *arena-poll*))
+
+(defvar *argument-probe-fuel* nil)
+(declaim (type (or null fixnum) *argument-probe-fuel*) (sb-ext:always-bound *argument-probe-fuel*))
+
+(defvar *negative-eq-scope* nil)
+(defvar *negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
+(declaim (type simple-vector *negative-eq-cache*))
+
 (defun is-def-eq (t1 s1)
   (or (eq t1 s1)
       (stab-get *eqv-cache* t1 s1)
       (let ((global (and (perm-p t1) (perm-p s1))))
         (or (and global (stab-get *g-eqv-cache* t1 s1))
-            (let ((r (is-def-eq-core t1 s1)))
-              (when r
+            (let* ((cache *negative-eq-cache*)
+                   (i (* 3 (stab-index t1 s1 16383))))
+              (when (and *negative-eq-scope* (eq t1 (svref cache i))
+                         (eq s1 (svref cache (+ i 1)))
+                         (eq *negative-eq-scope* (svref cache (+ i 2))))
+                (return-from is-def-eq nil))
+              (unless (is-def-eq-core t1 s1)
+                (when *negative-eq-scope*
+                  (setf (svref cache i) t1 (svref cache (+ i 1)) s1
+                        (svref cache (+ i 2)) *negative-eq-scope*))
+                (return-from is-def-eq nil))
+              (progn
                 (stab-put *eqv-cache* t1 s1 t)
                 (stab-put *eqv-cache* s1 t1 t)
                 (when global
                   (stab-put *g-eqv-cache* t1 s1 t)
                   (stab-put *g-eqv-cache* s1 t1 t)))
-              r)))))
+              t)))))
 
 (defun is-def-eq-binding (t1 s1)
   "T1 and S1 are both lambdas or both pis."
@@ -903,6 +1020,8 @@ reduced over and over."
                  (let ((var-t-type (instantiate-rev (binder-dom t1) vec n)))
                    (unless (is-def-eq var-t-type var-s-type)
                      (return-from is-def-eq-binding nil))))
+               (when (eq (binder-body t1) (binder-body s1))
+                 (return-from is-def-eq-binding t))
                ;; A binder whose bodies have no loose bvars is never referenced;
                ;; its slot stays NIL.
                (when (or (has-loose-bvars-p (binder-body t1)) (has-loose-bvars-p (binder-body s1)))
@@ -913,9 +1032,31 @@ reduced over and over."
                (setf t1 (binder-body t1) s1 (binder-body s1))))
     (is-def-eq (instantiate-rev t1 vec n) (instantiate-rev s1 vec n))))
 
+(defun same-syntax (a b)
+  ;; Imported nodes and generated nodes can have distinct identities. Bound
+  ;; the tree walk because two compact DAGs may describe an exponential tree.
+  (let ((fuel 128))
+    (declare (fixnum fuel))
+    (labels ((same (a b)
+               (or (eq a b)
+                   (and (plusp (decf fuel)) (= (expr-hash a) (expr-hash b))
+                        (typecase a
+                          (app (and (app-p b) (same (app-fn a) (app-fn b)) (same (app-arg a) (app-arg b))))
+                          (binder (and (if (pi-p a) (pi-p b) (lam-p b))
+                                       (same (binder-dom a) (binder-dom b))
+                                       (same (binder-body a) (binder-body b))))
+                          (let-e (and (let-e-p b) (same (let-e-type a) (let-e-type b))
+                                      (same (let-e-val a) (let-e-val b)) (same (let-e-body a) (let-e-body b))))
+                          (proj (and (proj-p b) (eq (proj-sname a) (proj-sname b)) (= (proj-idx a) (proj-idx b))
+                                     (same (proj-struct a) (proj-struct b))))
+                          (fvar nil)
+                          (t (expr-equal a b)))))))
+      (same a b))))
+
 (defun quick-is-def-eq (t1 s1)
   "Return :true, :false or nil (unknown)."
   (cond ((eq t1 s1) :true)
+        ((and (= (expr-hash t1) (expr-hash s1)) (same-syntax t1 s1)) :true)
         ((stab-get *eqv-cache* t1 s1) :true)
         ((and (lam-p t1) (lam-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
         ((and (pi-p t1) (pi-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
@@ -926,6 +1067,26 @@ reduced over and over."
         ((and (nat-lit-ext-p t1) (nat-lit-ext-p s1))
          (if (nat= (nat-lit-ext-val t1) (nat-lit-ext-val s1)) :true :false))
         (t nil)))
+
+(defun syntactic-codomain (term)
+  "Return a constant application's uninstantiated codomain, if its binders are visible."
+  (let* ((head (get-app-fn term)) (c (and (const-p head) (find-const (const-name head)))))
+    (when c
+      (let ((ty (cinfo-type c)))
+        (dotimes (i (get-app-num-args term) ty)
+          (unless (pi-p ty) (return nil))
+          (setf ty (binder-body ty)))))))
+
+(defun known-non-proof-p (e)
+  ;; A sort cannot be a proof. A term whose type lives in a provably
+  ;; positive universe cannot be a proof either. Substituting arguments or
+  ;; universe parameters preserves these syntactic witnesses.
+  (or (typep e '(or sort pi natlit strlit))
+      (let ((ty (if (fvar-p e) (fvar-type e) (syntactic-codomain e))))
+        (and ty
+             (or (sort-p ty)
+                 (let ((univ (syntactic-codomain ty)))
+                   (and (sort-p univ) (level-not-zero-p (sort-level univ)))))))))
 
 (defun is-def-eq-proof-irrel (t1 s1)
   (let ((tt (infer t1 t)))
@@ -965,46 +1126,193 @@ reduced over and over."
           ((eq h2 :abbrev) 1)
           (t 0))))
 
-(defun is-def-eq-args (t1 s1)
-  (loop (cond ((and (app-p t1) (app-p s1))
-               (unless (is-def-eq (app-arg t1) (app-arg s1)) (return nil))
-               (setf t1 (app-fn t1) s1 (app-fn s1)))
-              ((or (app-p t1) (app-p s1)) (return nil))
-              (t (return t)))))
-
 (defun is-def-eq-app (t1 s1)
-  (and (app-p t1) (app-p s1)
-       (= (get-app-num-args t1) (get-app-num-args s1))
-       (is-def-eq (get-app-fn t1) (get-app-fn s1))
-       (is-def-eq-args t1 s1)))
+  (when (and (app-p t1) (app-p s1))
+    (let ((n (get-app-num-args t1)) (f (get-app-fn t1)) (g (get-app-fn s1)))
+      (declare (fixnum n))
+      (when (and (= n (get-app-num-args s1)) (is-def-eq f g))
+        (let* ((c (and (const-p f) (const-p g) (eq (const-name f) (const-name g))
+                       (levels-equiv (const-levels f) (const-levels g)) (find-const (const-name f))))
+               (mask (if c (nonproof-argument-mask c n) -1)))
+          (declare (fixnum mask))
+          (loop for i of-type fixnum downfrom (1- n) to 0
+                always (or (not (logbitp i mask)) (is-def-eq (app-arg t1) (app-arg s1)))
+                do (setf t1 (app-fn t1) s1 (app-fn s1))))))))
 
-(defun lazy-delta-reduction-step (tn sn)
+(defun delta-spine (v)
+  (if (susp-p v) (values (susp-head v) (susp-stack v)) (get-app-args-list v)))
+
+(defun delta-argument-mask (definition n)
+  "Bit I is set if argument I may affect the application. A negative mask checks everything."
+  (declare (fixnum n))
+  (let ((body (cinfo-value definition)))
+    (if (or (not body) (> n 60)) -1
+        (or (stab-get *const-value-cache* body n)
+            (let ((used 0) (m 0) (fuel 512))
+              (declare (fixnum used m fuel))
+              (loop while (and (< m n) (lam-p body)) do (incf m) (setf body (binder-body body)))
+              (setf used (logandc2 (1- (ash 1 n)) (1- (ash 1 m))))
+              (labels ((visit (e d)
+                         (declare (fixnum d))
+                         (when (> (expr-bvr e) d)
+                           (when (minusp (decf fuel)) (return-from delta-argument-mask
+                                                        (stab-put *const-value-cache* (cinfo-value definition) n -1)))
+                           (typecase e
+                             (bvar (let ((i (- m 1 (- (bvar-idx e) d))))
+                                     (when (<= 0 i (1- m)) (setf used (logior used (ash 1 i))))))
+                             (app (visit (app-fn e) d) (visit (app-arg e) d))
+                             (binder (visit (binder-dom e) d) (visit (binder-body e) (1+ d)))
+                             (let-e (visit (let-e-type e) d) (visit (let-e-val e) d)
+                                    (visit (let-e-body e) (1+ d)))
+                             (proj (visit (proj-struct e) d))))))
+                (visit body 0))
+              (stab-put *const-value-cache* (cinfo-value definition) n used))))))
+
+(defun entries-agree (x y)
+  ;; Try congruence directly on two environments. Bound this optional walk
+  ;; so a shared DAG or an unproductive redex cannot monopolize conversion.
+  (let ((fuel 128))
+    (declare (fixnum fuel))
+    (labels ((head (x)
+               (let ((e (if (consp x) (car x) x))
+                     (env (and (consp x) (not (eq (cdr x) t)) (cdr x))) (args nil))
+                 (loop
+                   (when (minusp (decf fuel)) (return-from entries-agree nil))
+                   (typecase e
+                     (app (push (env-entry (app-arg e) env) args) (setf e (app-fn e)))
+                     (lam (if args (setf env (cons (pop args) env) e (binder-body e)) (return)))
+                     (let-e (setf env (cons (env-entry (let-e-val e) env) env) e (let-e-body e)))
+                     (bvar (let ((v (nth (bvar-idx e) env)))
+                             (unless v (return-from entries-agree nil))
+                             (setf e (if (consp v) (car v) v)
+                                   env (and (consp v) (not (eq (cdr v) t)) (cdr v)))))
+                     (t (return))))
+                 (values e env args)))
+             (same (x y)
+               (or (eq x y)
+                   (multiple-value-bind (e env xs) (head x)
+                     (multiple-value-bind (f ctx ys) (head y)
+                       (and (eq e f) (equal-closure-environments env ctx (expr-bvr e))
+                            (= (length xs) (length ys))
+                            (every #'same xs ys)))))))
+      (and (or (consp x) (consp y)) (same x y)))))
+
+(defun syntactic-proposition-p (e domains)
+  ;; In a telescope, a local's type may refer to earlier binders. We
+  ;; only recognize codomains which are literally Sort 0 after stripping Pis.
+  (loop while (pi-p e) do (push (binder-dom e) domains) (setf e (binder-body e)))
+  (let* ((f (get-app-fn e))
+         (ty (typecase f
+               (const (let ((c (find-const (const-name f)))) (and c (cinfo-type c))))
+               (bvar (nth (bvar-idx f) domains)))))
+    (dotimes (i (get-app-num-args e))
+      (unless (pi-p ty) (return-from syntactic-proposition-p nil))
+      (setf ty (binder-body ty)))
+    (and (sort-p ty) (level-zero-p (sort-level ty)))))
+
+(defun nonproof-argument-mask (definition n)
+  (declare (fixnum n))
+  (if (> n 60) -1
+      (let* ((ty (cinfo-type definition)) (key (- -1 n)))
+        (or (stab-get *const-value-cache* ty key)
+            (let ((proof-mask (1- (ash 1 n))) (domains nil) (p ty))
+              (declare (fixnum proof-mask))
+              (loop for i of-type fixnum below n while (pi-p p)
+                    do (when (syntactic-proposition-p (binder-dom p) domains)
+                         (setf proof-mask (logandc2 proof-mask (ash 1 i))))
+                       (push (binder-dom p) domains)
+                       (setf p (binder-body p)))
+              (stab-put *const-value-cache* ty key proof-mask))))))
+
+(defun relevant-arguments (definition n)
+  (let ((body (delta-argument-mask definition n))
+        (proofs (nonproof-argument-mask definition n)))
+    (declare (fixnum body proofs))
+    ;; Mixing masks could discard a parameter that a proof's domain depends on.
+    (if (or (minusp body) (< (logcount proofs) (logcount body))) proofs body)))
+
+(defun domain-congruence (p args end count actual)
+  (declare (simple-vector args) (fixnum end count))
+  (let* ((suspended (application-type-p actual))
+         (q (if suspended (application-type-body actual) actual))
+         (ys (and suspended (application-type-args actual))))
+    (when (and (app-p p) (app-p q))
+      (let ((f (get-app-fn p)) (g (get-app-fn q)) (n (get-app-num-args p)))
+        (when (and (const-p f) (eq f g) (= n (get-app-num-args q)))
+          (let* ((c (find-const (const-name f)))
+                 (mask (cond ((null c) -1) ((cinfo-has-value-p c) (relevant-arguments c n))
+                             (t (nonproof-argument-mask c n))))
+                 (*argument-probe-fuel* (min (or *argument-probe-fuel* 32) 32)))
+            (declare (fixnum mask))
+            (catch 'probe-exhausted
+              (loop for i fixnum downfrom (1- n) to 0
+                    for x = (app-arg p) for y = (app-arg q)
+                    unless (or (not (logbitp i mask))
+                               (and (eq x y) (not (has-loose-bvars-p x)))
+                               (is-def-eq (instantiate-rev x args count (the fixnum (- end count)))
+                                          (if suspended (instantiate-rev y ys) y)))
+                      return nil
+                    do (setf p (app-fn p) q (app-fn q))
+                    finally (return t)))))))))
+
+(defun same-delta-application (a b definition)
+  ;; Terms stopped on the same definition can be compared before rebuilding
+  ;; either application. Only open an argument closure when its turn arrives.
+  (multiple-value-bind (f xs) (delta-spine a)
+    (multiple-value-bind (g ys) (delta-spine b)
+      (and (levels-equiv (const-levels f) (const-levels g))
+           (= (length xs) (length ys))
+           (flet ((check ()
+                    (loop with mask of-type fixnum = (if (cinfo-has-value-p definition)
+                                                         (relevant-arguments definition (length xs))
+                                                         (nonproof-argument-mask definition (length xs)))
+                          for x in xs for y in ys for i of-type fixnum from 0
+                          always (or (eq x y) (not (logbitp i mask)) (entries-agree x y)
+                                     (is-def-eq (entry-value x) (entry-value y))))))
+             ;; Nested trials share the outer budget. Exhaustion resumes delta reduction.
+             (if *argument-probe-fuel* (check)
+                 (let ((*argument-probe-fuel* (if (integerp (cinfo-hints definition)) 64 16)))
+                   (catch 'probe-exhausted (check)))))))))
+
+(defun remember-delta-head (past n right expr decl)
+  (declare (simple-vector past) (fixnum n))
+  (when (and (< n 4) (integerp (cinfo-hints decl)) (or (susp-p expr) (app-p expr)))
+    (setf (svref past n) expr (svref past (+ n 4)) decl (svref past (+ n 8)) right)
+    (incf n))
+  n)
+
+(defun lazy-delta-reduction-step (tn sn past n)
   "Return (values result tn sn) where result is :true/:false/nil(continue)/:unknown.
 TN and SN are terms or SUSPs."
+  (declare (simple-vector past) (fixnum n))
   (let ((dt (get-delta-info tn)) (ds (get-delta-info sn)))
-    (cond ((and (null dt) (null ds)) (return-from lazy-delta-reduction-step (values :unknown tn sn)))
+    (dotimes (i n)
+      (let ((right (svref past (+ i 8))))
+        (when (and (eq (if right dt ds) (svref past (+ i 4)))
+                   (same-delta-application (if right tn sn) (svref past i) (svref past (+ i 4))))
+          (return-from lazy-delta-reduction-step (values :true tn sn n)))))
+    (cond ((and (null dt) (null ds))
+           (when (or (susp-p tn) (susp-p sn))
+             (let ((f (if (susp-p tn) (susp-head tn) (get-app-fn tn)))
+                   (g (if (susp-p sn) (susp-head sn) (get-app-fn sn))))
+               (when (and (const-p f) (const-p g) (eq (const-name f) (const-name g))
+                          (same-delta-application tn sn (get-const (const-name f))))
+                 (return-from lazy-delta-reduction-step (values :true tn sn)))))
+           (return-from lazy-delta-reduction-step (values :unknown (force tn) (force sn))))
           ((and dt (null ds)) (setf tn (unfold-lazy tn)))
           ((and (null dt) ds) (setf sn (unfold-lazy sn)))
           (t (let ((c (hint-compare dt ds)))
-               (cond ((< c 0) (setf tn (unfold-lazy tn)))
-                     ((> c 0) (setf sn (unfold-lazy sn)))
+               (cond ((< c 0) (setf n (remember-delta-head past n nil tn dt) tn (unfold-lazy tn)))
+                     ((> c 0) (setf n (remember-delta-head past n t sn ds) sn (unfold-lazy sn)))
                      (t
-                      (when (and (eq dt ds) (integerp (cinfo-hints dt))
-                                 (or (susp-p tn) (app-p tn)) (or (susp-p sn) (app-p sn)))
-                        (let ((ft (force tn)) (fs (force sn)))
-                          (when (and (app-p ft) (app-p fs))
-                            (unless (stab-get *fail-cache* ft fs)
-                              (if (and (levels-equiv (const-levels (get-app-fn ft))
-                                                     (const-levels (get-app-fn fs)))
-                                       (= (get-app-num-args ft) (get-app-num-args fs))
-                                       (is-def-eq-args ft fs))
-                                  (return-from lazy-delta-reduction-step (values :true ft fs))
-                                  (stab-put *fail-cache* ft fs t))))))
+                      (when (and (eq dt ds)
+                                 (same-delta-application tn sn dt))
+                        (return-from lazy-delta-reduction-step (values :true tn sn)))
                       (setf tn (unfold-lazy tn))
                       (setf sn (unfold-lazy sn)))))))
     (if (or (susp-p tn) (susp-p sn))
-        (values nil tn sn)
-        (values (quick-is-def-eq tn sn) tn sn))))
+        (values nil tn sn n)
+        (values (quick-is-def-eq tn sn) tn sn n))))
 
 (defun nat-term-p (x)
   "May offsets or literal arithmetic apply to X, a term or a SUSP?"
@@ -1017,22 +1325,25 @@ TN and SN are terms or SUSPs."
                      (name-nat-op (const-name f))))))))
 
 (defun lazy-delta-reduction (tn sn)
-  (loop
-    ;; Literal arithmetic and offsets apply only to Nat terms, never to a
-    ;; suspended application of another definition.
-    (when (and (or (susp-p tn) (susp-p sn)) (or (nat-term-p tn) (nat-term-p sn)))
-      (setf tn (force tn) sn (force sn)))
-    (unless (or (susp-p tn) (susp-p sn))
-      (let ((r (is-def-eq-offset tn sn)))
-        (when r (return (values r tn sn))))
-      (when (and (not (has-free-fvar-p tn)) (not (has-free-fvar-p sn)))
-        (let ((tv (reduce-nat tn)))
-          (when tv (return (values (if (is-def-eq-core tv sn) :true :false) tn sn))))
-        (let ((sv (reduce-nat sn)))
-          (when sv (return (values (if (is-def-eq-core tn sv) :true :false) tn sn))))))
-    (multiple-value-bind (r tn2 sn2) (lazy-delta-reduction-step tn sn)
-      (setf tn tn2 sn sn2)
-      (when r (return (values r tn sn))))))
+  (let ((past (make-array 12)) (n 0))
+    (declare (dynamic-extent past) (fixnum n))
+    (loop
+      ;; Literal arithmetic and offsets apply only to Nat terms, never to a
+      ;; suspended application of another definition.
+      (when (and (or (susp-p tn) (susp-p sn)) (or (nat-term-p tn) (nat-term-p sn)))
+        (setf tn (force tn) sn (force sn)))
+      (unless (or (susp-p tn) (susp-p sn))
+        (let ((r (is-def-eq-offset tn sn)))
+          (when r (return (values r tn sn))))
+        (when (and (not (has-free-fvar-p tn)) (not (has-free-fvar-p sn)))
+          (let ((tv (reduce-nat tn)))
+            (when tv (return (values (if (is-def-eq-core tv sn) :true :false) tn sn))))
+          (let ((sv (reduce-nat sn)))
+            (when sv (return (values (if (is-def-eq-core tn sv) :true :false) tn sn))))))
+      (multiple-value-bind (r tn2 sn2 used) (lazy-delta-reduction-step tn sn past n)
+        (setf tn tn2 sn sn2)
+        (when r (return (values r tn sn)))
+        (setf n used)))))
 
 (defun try-eta-expansion-core (t1 s1)
   (and (lam-p t1) (not (lam-p s1))
@@ -1074,17 +1385,23 @@ TN and SN are terms or SUSPs."
          (levels-equiv (const-levels f) (const-levels g)))))
 
 (defun is-def-eq-core (t1 s1)
+  (when (and *argument-probe-fuel* (minusp (decf (the fixnum *argument-probe-fuel*))))
+    (throw 'probe-exhausted nil))
+  (when (and *worker-arena* (zerop (logand (incf *arena-poll*) 1023))
+             (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used *worker-arena*)) (ash 1 29)))
+    (throw 'retry-on-heap t))
   (let ((r (quick-is-def-eq t1 s1)))
     (when r (return-from is-def-eq-core (eq r :true))))
   (when (and (not (has-fvar-p t1)) (is-const-of s1 *n-bool-true*))
     (when (is-const-of (whnf t1) *n-bool-true*) (return-from is-def-eq-core t)))
-  (let ((r (is-def-eq-proof-irrel t1 s1)))
-    (when r (return-from is-def-eq-core (eq r :true))))
   (when (and (app-p t1) (app-p s1) (same-head-delta-p t1 s1))
     (unless (stab-get *fail-cache* t1 s1)
-      (if (is-def-eq-args t1 s1)
+      (if (same-delta-application t1 s1 (get-const (const-name (get-app-fn t1))))
           (return-from is-def-eq-core t)
           (stab-put *fail-cache* t1 s1 t))))
+  (unless (known-non-proof-p t1)
+    (let ((r (is-def-eq-proof-irrel t1 s1)))
+      (when r (return-from is-def-eq-core (eq r :true)))))
   (let ((tn (whnf-core t1))
         (sn (whnf-core s1)))
     (when (or (not (eq tn t1)) (not (eq sn s1)))

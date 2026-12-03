@@ -74,7 +74,7 @@
           do (let ((ty (itype-type it)) (i 0) (nidx 0))
                (declare (fixnum i nidx))
                (ensure-sort (infer ty nil))
-               (loop while (pi-p ty)
+               (loop while (pi-p (setf ty (whnf ty)))
                      do (if (< i nparams)
                             (if first
                                 (let ((p (mk-fvar (binder-dom ty) nil (binder-bname ty))))
@@ -84,7 +84,8 @@
                                   (unless (is-def-eq (binder-dom ty) (fvar-type p))
                                     (kfail "parameters of all inductive datatypes must match"))
                                   (setf ty (instantiate1 (binder-body ty) p))))
-                            (progn (setf ty (binder-body ty)) (incf nidx)))
+                            (progn (setf ty (instantiate1 (binder-body ty) (mk-fvar (binder-dom ty) nil (binder-bname ty))))
+                                   (incf nidx)))
                         (incf i))
                (when first (setf (ist-params st) (coerce params 'simple-vector)))
                (unless (= i nparams)
@@ -240,7 +241,7 @@
           for d of-type fixnum from 0
           do (let ((ty (itype-type it)) (i 0) (indices '()))
                (declare (fixnum i))
-               (loop while (pi-p ty)
+               (loop while (pi-p (setf ty (whnf ty)))
                      do (if (< i (ist-nparams st))
                             (setf ty (instantiate1 (binder-body ty) (svref (ist-params st) i)))
                             (let ((x (mk-fvar (binder-dom ty) nil (binder-bname ty))))
