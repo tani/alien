@@ -53,7 +53,7 @@ profile-std: build
 perf-nano-lean:
 	@mkdir -p $(OUT)
 	perf record -F 999 -g -e cycles:u -o $(OUT)/nano-lean-std.perf.data -- \
-	  /usr/bin/time -v -o $(OUT)/nano-lean-std.time.txt $(NANO_LEAN) -j 1 $(STD)
+	  /usr/bin/time -v -o $(OUT)/nano-lean-std.time.txt $(NANO_LEAN) --no-cache -j 1 $(STD)
 	perf report -i $(OUT)/nano-lean-std.perf.data --stdio --no-children \
 	  --sort dso,symbol --percent-limit 0.5 > $(OUT)/nano-lean-std.perf-report.txt
 
