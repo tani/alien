@@ -158,14 +158,33 @@ declarations that take longer than this many seconds.")
   (let* ((n (length work))
          (results (make-array n :initial-element nil))
          (next (list 0)))
-    (flet ((worker ()
-             (call-with-worker-state
-              (lambda ()
-                (loop (let ((k (sb-ext:atomic-incf (car next))))
-                        (when (>= k n) (return))
-                        (destructuring-bind (pos . c) (svref work k)
-                          (setf (svref results k)
-                                (let ((*visible-limit* pos)) (check-decl-result c))))))))))
+    ;; Rebuild every worker-owned table before rewinding its arena. The
+    ;; results vector lives on the heap, so copy diagnostic strings there.
+    ;; Small inputs avoid arena setup. SBCL builds without system TLABs
+    ;; return a placeholder from NEW-ARENA and use the normal heap path.
+    (labels ((batch (arena)
+               (call-with-worker-state
+                (lambda ()
+                  (loop for step of-type fixnum from 0
+                        for k of-type fixnum = (sb-ext:atomic-incf (car next))
+                        do (when (>= k n) (return t))
+                           (destructuring-bind (pos . c) (svref work k)
+                             (let* ((*visible-limit* pos) (msg (check-decl-result c)))
+                               (when msg
+                                 (setf (svref results k)
+                                       (sb-vm:in-same-arena (results "worker diagnostic")
+                                         (copy-seq msg))))))
+                           (when (and arena (zerop (logand step 7))
+                                      (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) (ash 1 27)))
+                             (return nil))))))
+             (worker ()
+               (let ((arena (and (> n 8192) (sb-vm:new-arena (* 160 1024 1024) (ash 1 26) 256))))
+                 (if (typep arena 'sb-vm:arena)
+                     (unwind-protect
+                          (loop until (sb-vm:with-arena (arena) (batch arena))
+                                do (sb-vm:rewind-arena arena))
+                       (sb-vm:destroy-arena arena))
+                     (batch nil)))))
       (let ((threads (loop repeat (min jobs n)
                            collect (sb-thread:make-thread #'worker :name "klean worker"))))
         (mapc #'sb-thread:join-thread threads)))

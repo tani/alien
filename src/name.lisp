@@ -81,13 +81,14 @@
 (defun name-to-string (n)
   (or (name-string n)
       (setf (name-string n)
-            (if (eq n *anonymous*)
-                "[anonymous]"
-                (let ((parts '()))
-                  (loop for x = n then (name-prefix x)
-                        until (eq x *anonymous*)
-                        do (push (name-part x) parts))
-                  (format nil "~{~A~^.~}" parts))))))
+            (sb-vm:in-same-arena (n "cached name")
+              (if (eq n *anonymous*)
+                  "[anonymous]"
+                  (let ((parts '()))
+                    (loop for x = n then (name-prefix x)
+                          until (eq x *anonymous*)
+                          do (push (name-part x) parts))
+                    (format nil "~{~A~^.~}" parts)))))))
 
 (defmethod print-object ((n name) s)
   (if *print-readably* (call-next-method) (format s "`~A" (name-to-string n))))
