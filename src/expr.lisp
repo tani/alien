@@ -765,7 +765,7 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
                      (if (not (has-lparam-p e))
                          e
                          (if cache
-                             (let ((i (* 4 (logand 32767 (logxor (expr-hash e) seed)))))
+                             (let ((i (* 4 (logand 8191 (logxor (expr-hash e) seed)))))
                                (if (and (eq (svref cache i) e) (eq (svref cache (+ i 1)) tag))
                                    (svref cache (+ i 2))
                                    (let ((r (compute e)))
