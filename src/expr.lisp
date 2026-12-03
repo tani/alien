@@ -140,11 +140,16 @@
         (setf (htab-log tab) log)))
     (setf (htab-vec tab) new (htab-hashes tab) newh)))
 
+(defvar *recent-applications* nil)
+(declaim (type (or null simple-vector) *recent-applications*))
+
 (defun reset-temp-tab ()
   "Empty the scratch table: clear the logged slots, or shrink the table
 after an unusually large declaration."
   (let* ((tab *temp-tab*) (n (htab-count tab)) (size (length (htab-vec tab))))
     (declare (type (unsigned-byte 40) n) (fixnum size))
+    (when (and *recent-applications* (plusp n))
+      (fill *recent-applications* nil))
     (cond ((= n 0))
           ((and (> size 65536) (< (* 64 n) size))
            (setf *temp-tab* (make-htab (max 4096 (ash 1 (integer-length (* 4 n)))) t)))
@@ -297,10 +302,17 @@ key caches that outlive a declaration."
 
 (defun mk-app (f a)
   (declare (type expr f a))
-  (hashcons (app-hash (expr-hash f) (expr-hash a)) app (x)
-            (and (eq (app-fn x) f) (eq (app-arg x) a))
-            (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
-            (logior (expr-flags f) (expr-flags a))))
+  (let ((hash (app-hash (expr-hash f) (expr-hash a))))
+    (flet ((intern-app ()
+             (hashcons hash app (x)
+                       (and (eq (app-fn x) f) (eq (app-arg x) a))
+                       (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
+                       (logior (expr-flags f) (expr-flags a)))))
+      (if (or *intern-perm* (null *recent-applications*))
+          (intern-app)
+          (let* ((tab *recent-applications*) (i (logand hash 16383)) (app (svref tab i)))
+            (if (and app (eq (app-fn app) f) (eq (app-arg app) a)) app
+                (setf (svref tab i) (intern-app))))))))
 
 (defun mk-lam (dom body &optional bname (bi :default))
   (declare (type expr dom body))
