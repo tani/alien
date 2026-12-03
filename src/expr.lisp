@@ -130,20 +130,6 @@
         (setf (htab-log tab) log)))
     (setf (htab-vec tab) new (htab-hashes tab) newh)))
 
-(defun htab-insert (tab x)
-  (declare (optimize (speed 3) (safety 0)))
-  (when (> (htab-count tab) (ash (length (htab-vec tab)) -1)) (htab-grow tab))
-  (let* ((vec (htab-vec tab)) (hs (htab-hashes tab)) (mask (1- (length vec)))
-         (h (expr-hash x))
-         (i (logand h mask)))
-    (declare (fixnum i mask h) (hvec hs))
-    (loop while (svref vec i) do (setf i (logand (1+ i) mask)))
-    (setf (svref vec i) x (aref hs i) h)
-    (let ((log (htab-log tab)))
-      (when log (setf (aref log (htab-count tab)) i)))
-    (incf (htab-count tab))
-    x))
-
 (defun reset-temp-tab ()
   "Empty the scratch table: clear the logged slots, or shrink the table
 after an unusually large declaration."
@@ -177,25 +163,51 @@ after an unusually large declaration."
 
 (defmacro truly-the (type x) `(sb-ext:truly-the ,type ,x))
 
+(defmacro probe-or-insert-tab (tab h (x) test make)
+  "Search TAB for an entry with hash H satisfying TEST (with X bound); when
+there is none, put MAKE's value in the empty slot the search ended at."
+  (let ((tb (gensym)) (vec (gensym)) (hs (gensym)) (mask (gensym)) (i (gensym)) (eh (gensym)) (new (gensym)))
+    `(let ((,tb ,tab))
+       (when (> (htab-count ,tb) (ash (length (htab-vec ,tb)) -1)) (htab-grow ,tb))
+       (let* ((,vec (htab-vec ,tb)) (,hs (htab-hashes ,tb))
+              (,mask (1- (length ,vec))) (,i (logand ,h ,mask)))
+         (declare (fixnum ,i ,mask) (simple-vector ,vec) (hvec ,hs)
+                  (optimize (speed 3) (safety 0)))
+         (loop (let ((,eh (aref ,hs ,i)))
+                 (declare (fixnum ,eh))
+                 (cond ((= ,eh -1)
+                        (let ((,new ,make))
+                          (setf (svref ,vec ,i) ,new (aref ,hs ,i) ,h)
+                          (let ((log (htab-log ,tb)))
+                            (when log (setf (aref log (htab-count ,tb)) ,i)))
+                          (incf (htab-count ,tb))
+                          (return ,new)))
+                       ((= ,eh ,h)
+                        (let ((,x (svref ,vec ,i)))
+                          (when ,test (return ,x))))))
+               (setf ,i (logand (1+ ,i) ,mask)))))))
+
 (defmacro hashcons (hashform type (x) test make &optional (child-flags 0))
   "MAKE is evaluated with X bound to the hash and FL bound to the node flags
 (child flags, plus +temp+ when the node goes to the scratch table)."
   (let ((h (gensym)) (cf (gensym)))
     `(let ((,h (logand ,hashform #xFFFFFFFF)) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
-       ;; A node with a scratch-table child can only be in the scratch table.
-       ;; Otherwise the permanent table is searched first, so that a node
-       ;; built in the scratch table before its permanent twin existed is
-       ;; not returned in its place.
-       (or (and (not (logtest ,cf +temp+))
-                (probe-tab *perm-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
-           (and (not *intern-perm*)
-                (probe-tab *temp-tab* ,h (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test))))
-           (htab-insert (if *intern-perm* *perm-tab* *temp-tab*)
-                        (let ((,x ,h) (fl (if *intern-perm* ,cf (logior ,cf +temp+))))
-                          (declare (ignorable ,x) (type fixnum fl)
-                                   (inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
-                          ,make))))))
+       (flet ((test (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test)))
+              (make (fl) (declare (type fixnum fl))
+                (let ((,x ,h))
+                  (declare (ignorable ,x) (inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
+                  ,make)))
+         (declare (inline test make))
+         (if *intern-perm*
+             (probe-or-insert-tab *perm-tab* ,h (,x) (test ,x) (make ,cf))
+             ;; A node with a scratch-table child can only be in the scratch
+             ;; table.  Otherwise the permanent table is searched first, so
+             ;; that a node built in the scratch table before its permanent
+             ;; twin existed is not returned in its place.
+             (or (and (not (logtest ,cf +temp+))
+                      (probe-tab *perm-tab* ,h (,x) (test ,x)))
+                 (probe-or-insert-tab *temp-tab* ,h (,x) (test ,x) (make (logior ,cf +temp+)))))))))
 
 (defun lower-bvr (n) (if (> n 0) (1- n) 0))
 
@@ -301,6 +313,32 @@ key caches that outlive a declaration."
                              (logior +has-fvar+ +temp+)
                              (logior +has-fvar+ +has-free-fvar+ +temp+)))
               id type value bname)))
+
+(defvar *fvar-depth* 0
+  "Number of canonical free variables in scope.  Every function that opens
+binders with MK-LOCAL rebinds it, so variables in scope at the same time
+have different depths.")
+(declaim (fixnum *fvar-depth*) (sb-ext:always-bound *fvar-depth*))
+
+(defun mk-local (type &optional value bname)
+  "The free variable for the next opened binder, of type TYPE (and VALUE for
+a let).  It is identified by its depth, type and value, so opening the same
+binder again, in this declaration or a later one, gives the same variable
+and the terms built under it are shared and cached.  Two variables in scope
+at the same time differ in depth.  When TYPE and VALUE are permanent nodes,
+so is the variable."
+  (declare (type expr type))
+  (let* ((d *fvar-depth*)
+         (cf (logior +has-fvar+
+                     (logand (expr-flags type) (logior +has-lparam+ +temp+))
+                     (if value (expr-flags value) +has-free-fvar+)))
+         (*intern-perm* (not (logtest cf +temp+))))
+    (declare (fixnum d cf))
+    (setf *fvar-depth* (1+ d))
+    (hashcons (mix (mix (mix 27 d) (expr-hash type)) (if value (expr-hash value) 1)) fvar (x)
+              (and (= (fvar-id x) d) (eq (fvar-type x) type) (eq (fvar-value x) value))
+              (%mk-fvar (pack-info x 0 fl) d type value bname)
+              cf)))
 
 (defvar *prop* nil)
 (defvar *type0* nil)
@@ -451,7 +489,7 @@ key caches that outlive a declaration."
 
 (defmacro with-memo ((lookup store) &body body)
   "Provide (LOOKUP node off) and (STORE node off result) local functions.
-Memoisation starts once the traversal has visited 32 nodes."
+Memoisation starts once the traversal has visited 128 nodes."
   (let ((m (gensym)) (cnt (gensym)))
     `(let* ((*memo-depth* (1+ *memo-depth*))
             (,m nil) (,cnt 0))
@@ -459,7 +497,7 @@ Memoisation starts once the traversal has visited 32 nodes."
        (flet ((,lookup (node off)
                 (if ,m
                     (locally (declare (inline stab-get)) (stab-get ,m node off))
-                    (progn (when (> (incf ,cnt) 32) (setf ,m (memo-acquire *memo-depth*)))
+                    (progn (when (> (incf ,cnt) 128) (setf ,m (memo-acquire *memo-depth*)))
                            nil)))
               (,store (node off r)
                 (if ,m (stab-put ,m node off r) r)))

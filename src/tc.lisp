@@ -46,7 +46,8 @@
                            *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
 
 (defun promote (e)
-  "A permanent copy of E, which must not contain free variables."
+  "A permanent copy of E, or NIL when E contains a free variable that is not
+permanent."
   (if (perm-p e)
       e
       (let ((*intern-perm* t))
@@ -57,6 +58,7 @@
                          (or (lookup e 0)
                              (store e 0
                                     (etypecase e
+                                      (fvar (return-from promote nil))
                                       (app (mk-app (go1 (app-fn e)) (go1 (app-arg e))))
                                       (lam (mk-lam (go1 (binder-dom e)) (go1 (binder-body e))
                                                    (binder-bname e) (binder-bi e)))
@@ -73,11 +75,9 @@
 
 (defmacro keep-perm (tab key key2 form)
   "Return FORM's value, recording a permanent copy in TAB under KEY/KEY2."
-  (let ((r (gensym)))
-    `(let ((,r ,form))
-       (if (has-fvar-p ,r)
-           ,r
-           (stab-put ,tab ,key ,key2 (promote ,r))))))
+  (let ((r (gensym)) (p (gensym)))
+    `(let* ((,r ,form) (,p (promote ,r)))
+       (if ,p (stab-put ,tab ,key ,key2 ,p) ,r))))
 
 (defmacro cached ((tab key &optional key2) &body body)
   "Return the cached value of KEY (and KEY2) in TAB, computing it with BODY."
@@ -85,6 +85,23 @@
     `(let ((,k ,key) (,k2 ,key2))
        (or (stab-get ,tab ,k ,k2)
            (stab-put ,tab ,k ,k2 (progn ,@body))))))
+
+(defstruct (susp (:constructor make-susp (head stack thunk)))
+  "A machine state stopped at HEAD (a definition or a constructor) applied
+to the entries on STACK, not yet materialised; THUNK materialises it.  Lazy
+delta reduction unfolds such states further, and iota and projection steps
+take constructor fields from them, without building the intermediate
+terms."
+  (head nil :type const)
+  (stack nil :type list)
+  (thunk nil :type function)
+  (term nil))
+
+(defun force (x)
+  "The term for X, a term or a SUSP."
+  (if (susp-p x)
+      (or (susp-term x) (setf (susp-term x) (funcall (susp-thunk x))))
+      x))
 
 ;;; ------------------------------------------------------------------
 ;;; Constants
@@ -248,7 +265,8 @@ inferred type nor instantiates it again."
               r)))))
 
 (defun check-lambda-has-type (e expected)
-  (let ((p (if (pi-p expected) expected (whnf expected))))
+  (let ((p (if (pi-p expected) expected (whnf expected)))
+        (*fvar-depth* *fvar-depth*))
     (if (not (pi-p p))
         (is-def-eq (infer e nil) expected)
         (let* ((vec (make-array (min (binder-telescope-length e #'lam-p)
@@ -260,7 +278,7 @@ inferred type nor instantiates it again."
                          (dp (instantiate-rev (binder-dom p) vec n)))
                      (ensure-sort (infer dl nil))
                      (unless (is-def-eq dl dp) (return-from check-lambda-has-type nil))
-                     (setf (svref vec n) (mk-fvar dp nil (binder-bname e)))
+                     (setf (svref vec n) (mk-local dp nil (binder-bname e)))
                      (incf n)
                      (setf e (binder-body e) p (binder-body p))))
           (check-has-type (instantiate-rev e vec n) (instantiate-rev p vec n))))))
@@ -282,32 +300,35 @@ inferred type nor instantiates it again."
       (instantiate-rev fty args (- n j) j))))
 
 (defun infer-lambda (e infer-only)
-  (let* ((vec (make-array (binder-telescope-length e #'lam-p))) (n 0))
+  (let* ((vec (make-array (binder-telescope-length e #'lam-p))) (n 0)
+         (*fvar-depth* *fvar-depth*))
     (declare (fixnum n))
     (loop while (lam-p e)
           do (let ((d (instantiate-rev (binder-dom e) vec n)))
                (unless infer-only (ensure-sort (infer d nil)))
-               (setf (svref vec n) (mk-fvar d nil (binder-bname e)))
+               (setf (svref vec n) (mk-local d nil (binder-bname e)))
                (incf n)
                (setf e (binder-body e))))
     (mk-binding-fvars nil vec (infer (instantiate-rev e vec n) infer-only))))
 
 (defun infer-pi (e infer-only)
   "Return the universe level of pi type E."
-  (let* ((vec (make-array (binder-telescope-length e #'pi-p))) (n 0) (us '()))
+  (let* ((vec (make-array (binder-telescope-length e #'pi-p))) (n 0) (us '())
+         (*fvar-depth* *fvar-depth*))
     (declare (fixnum n))
     (loop while (pi-p e)
           do (let* ((d (instantiate-rev (binder-dom e) vec n))
                     (s (ensure-sort (infer d infer-only))))
                (push (sort-level s) us)
-               (setf (svref vec n) (mk-fvar d nil (binder-bname e)))
+               (setf (svref vec n) (mk-local d nil (binder-bname e)))
                (incf n)
                (setf e (binder-body e))))
     (let ((r (sort-level (ensure-sort (infer (instantiate-rev e vec n) infer-only)))))
       (dolist (u us r) (setf r (mk-imax u r))))))
 
 (defun infer-let (e infer-only)
-  (let* ((vec (make-array (binder-telescope-length e #'let-e-p))) (n 0))
+  (let* ((vec (make-array (binder-telescope-length e #'let-e-p))) (n 0)
+         (*fvar-depth* *fvar-depth*))
     (declare (fixnum n))
     (loop while (let-e-p e)
           do (let* ((ty (instantiate-rev (let-e-type e) vec n))
@@ -317,7 +338,7 @@ inferred type nor instantiates it again."
                  (let ((vty (infer val nil)))
                    (unless (is-def-eq vty ty)
                      (kfail "let value type mismatch"))))
-               (setf (svref vec n) (mk-fvar ty val (let-e-bname e)))
+               (setf (svref vec n) (mk-local ty val (let-e-bname e)))
                (incf n)
                (setf e (let-e-body e))))
     (let ((r (infer (instantiate-rev e vec n) infer-only)))
@@ -401,31 +422,35 @@ inferred type nor instantiates it again."
       (run-head e nil nil cheap-rec cheap-proj)))
 
 (defun reduce-proj (e cheap-rec cheap-proj)
-  (let ((c (if cheap-proj
-               (whnf-core (proj-struct e) cheap-rec cheap-proj)
-               (whnf (proj-struct e)))))
-    (when (strlit-p c)
-      (setf c (let ((x (string-lit-to-constructor c)))
-                (if cheap-proj (whnf-core x cheap-rec cheap-proj) (whnf x)))))
-    (let ((mk (get-app-fn c)))
-      (when (const-p mk)
-        (let ((ci (find-const (const-name mk))))
-          (when (and ci (eq (cinfo-kind ci) :ctor))
-            (let ((nargs (get-app-num-args c))
-                  (k (+ (cinfo-nparams ci) (proj-idx e))))
-              (when (< k nargs)
-                (let ((x c))
-                  (dotimes (i (- nargs k 1)) (setf x (app-fn x)))
-                  (app-arg x))))))))))
+  (if cheap-proj
+      (let ((c (whnf-core (proj-struct e) cheap-rec cheap-proj)))
+        (when (strlit-p c)
+          (setf c (whnf-core (string-lit-to-constructor c) cheap-rec cheap-proj)))
+        (ctor-field c (proj-idx e)))
+      (reduce-proj-entry (proj-struct e) (proj-idx e))))
 
-(defun reduce-recursor (e cheap-rec cheap-proj)
-  (let ((f (get-app-fn e)))
-    (when (const-p f)
-      (let ((c (find-const (const-name f))))
-        (when c
-          (case (cinfo-kind c)
-            (:rec (inductive-reduce-rec e c cheap-rec cheap-proj))
-            (:quot (quot-reduce e c))))))))
+(defun reduce-proj-entry (x idx)
+  "Field IDX of the structure X (a term or machine entry) once it reduces
+to a constructor application, or NIL.  Only that field is materialised."
+  (let ((c (whnf-lazy x)))
+    (when (strlit-p c) (setf c (whnf (string-lit-to-constructor c))))
+    (ctor-field c idx)))
+
+(defun ctor-field (c idx)
+  "Field IDX of C, a term or a SUSP, when it is a constructor application."
+  (let ((mk (if (susp-p c) (susp-head c) (get-app-fn c))))
+    (when (const-p mk)
+      (let ((ci (find-const (const-name mk))))
+        (when (and ci (eq (cinfo-kind ci) :ctor))
+          (let ((k (+ (cinfo-nparams ci) idx)))
+            (if (susp-p c)
+                (let ((cell (nthcdr k (susp-stack c))))
+                  (and cell (entry-value (car cell))))
+                (let ((nargs (get-app-num-args c)))
+                  (when (< k nargs)
+                    (let ((x c))
+                      (dotimes (i (- nargs k 1)) (setf x (app-fn x)))
+                      (app-arg x)))))))))))
 
 (defun quot-reduce (e c)
   (let* ((kind (cinfo-quot-kind c))
@@ -480,34 +505,41 @@ inferred type nor instantiates it again."
                 e
                 (expand-eta-struct e-type e))))))
 
-(defun inductive-reduce-rec (e rec cheap-rec cheap-proj)
-  (multiple-value-bind (f args) (get-app-args e)
-    (let ((major-idx (+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)
-                        (cinfo-nindices rec))))
-      (when (< major-idx (length args))
-        (let ((major (svref args major-idx)))
-          (when (cinfo-k rec) (setf major (to-cnstr-when-k major rec)))
-          (setf major (if cheap-rec (whnf-core major cheap-rec cheap-proj) (whnf major)))
-          (cond ((natlit-p major) (setf major (nat-lit-to-constructor major)))
-                ((strlit-p major)
-                 (setf major (let ((x (string-lit-to-constructor major)))
-                               (if cheap-rec (whnf-core x cheap-rec cheap-proj) (whnf x)))))
-                ((not (constructor-app-p major))
-                 (setf major (to-cnstr-when-structure (first (cinfo-all rec)) major))))
-          (let* ((mf (get-app-fn major))
-                 (rule (and (const-p mf)
-                            (find (const-name mf) (cinfo-rules rec) :key #'rec-rule-ctor :test #'eq))))
+(defun rec-rule-step (f rec args cheap-rec cheap-proj)
+  "Iota step for recursor F (whose info is REC) applied to ARGS, a list of
+terms or machine entries.  Return the rule's right-hand side, to be applied
+to the parameters, motives and minor premises, then to the returned list of
+constructor fields (machine entries), then to the arguments after the major
+premise; or NIL when no rule applies.  The major premise is reduced without
+materialising its constructor arguments."
+  (let ((major-idx (+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)
+                      (cinfo-nindices rec))))
+    (let ((cell (nthcdr major-idx args)))
+      (when cell
+        (let ((major (car cell)) (mf nil) (margs nil))
+          (when (cinfo-k rec) (setf major (to-cnstr-when-k (entry-value major) rec)))
+          (setf major (if cheap-rec
+                          (whnf-core (entry-value major) cheap-rec cheap-proj)
+                          (whnf-lazy major)))
+          (if (susp-p major)
+              (setf mf (susp-head major) margs (susp-stack major))
+              (progn
+                (cond ((natlit-p major) (setf major (nat-lit-to-constructor major)))
+                      ((strlit-p major)
+                       (setf major (let ((x (string-lit-to-constructor major)))
+                                     (if cheap-rec (whnf-core x cheap-rec cheap-proj) (whnf x)))))
+                      ((not (constructor-app-p major))
+                       (setf major (to-cnstr-when-structure (first (cinfo-all rec)) major))))
+                (multiple-value-bind (hd as) (get-app-args major)
+                  (setf mf hd margs (coerce as 'list)))))
+          (let ((rule (and (const-p mf)
+                           (find (const-name mf) (cinfo-rules rec) :key #'rec-rule-ctor :test #'eq))))
             (when rule
-              (multiple-value-bind (mf2 margs) (get-app-args major)
-                (declare (ignore mf2))
-                (let ((nfields (rec-rule-nfields rule)))
-                  (when (and (<= nfields (length margs))
-                             (= (length (const-levels f)) (length (cinfo-lparams rec))))
-                    (let* ((rhs (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f)))
-                           (rhs (mk-app-vec rhs args 0 (+ (cinfo-nparams rec) (cinfo-nmotives rec)
-                                                         (cinfo-nminors rec))))
-                           (rhs (mk-app-vec rhs margs (- (length margs) nfields) (length margs))))
-                      (mk-app-vec rhs args (1+ major-idx) (length args)))))))))))))
+              (let ((nfields (rec-rule-nfields rule)) (nargs (length margs)))
+                (when (and (<= nfields nargs)
+                           (= (length (const-levels f)) (length (cinfo-lparams rec))))
+                  (values (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f))
+                          (copy-list (nthcdr (- nargs nfields) margs))))))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Lazy head reduction
@@ -517,9 +549,13 @@ inferred type nor instantiates it again."
 ;;; arguments.  Beta and zeta steps push the argument (a closure) onto the
 ;;; environment instead of substituting it into the whole body, so the parts
 ;;; of a body that the head never reaches (unused match arms, discarded
-;;; arguments) are never copied.  When no head step applies, the residual
-;;; term and the remaining arguments are materialised; the result is the
-;;; same term the substituting reduction builds.
+;;; arguments) are never copied.  Iota steps materialise only the major
+;;; premise and push the constructor fields as entries.  When no head step
+;;; applies, the residual term and the remaining arguments are materialised;
+;;; the result is the same term the substituting reduction builds.  Lazy
+;;; delta reduction and the WHNF of a major premise or projected structure
+;;; may instead stop at a SUSP, so that states they only inspect or reduce
+;;; further are never materialised.
 
 ;;; An environment or stack entry is a term, or a closure (TERM . ENV); once a
 ;;; closure is materialised it becomes (VALUE . T).  ENV is a list, so T
@@ -573,15 +609,24 @@ inferred type nor instantiates it again."
                                                        (go1 (proj-struct e) d)))))))))
               (go1 e 0)))))))
 
-(defun run-head (e env stack cheap-rec cheap-proj)
+(defun run-head (e env stack cheap-rec cheap-proj &optional mode)
   "Head-reduce E under ENV applied to the entries on STACK (first argument
-first) by beta, zeta, projection and iota steps; return the result as a term."
+first) by beta, zeta, projection and iota steps; return the result as a term.
+MODE :DELTA returns an application of a definition as a SUSP.  MODE :CTOR
+also unfolds definitions (as WHNF does) and returns an application of a
+constructor as a SUSP."
   ;; BASE is the last application whose spine was unwound (under BASE-ENV);
   ;; while no step has been taken since, BASE applied to BASE-REST is the
   ;; state.  Materialising BASE itself keeps its closed subterms, so the
   ;; result shares them with the substituting reduction.
   (let ((base nil) (base-env nil) (base-rest nil))
-    (flet ((moved () (setf base nil)))
+    (flet ((moved () (setf base nil))
+           (state ()
+             (if base
+                 (let ((r (materialize base base-env)))
+                   (dolist (x base-rest r) (setf r (mk-app r (entry-value x)))))
+                 (let ((r (materialize e env)))
+                   (dolist (x stack r) (setf r (mk-app r (entry-value x))))))))
       (loop
         (typecase e
           (app (setf base e base-env env base-rest stack)
@@ -598,26 +643,57 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
                         (t (setf e (car x) env (cdr x))))))
           (let-e (moved) (setf env (cons (env-entry (let-e-val e) env) env) e (let-e-body e)))
           (fvar (if (fvar-value e) (progn (moved) (setf e (fvar-value e) env nil)) (return)))
-          (proj (let* ((p (materialize e env))
-                       (r (reduce-proj p cheap-rec cheap-proj)))
+          (proj (let ((r (if cheap-proj
+                             (reduce-proj (materialize e env) cheap-rec cheap-proj)
+                             (reduce-proj-entry (env-entry (proj-struct e) env) (proj-idx e)))))
                   (if r (progn (moved) (setf e r env nil)) (return))))
-          (const (let ((c (and stack (find-const (const-name e)))))
-                   (if (and c (member (cinfo-kind c) '(:rec :quot)))
-                       (let* ((app (if base
-                                       (let ((r (materialize base base-env)))
-                                         (dolist (x base-rest r) (setf r (mk-app r (entry-value x)))))
-                                       (mk-app-list e (mapcar #'entry-value stack))))
-                              (r (reduce-recursor app cheap-rec cheap-proj)))
-                         (if r
-                             (progn (moved) (setf e r env nil stack nil))
-                             (return-from run-head app)))
-                       (return))))
+          (const (let ((c (and (or stack (eq mode :ctor)) (find-const (const-name e)))))
+                   (case (and c (cinfo-kind c))
+                     (:rec
+                      ;; Iota without materialising the parameters, motives
+                      ;; and minor premises: they stay entries on the stack.
+                      (multiple-value-bind (rhs fields)
+                          (rec-rule-step e c stack cheap-rec cheap-proj)
+                        (if (null rhs)
+                            (return)
+                            (let* ((nkeep (+ (cinfo-nparams c) (cinfo-nmotives c) (cinfo-nminors c)))
+                                   (rest (nthcdr (+ nkeep (cinfo-nindices c) 1) stack)))
+                              (moved)
+                              (setf e rhs env nil
+                                    stack (nconc (subseq stack 0 nkeep) fields rest))))))
+                     (:quot
+                      (let* ((app (if base
+                                      (let ((r (materialize base base-env)))
+                                        (dolist (x base-rest r) (setf r (mk-app r (entry-value x)))))
+                                      (mk-app-list e (mapcar #'entry-value stack))))
+                             (r (quot-reduce app c)))
+                        (if r
+                            (progn (moved) (setf e r env nil stack nil))
+                            (return-from run-head app))))
+                     (t
+                      (cond ((and (eq mode :ctor) c (cinfo-has-value-p c)
+                                  (= (length (cinfo-lparams c)) (length (const-levels e))))
+                             ;; Literal arithmetic before unfolding Nat.add and
+                             ;; friends, as in WHNF.
+                             (when (and (name-nat-op (const-name e)) (= (length stack) 2))
+                               (let ((v (reduce-nat (state))))
+                                 (when v (return-from run-head v))))
+                             (moved)
+                             (setf e (const-value-inst e c) env nil))
+                            ((and mode stack c
+                                  (if (eq mode :ctor) (eq (cinfo-kind c) :ctor) (cinfo-has-value-p c)))
+                             (let ((b base) (be base-env) (br base-rest) (e e) (env env) (st stack))
+                               (return-from run-head
+                                 (make-susp e stack
+                                            (lambda ()
+                                              (if b
+                                                  (let ((r (materialize b be)))
+                                                    (dolist (x br r) (setf r (mk-app r (entry-value x)))))
+                                                  (let ((r (materialize e env)))
+                                                    (dolist (x st r) (setf r (mk-app r (entry-value x)))))))))))
+                            (t (return)))))))
           (t (return))))
-      (if base
-          (let ((r (materialize base base-env)))
-            (dolist (x base-rest r) (setf r (mk-app r (entry-value x)))))
-          (let ((r (materialize e env)))
-            (dolist (x stack r) (setf r (mk-app r (entry-value x)))))))))
+      (state))))
 
 (defun unfold-definition-core (e)
   (when (const-p e)
@@ -635,9 +711,22 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
             (loop while (app-p x) do (push (app-arg x) stack) (setf x (app-fn x)))
             (stab-put *whnf-core-cache* e 1 (run-head v nil stack nil nil)))))))
 
+(defun unfold-lazy (x)
+  "Like UNFOLD-WHNF-CORE for lazy delta reduction: X is a term or a SUSP,
+and the result is a SUSP when it is again an application of a definition."
+  (if (susp-p x)
+      (let ((v (unfold-definition-core (susp-head x))))
+        (and v (run-head v nil (susp-stack x) nil nil :delta)))
+      (or (stab-get *whnf-core-cache* x 2)
+          (let ((v (unfold-definition-core (get-app-fn x))))
+            (when v
+              (let ((stack '()) (y x))
+                (loop while (app-p y) do (push (app-arg y) stack) (setf y (app-fn y)))
+                (stab-put *whnf-core-cache* x 2 (run-head v nil stack nil nil :delta))))))))
+
 (defun get-delta-info (e)
   "Return cinfo if E's head is an unfoldable constant."
-  (let ((f (get-app-fn e)))
+  (let ((f (if (susp-p e) (susp-head e) (get-app-fn e))))
     (when (const-p f)
       (let ((c (find-const (const-name f))))
         (and c (cinfo-has-value-p c) c)))))
@@ -682,6 +771,21 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
                                             (<= (* (integer-length x) y) (expt 2 26)))
                                    (mk-natlit (expt x y))))))))))))))))))
 
+(defun whnf-lazy (x)
+  "WHNF of X, a term or machine entry, for iota and projection steps: an
+application of a constructor comes back as a SUSP whose arguments are
+not materialised; anything else as the WHNF term (possibly in a form that
+differs from WHNF's but is definitionally equal).  X itself is
+materialised, so that the WHNF caches apply: the same major premise is
+reduced over and over."
+  (let ((term (entry-value x)))
+    (if (typep term '(or bvar sort pi lam natlit strlit))
+        term
+        (or (and (perm-p term) (stab-get *g-whnf-cache* term nil))
+            (stab-get *whnf-cache* term nil)
+            (stab-get *whnf-core-cache* term 3)
+            (stab-put *whnf-core-cache* term 3 (run-head term nil nil nil nil :ctor))))))
+
 (defun whnf (e)
   (typecase e
     ((or bvar sort pi lam natlit strlit) e)
@@ -724,7 +828,8 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
          (vec (make-array (min (binder-telescope-length t1 (if lamp #'lam-p #'pi-p))
                                (binder-telescope-length s1 (if lamp #'lam-p #'pi-p)))
                           :initial-element nil))
-         (n 0))
+         (n 0)
+         (*fvar-depth* *fvar-depth*))
     (declare (fixnum n))
     (loop while (and (if lamp (lam-p t1) (pi-p t1)) (if lamp (lam-p s1) (pi-p s1)))
           do (let ((var-s-type nil))
@@ -737,7 +842,7 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
                ;; its slot stays NIL.
                (when (or (has-loose-bvars-p (binder-body t1)) (has-loose-bvars-p (binder-body s1)))
                  (setf (svref vec n)
-                       (mk-fvar (or var-s-type (instantiate-rev (binder-dom s1) vec n))
+                       (mk-local (or var-s-type (instantiate-rev (binder-dom s1) vec n))
                                 nil (binder-bname s1))))
                (incf n)
                (setf t1 (binder-body t1) s1 (binder-body s1))))
@@ -808,37 +913,62 @@ first) by beta, zeta, projection and iota steps; return the result as a term."
        (is-def-eq-args t1 s1)))
 
 (defun lazy-delta-reduction-step (tn sn)
-  "Return (values result tn sn) where result is :true/:false/nil(continue)/:unknown."
+  "Return (values result tn sn) where result is :true/:false/nil(continue)/:unknown.
+TN and SN are terms or SUSPs."
   (let ((dt (get-delta-info tn)) (ds (get-delta-info sn)))
     (cond ((and (null dt) (null ds)) (return-from lazy-delta-reduction-step (values :unknown tn sn)))
-          ((and dt (null ds)) (setf tn (unfold-whnf-core tn)))
-          ((and (null dt) ds) (setf sn (unfold-whnf-core sn)))
+          ((and dt (null ds)) (setf tn (unfold-lazy tn)))
+          ((and (null dt) ds) (setf sn (unfold-lazy sn)))
           (t (let ((c (hint-compare dt ds)))
-               (cond ((< c 0) (setf tn (unfold-whnf-core tn)))
-                     ((> c 0) (setf sn (unfold-whnf-core sn)))
+               (cond ((< c 0) (setf tn (unfold-lazy tn)))
+                     ((> c 0) (setf sn (unfold-lazy sn)))
                      (t
-                      (when (and (app-p tn) (app-p sn) (eq dt ds) (integerp (cinfo-hints dt)))
-                        (progn
-                          (unless (stab-get *fail-cache* tn sn)
-                            (if (and (levels-equiv (const-levels (get-app-fn tn))
-                                                   (const-levels (get-app-fn sn)))
-                                     (= (get-app-num-args tn) (get-app-num-args sn))
-                                     (is-def-eq-args tn sn))
-                                (return-from lazy-delta-reduction-step (values :true tn sn))
-                                (stab-put *fail-cache* tn sn t)))))
-                      (setf tn (unfold-whnf-core tn))
-                      (setf sn (unfold-whnf-core sn)))))))
-    (values (quick-is-def-eq tn sn) tn sn)))
+                      (when (and (eq dt ds) (integerp (cinfo-hints dt))
+                                 (or (susp-p tn) (app-p tn)) (or (susp-p sn) (app-p sn)))
+                        (let ((ft (force tn)) (fs (force sn)))
+                          (when (and (app-p ft) (app-p fs))
+                            (unless (stab-get *fail-cache* ft fs)
+                              (if (and (levels-equiv (const-levels (get-app-fn ft))
+                                                     (const-levels (get-app-fn fs)))
+                                       (= (get-app-num-args ft) (get-app-num-args fs))
+                                       (is-def-eq-args ft fs))
+                                  (return-from lazy-delta-reduction-step (values :true ft fs))
+                                  (stab-put *fail-cache* ft fs t))))))
+                      (setf tn (unfold-lazy tn))
+                      (setf sn (unfold-lazy sn)))))))
+    (if (or (susp-p tn) (susp-p sn))
+        (values nil tn sn)
+        (values (quick-is-def-eq tn sn) tn sn))))
+
+(defun nat-term-p (x)
+  "May offsets or literal arithmetic apply to X, a term or a SUSP?"
+  (if (susp-p x)
+      (name-nat-op (const-name (susp-head x)))
+      (or (natlit-p x)
+          (let ((f (get-app-fn x)))
+            (and (const-p f)
+                 (or (eq (const-name f) *n-nat-succ*) (eq (const-name f) *n-nat-zero*)
+                     (name-nat-op (const-name f))))))))
 
 (defun lazy-delta-reduction (tn sn)
+  "Lazy delta reduction of TN and SN; the returned terms are materialised."
+  (multiple-value-bind (r tn sn) (lazy-delta-reduction-1 tn sn)
+    (values r (force tn) (force sn))))
+
+(defun lazy-delta-reduction-1 (tn sn)
   (loop
-    (let ((r (is-def-eq-offset tn sn)))
-      (when r (return (values r tn sn))))
-    (when (and (not (has-free-fvar-p tn)) (not (has-free-fvar-p sn)))
-      (let ((tv (reduce-nat tn)))
-        (when tv (return (values (if (is-def-eq-core tv sn) :true :false) tn sn))))
-      (let ((sv (reduce-nat sn)))
-        (when sv (return (values (if (is-def-eq-core tn sv) :true :false) tn sn)))))
+    ;; Literal arithmetic and offsets apply only to Nat terms, never to a
+    ;; suspended application of another definition.
+    (when (and (or (susp-p tn) (susp-p sn)) (or (nat-term-p tn) (nat-term-p sn)))
+      (setf tn (force tn) sn (force sn)))
+    (unless (or (susp-p tn) (susp-p sn))
+      (let ((r (is-def-eq-offset tn sn)))
+        (when r (return (values r tn sn))))
+      (when (and (not (has-free-fvar-p tn)) (not (has-free-fvar-p sn)))
+        (let ((tv (reduce-nat tn)))
+          (when tv (return (values (if (is-def-eq-core tv sn) :true :false) tn sn))))
+        (let ((sv (reduce-nat sn)))
+          (when sv (return (values (if (is-def-eq-core tn sv) :true :false) tn sn))))))
     (multiple-value-bind (r tn2 sn2) (lazy-delta-reduction-step tn sn)
       (setf tn tn2 sn sn2)
       (when r (return (values r tn sn))))))
