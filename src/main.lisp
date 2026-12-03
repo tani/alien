@@ -162,6 +162,25 @@ declarations that take longer than this many seconds.")
     (unwind-protect (funcall fn)
       (dolist (e *checked-nodes*) (setf (expr-checked-type e) nil)))))
 
+;;; A large input conses little on the heap while it is checked (about 1 GB
+;;; over all of Mathlib: the inductive types, checked in the main loop, and
+;;; what the workers keep outside their arenas), yet each collection then
+;;; costs about 2 s.  Allow far more consing before the next collection while
+;;; checking it.  Raising the setting does not move the pending trigger, so
+;;; move that too.
+(defun call-with-gc-headroom (bytes fn)
+  (declare (function fn) (type (unsigned-byte 40) bytes))
+  (let ((old (sb-ext:bytes-consed-between-gcs)))
+    (if (<= bytes old)
+        (funcall fn)
+        (unwind-protect
+             (progn
+               (sb-sys:without-gcing
+                 (incf (sb-alien:extern-alien "auto_gc_trigger" sb-alien:unsigned-long) (- bytes old))
+                 (setf (sb-ext:bytes-consed-between-gcs) bytes))
+               (funcall fn))
+          (setf (sb-ext:bytes-consed-between-gcs) old)))))
+
 (defun check-in-parallel (work jobs progress completed start)
   "WORK is a vector of (position . cinfo).  Return a vector of results
 (NIL or an error message) in the same order."
@@ -247,35 +266,38 @@ declarations that take longer than this many seconds.")
     (generic-arithmetic                 ; boxes the time for FORMAT
      (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
              (length decls) (htab-count *perm-tab*) (- t1 t0)))
-    (let ((t2 (now)) (i 0))
-      (declare (fixnum i))
-      (dolist (c decls)
-        (when (and limit (>= i limit)) (return))
-        (incf i)
-        (set-decl-pos c i)
-        (cond ((or (<= i skip)
-                   (and only-names (not (gethash (name-to-string (cinfo-name c)) only-names))))
-               (mark-added c))
-              ((and parallel (not (member (cinfo-kind c) '(:induct :quot))))
-               (incf constants (decl-count c))
-               (mark-added c)
-               (push (cons i c) work))
-              (t
-               (incf constants (decl-count c))
-               (if (check-one c :verbose verbose) (incf ok) (incf bad))
-               (when (and progress (or (not parallel) (= jobs 1)))
-                 (report-progress (fx+ ok bad) t2)))))
-      (when work
-        (let* ((work (coerce (nreverse work) 'simple-vector))
-               (results (check-in-parallel work jobs (and progress (= jobs 1)) (fx+ ok bad) t2)))
-          (loop for (nil . c) across work
-                for msg across results
-                do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
-      (let ((t3 (now)))
-        (generic-arithmetic             ; boxes the times for FORMAT
-         (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
-                 ok constants bad (- t1 t0) (- t3 t2)))
-        (values bad ok)))))
+    (call-with-gc-headroom
+     (if (> (length decls) 8192) (ash 1 32) 0)
+     (lambda ()
+       (let ((t2 (now)) (i 0))
+         (declare (fixnum i))
+         (dolist (c decls)
+           (when (and limit (>= i limit)) (return))
+           (incf i)
+           (set-decl-pos c i)
+           (cond ((or (<= i skip)
+                      (and only-names (not (gethash (name-to-string (cinfo-name c)) only-names))))
+                  (mark-added c))
+                 ((and parallel (not (member (cinfo-kind c) '(:induct :quot))))
+                  (incf constants (decl-count c))
+                  (mark-added c)
+                  (push (cons i c) work))
+                 (t
+                  (incf constants (decl-count c))
+                  (if (check-one c :verbose verbose) (incf ok) (incf bad))
+                  (when (and progress (or (not parallel) (= jobs 1)))
+                    (report-progress (fx+ ok bad) t2)))))
+         (when work
+           (let* ((work (coerce (nreverse work) 'simple-vector))
+                  (results (check-in-parallel work jobs (and progress (= jobs 1)) (fx+ ok bad) t2)))
+             (loop for (nil . c) across work
+                   for msg across results
+                   do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
+         (let ((t3 (now)))
+           (generic-arithmetic             ; boxes the times for FORMAT
+            (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
+                    ok constants bad (- t1 t0) (- t3 t2)))
+           (values bad ok)))))))
 
 ;;; Garbage collector settings.  The run allocates about 10 GB, nearly all
 ;;; of it short-lived, so the nursery is large.  SBCL gives free pages back to
