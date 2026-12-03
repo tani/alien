@@ -72,7 +72,7 @@ build/klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
 
 ## 現状
 
-Std 全体を同じ CPU・同じワーカー数で比較した結果と再測定の手順は、[klean と nano-lean のプロファイル比較](survey/klean-std-profile.md)を参照。
+Std 全体を同じ CPU・同じワーカー数で比較した結果と再測定の手順は、[klean と nano-lean のプロファイル比較](survey/klean-std-profile.md)を参照。 Mathlib の全 729,263 定数で見つかった検査コストと再測定の手順は、[Mathlib の比較](survey/klean-mathlib-profile.md)にまとめた。
 
 - Std v4.34.1: 100,829 定数を検査し、拒否は 0 件。SBCL 2.6.11 でビルドした場合、8 スレッドで読み込み約 0.95 秒、検査約 2.5 秒、全体約 3.7 秒。1 スレッドでは検査 7.5〜8.1 秒、全体 8.6〜9.3 秒、最大メモリ約 2.0 GB。全体の内訳は、起動約 0.11 秒、読み込み、検査、終了約 0.13 秒 (カーネルがページを解放する時間)。
 - 比較: nano-lean は 1 スレッドで 6.7 秒 (うち読み込み 0.34〜0.39 秒)。
