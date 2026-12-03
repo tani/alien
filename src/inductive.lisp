@@ -1,5 +1,9 @@
 (in-package #:klean)
-(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
+(declaim (optimize (speed 3)
+                   (safety 0)
+                   (debug 0)
+                   (space 0)
+                   (compilation-speed 0))) ; see package.lisp
 
 ;;; Inductive declarations: the exported block (types, constructors and
 ;;; recursors) is not trusted. Types and constructors are checked, nested

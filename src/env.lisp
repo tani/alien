@@ -1,5 +1,9 @@
 (in-package #:klean)
-(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
+(declaim (optimize (speed 3)
+                   (safety 0)
+                   (debug 0)
+                   (space 0)
+                   (compilation-speed 0))) ; see package.lisp
 
 ;;; Environment: constant infos hang off the interned name object.
 

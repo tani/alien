@@ -12,7 +12,11 @@
 ;;; its own (speed 3) (safety 0) (debug 0).  Inputs are validated explicitly
 ;;; (KFAIL); safety 0 drops the implicit type and bounds checks, which cut the
 ;;; instructions of a Std check by 8.5% and its cycles by 4%.
-(declaim (optimize (speed 3) (safety 0) (debug 0)))
+(declaim (optimize (speed 3)
+                   (safety 0)
+                   (debug 0)
+                   (space 0)
+                   (compilation-speed 0)))
 
 (define-condition kernel-error (error)
   ((message :initarg :message :reader kernel-error-message))
