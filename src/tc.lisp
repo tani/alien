@@ -257,21 +257,43 @@ terms."
     (unless infer-only (mapc #'check-level (const-levels e)))
     (const-type-inst e c)))
 
+(declaim (inline same-term-p))
+(defun same-term-p (x y)
+  ;; Imported compound nodes are not interned, so equal subterms need not
+  ;; be EQ.
+  (or (eq x y) (and (= (expr-hash x) (expr-hash y)) (same-syntax x y))))
+
 (defun matches-domain (pattern actual args end count)
   "Recognize an application domain after substituting preceding arguments.
-Returning NIL requests the full substitution and conversion check."
+Returning NIL requests the full substitution and conversion check.  Under D
+binders of the pattern, bound variable K >= D stands for argument K - D."
   (declare (simple-vector args) (fixnum end count))
   (let ((fuel 64))
     (declare (fixnum fuel))
-    (labels ((match (p a)
-               (cond ((not (has-loose-bvars-p p)) (eq p a))
-                   ((bvar-p p)
-                    (let ((k (bvar-idx p)))
-                      (and (< k count) (eq a (svref args (- end 1 k))))))
-                   ((and (app-p p) (app-p a) (plusp (decf fuel)))
-                    (and (match (app-arg p) (app-arg a))
-                         (match (app-fn p) (app-fn a)))))))
-      (match pattern actual))))
+    (labels ((match (p a d)
+               (declare (fixnum d))
+               (cond ((<= (expr-bvr p) d) (same-term-p p a))
+                     ((bvar-p p)
+                      (let ((k (- (bvar-idx p) d)))
+                        (declare (fixnum k))
+                        (and (< k count) (same-term-p a (svref args (- end 1 k))))))
+                     ((not (plusp (decf fuel))) nil)
+                     ((app-p p)
+                      (and (app-p a)
+                           (match (app-arg p) (app-arg a) d)
+                           (match (app-fn p) (app-fn a) d)))
+                     ((pi-p p)
+                      (and (pi-p a)
+                           (match (binder-dom p) (binder-dom a) d)
+                           (match (binder-body p) (binder-body a) (1+ d))))
+                     ((lam-p p)
+                      (and (lam-p a)
+                           (match (binder-dom p) (binder-dom a) d)
+                           (match (binder-body p) (binder-body a) (1+ d))))
+                     ((proj-p p)
+                      (and (proj-p a) (eq (proj-sname p) (proj-sname a)) (= (proj-idx p) (proj-idx a))
+                           (match (proj-struct p) (proj-struct a) d))))))
+      (match pattern actual 0))))
 
 (defvar *prefix-cache* (make-array (* 4 8192) :initial-element nil))
 (declaim (type simple-vector *prefix-cache*))
@@ -289,7 +311,9 @@ Returning NIL requests the full substitution and conversion check."
                  (let ((i (bvar-idx q)))
                    (unless (< i n) (return-from match nil))
                    (setf q (svref vals (the fixnum (- n i 1)))) ))
-               (cond ((and (eq p q) (not (has-loose-bvars-p p))) t)
+               (cond ((and (not (has-loose-bvars-p p))
+                           (or (eq p q) (and (= (expr-hash p) (expr-hash q)) (same-syntax p q))))
+                      t)
                      ((and (app-p p) (app-p q) (plusp (decf fuel)))
                       (and (match (app-fn p) (app-fn q)) (match (app-arg p) (app-arg q)))))))
       (match p (application-type-body a)))))
@@ -371,8 +395,11 @@ inferred type nor instantiates it again."
                (setf f (app-fn f)))
       (unless (has-loose-bvars-p f) (values a f n)))))
 
-(defun check-open-body (e expected locals n)
+(defun check-open-body (e expected locals n &optional wf)
   ;; EXPECTED is closed. LOCALS holds all the variables in scope in E.
+  ;; WF means EXPECTED is known to be a type (an instance of a checked
+  ;; type, reached without reduction), so a binder domain syntactically
+  ;; equal to its domain needs no further check.
   ;; A nondependent application with identical arguments and domains has
   ;; just one distinct argument judgment. Descending into it avoids copying
   ;; the entire argument DAG every time we open a surrounding lambda.
@@ -390,12 +417,14 @@ inferred type nor instantiates it again."
               (check-has-type (instantiate-rev e locals n) expected)))
           (setf ft (binder-body ft)))
         (unless (is-def-eq ft expected) (return-from check-open-body nil))
-        (setf expected dom e arg)))
+        (setf expected dom e arg wf t)))
     (loop while (and (lam-p e) (pi-p expected))
           do (let ((d (instantiate-rev (binder-dom e) locals n))
                    (domain (binder-dom expected)))
-               (ensure-sort (infer d nil))
-               (unless (is-def-eq d domain) (return-from check-open-body nil))
+               (unless (and wf (or (eq d domain)
+                                   (and (= (expr-hash d) (expr-hash domain)) (same-syntax d domain))))
+                 (ensure-sort (infer d nil))
+                 (unless (is-def-eq d domain) (return-from check-open-body nil)))
                (when (= n (length locals))
                  (setf locals (adjust-array locals (* 2 (max 1 n)))))
                (let ((local (mk-local domain nil (binder-bname e))))
@@ -406,8 +435,9 @@ inferred type nor instantiates it again."
   (check-has-type (instantiate-rev e locals n) expected))
 
 (defun check-lambda-has-type (e expected)
-  (let ((p (if (pi-p expected) expected (whnf expected)))
-        (*fvar-depth* *fvar-depth*))
+  (let* ((wf (pi-p expected))
+         (p (if wf expected (whnf expected)))
+         (*fvar-depth* *fvar-depth*))
     (if (not (pi-p p))
         (is-def-eq (infer e nil) expected)
         (let* ((vec (make-array (min (binder-telescope-length e #'lam-p)
@@ -415,14 +445,19 @@ inferred type nor instantiates it again."
                (n 0))
           (declare (fixnum n))
           (loop while (< n (length vec))
-                do (let ((dl (instantiate-rev (binder-dom e) vec n))
-                         (dp (instantiate-rev (binder-dom p) vec n)))
-                     (ensure-sort (infer dl nil))
-                     (unless (is-def-eq dl dp) (return-from check-lambda-has-type nil))
+                do (let* ((de (binder-dom e)) (dq (binder-dom p))
+                          ;; Both domains sit under the same N binders, so
+                          ;; syntactically equal ones instantiate to the same term.
+                          (same (or (eq de dq) (and (= (expr-hash de) (expr-hash dq)) (same-syntax de dq))))
+                          (dp (instantiate-rev dq vec n))
+                          (dl (if same dp (instantiate-rev de vec n))))
+                     ;; The domain of a well-formed pi is a type.
+                     (unless (and same wf) (ensure-sort (infer dl nil)))
+                     (unless (or same (is-def-eq dl dp)) (return-from check-lambda-has-type nil))
                      (setf (svref vec n) (mk-local dp nil (binder-bname e)))
                      (incf n)
                      (setf e (binder-body e) p (binder-body p))))
-          (check-open-body e (instantiate-rev p vec n) vec n)))))
+          (check-open-body e (instantiate-rev p vec n) vec n wf)))))
 
 (defun infer-app-only (e)
   (multiple-value-bind (f args) (get-app-args e)
@@ -1090,7 +1125,8 @@ Cache the result by the instantiated premise so separate closures share a reduct
     (declare (fixnum n))
     (loop while (and (if lamp (lam-p t1) (pi-p t1)) (if lamp (lam-p s1) (pi-p s1)))
           do (let ((var-s-type nil))
-               (unless (eq (binder-dom t1) (binder-dom s1))
+               (unless (let ((a (binder-dom t1)) (b (binder-dom s1)))
+                         (or (eq a b) (and (= (expr-hash a) (expr-hash b)) (same-syntax a b))))
                  (setf var-s-type (instantiate-rev (binder-dom s1) vec n))
                  (let ((var-t-type (instantiate-rev (binder-dom t1) vec n)))
                    (unless (is-def-eq var-t-type var-s-type)
@@ -1308,9 +1344,11 @@ Cache the result by the instantiated premise so separate closures share a reduct
 
 (defun domain-congruence (p args end count actual)
   (declare (simple-vector args) (fixnum end count))
-  (let* ((suspended (application-type-p actual))
-         (q (if suspended (application-type-body actual) actual))
-         (ys (and suspended (application-type-args actual))))
+  ;; A deferred type is forced once (and kept in its record) rather than
+  ;; instantiating its arguments again for every domain it is compared with.
+  (let* ((suspended nil)
+         (q (force-application-type actual))
+         (ys nil))
     (when (and (app-p p) (app-p q))
       (let ((f (get-app-fn p)) (g (get-app-fn q)) (n (get-app-num-args p)))
         (when (and (const-p f) (eq f g) (= n (get-app-num-args q)))
