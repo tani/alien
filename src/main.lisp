@@ -186,10 +186,13 @@ declarations that take longer than this many seconds.")
                              (when (catch 'retry-on-heap (check-at k) nil)
                                (return k))
                              (when (and arena (zerop (logand step 7))
-                                        (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) (ash 1 27)))
+                                        (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) *worker-arena-limit*))
                                (return nil)))))))
              (worker ()
-               (let ((arena (and (> n 8192) (sb-vm:new-arena (* 160 1024 1024) (ash 1 26) 256 :hidable t))))
+               ;; With a single worker the scratch budget is shared by all work.
+               ;; Rewind less often so adjacent declarations can reuse results.
+               (let* ((*worker-arena-limit* (if (= jobs 1) (ash 1 30) (ash 1 27)))
+                      (arena (and (> n 8192) (sb-vm:new-arena (+ *worker-arena-limit* (ash 1 25)) (ash 1 26) 256 :hidable t))))
                  (if (typep arena 'sb-vm:arena)
                      (unwind-protect
                           (loop for result = (sb-vm:with-arena (arena) (batch arena))

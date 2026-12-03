@@ -993,6 +993,8 @@ Cache the result by the instantiated premise so separate closures share a reduct
 ;;; Definitional equality
 
 (defvar *worker-arena* nil)
+(defvar *worker-arena-limit* (ash 1 27))
+(declaim (type (unsigned-byte 32) *worker-arena-limit*))
 (defvar *arena-poll* 0)
 (declaim (type fixnum *arena-poll*) (sb-ext:always-bound *worker-arena* *arena-poll*))
 
@@ -1411,7 +1413,7 @@ TN and SN are terms or SUSPs."
   (when (and *argument-probe-fuel* (minusp (decf (the fixnum *argument-probe-fuel*))))
     (throw 'probe-exhausted nil))
   (when (and *worker-arena* (zerop (logand (incf *arena-poll*) 1023))
-             (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used *worker-arena*)) (ash 1 29)))
+             (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used *worker-arena*)) (+ *worker-arena-limit* (ash 3 27))))
     (throw 'retry-on-heap t))
   (let ((r (quick-is-def-eq t1 s1)))
     (when r (return-from is-def-eq-core (eq r :true))))
