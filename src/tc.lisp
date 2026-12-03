@@ -1284,16 +1284,51 @@ Cache the result by the instantiated premise so separate closures share a reduct
           (unless (pi-p ty) (return nil))
           (setf ty (binder-body ty)))))))
 
+(defun static-non-proof-type-p (ty doms)
+  "Is TY, read under binders with domains DOMS (innermost first), a type
+whose own type is a provably positive universe, or a Pi type into one?"
+  ;; A Pi type is a proposition exactly when its codomain is one.
+  (loop while (pi-p ty) do (push (binder-dom ty) doms) (setf ty (binder-body ty)))
+  (or (sort-p ty)
+      (let* ((h (get-app-fn ty))
+             (hty (typecase h
+                    (const (let ((c (find-const (const-name h)))) (and c (cinfo-type c))))
+                    (fvar (fvar-type h))
+                    (bvar (nth (bvar-idx h) doms)))))
+        (and hty
+             (progn
+               (dotimes (i (get-app-num-args ty))
+                 (unless (pi-p hty) (return-from static-non-proof-type-p nil))
+                 (setf hty (binder-body hty)))
+               (and (sort-p hty) (level-not-zero-p (sort-level hty))))))))
+
 (defun known-non-proof-p (e)
   ;; A sort cannot be a proof. A term whose type lives in a provably
-  ;; positive universe cannot be a proof either. Substituting arguments or
-  ;; universe parameters preserves these syntactic witnesses.
-  (or (typep e '(or sort pi natlit strlit))
-      (let ((ty (if (fvar-p e) (fvar-type e) (syntactic-codomain e))))
-        (and ty
-             (or (sort-p ty)
-                 (let ((univ (syntactic-codomain ty)))
-                   (and (sort-p univ) (level-not-zero-p (sort-level univ)))))))))
+  ;; positive universe cannot be a proof either, nor can a function into
+  ;; such terms. Substituting arguments or universe parameters preserves
+  ;; these syntactic witnesses: binders stay binders and the universe levels
+  ;; that LEVEL-NOT-ZERO-P accepts stay positive.
+  (loop
+    (typecase e
+      ((or sort pi natlit strlit) (return t))
+      (lam (setf e (binder-body e)))
+      (t (return
+           (let ((h (get-app-fn e)) (n (get-app-num-args e)))
+             (declare (fixnum n))
+             (when (lam-p h)
+               ;; A beta redex has the type of its body.
+               (loop while (and (lam-p h) (> n 0)) do (setf h (binder-body h)) (decf n))
+               (when (= n 0) (return (known-non-proof-p h)))
+               (setf n (+ n (get-app-num-args h)) h (get-app-fn h)))
+             (let ((ty (typecase h
+                         (const (let ((c (find-const (const-name h)))) (and c (cinfo-type c))))
+                         (fvar (fvar-type h)))))
+               (and ty
+                    (let ((doms nil))
+                      (dotimes (i n (static-non-proof-type-p ty doms))
+                        (unless (pi-p ty) (return nil))
+                        (push (binder-dom ty) doms)
+                        (setf ty (binder-body ty))))))))))))
 
 (defun is-def-eq-proof-irrel (t1 s1)
   (let ((tt (infer t1 t)))
