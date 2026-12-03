@@ -301,33 +301,7 @@
 ;;; imported one without being EQ to it; definitional equality falls back
 ;;; to structural comparison in that case.
 
-;;; The constructors take the children's info words (hash, bound variable
-;;; range, flags) from the expression table, so building a node does not
-;;; touch its children.
-
-(defmacro raw-node (make hash bvr flags &optional (bi 0))
-  `(locally (declare (optimize (speed 3) (safety 0)))
-     (,make (pack-info ,hash ,bvr ,flags ,bi))))
-
-(declaim (inline raw-app raw-lam raw-pi raw-let raw-proj))
-(defun raw-app (f fi a ai)
-  (declare (type expr f a) (type (unsigned-byte 62) fi ai) (inline %mk-app))
-  (raw-node (lambda (info) (%mk-app info f a))
-            (app-hash (info-hash fi) (info-hash ai)) (max (info-bvr fi) (info-bvr ai))
-            (logior (info-flags fi) (info-flags ai))))
-
-(defun raw-lam (dom di body bi* bname bi)
-  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-lam))
-  (raw-node (lambda (info) (%mk-lam info dom body bname))
-            (lam-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
-            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
-
-(defun raw-pi (dom di body bi* bname bi)
-  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-pi))
-  (raw-node (lambda (info) (%mk-pi info dom body bname))
-            (pi-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
-            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
-
+(declaim (inline raw-let raw-proj))
 (defun raw-let (type ti val vi body bi* bname)
   (declare (type expr type val body) (type (unsigned-byte 62) ti vi bi*) (inline %mk-let))
   (raw-node (lambda (info) (%mk-let info type val body bname))

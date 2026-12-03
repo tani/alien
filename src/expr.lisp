@@ -240,6 +240,32 @@ there is none, put MAKE's value in the empty slot the search ended at."
 
 (defvar *bvar-cache* (make-array 64 :initial-element nil :adjustable t :fill-pointer 0))
 
+;;; The constructors take the children's info words (hash, bound variable
+;;; range, flags). The importer reads these from its expression table.
+
+(defmacro raw-node (make hash bvr flags &optional (bi 0))
+  `(locally (declare (optimize (speed 3) (safety 0)))
+     (,make (pack-info ,hash ,bvr ,flags ,bi))))
+
+(declaim (inline raw-app raw-lam raw-pi))
+(defun raw-app (f fi a ai)
+  (declare (type expr f a) (type (unsigned-byte 62) fi ai) (inline %mk-app))
+  (raw-node (lambda (info) (%mk-app info f a))
+            (app-hash (info-hash fi) (info-hash ai)) (max (info-bvr fi) (info-bvr ai))
+            (logior (info-flags fi) (info-flags ai))))
+
+(defun raw-lam (dom di body bi* bname bi)
+  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-lam))
+  (raw-node (lambda (info) (%mk-lam info dom body bname))
+            (lam-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
+            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
+
+(defun raw-pi (dom di body bi* bname bi)
+  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-pi))
+  (raw-node (lambda (info) (%mk-pi info dom body bname))
+            (pi-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
+            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
+
 (defun mk-bvar (i)
   (declare (fixnum i))
   (unless (< -1 i (1- +bvr-limit+)) (kfail "bound variable index ~D out of range" i))
@@ -690,6 +716,19 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
   (declare (list fvars))
   (mk-binding-fvars t (coerce fvars 'simple-vector) body))
 
+;; Each worker reuses permanent subtrees across constant instantiations.
+;; Identity checks on both the source node and the complete substitution
+;; distinguish collisions. The per-traversal memo still handles large DAGs.
+(defvar *universe-substitutions* nil)
+(defvar *universe-keys* nil)
+(declaim (type (or null simple-vector) *universe-substitutions* *universe-keys*))
+
+(defun universe-substitution-key (params levels)
+  (let* ((hash (logxor (name-hash (first params)) (levels-hash levels)))
+         (i (logand 1023 hash)) (old (svref *universe-keys* i)))
+    (if (and old (equal params (cadr old)) (equal levels (cddr old))) old
+        (setf (svref *universe-keys* i) (list* hash params levels)))))
+
 (defun instantiate-lparams (e params levels)
   (declare (list params levels))
   (if (or (null params) (not (has-lparam-p e))
@@ -697,38 +736,51 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
                (every (lambda (p l) (and (level-param-p l) (eq (level-a l) p)))
                       params levels)))
       e
-      (with-memo (lookup store)
-        (labels ((lv (l) (level-instantiate l params levels))
-                 (go1 (e)
-                   (declare (optimize (speed 3) (safety 0)))
-                   (if (not (has-lparam-p e))
-                       e
-                       (or (lookup e 0)
-                           (store e 0
-                                 (etypecase e
-                                   (sort (let ((l (lv (sort-level e))))
-                                           (if (eq l (sort-level e)) e (mk-sort l))))
-                                   (const (let* ((old (const-levels e)) (new (mapcar #'lv old)))
-                                            (if (equal old new) e (mk-const (const-name e) new))))
-                                   (app (let ((f (go1 (app-fn e))) (a (go1 (app-arg e))))
-                                          (cond ((and (eq f (app-fn e)) (eq a (app-arg e))) e)
-                                                (*intern-perm*
-                                                 (locally (declare (inline %mk-app))
-                                                   (%mk-app (pack-info (app-hash (expr-hash f) (expr-hash a))
-                                                                       (max (expr-bvr f) (expr-bvr a))
-                                                                       (logior (expr-flags f) (expr-flags a))) f a)))
-                                                (t (mk-app f a)))))
-                                   (binder (let ((d (go1 (binder-dom e))) (b (go1 (binder-body e))))
-                                             (cond ((and (eq d (binder-dom e)) (eq b (binder-body e))) e)
-                                                   ((lam-p e) (mk-lam d b (binder-bname e) (binder-bi e)))
-                                                   (t (mk-pi d b (binder-bname e) (binder-bi e))))))
-                                   (let-e (let ((ty (go1 (let-e-type e))) (v (go1 (let-e-val e))) (b (go1 (let-e-body e))))
-                                            (if (and (eq ty (let-e-type e)) (eq v (let-e-val e)) (eq b (let-e-body e))) e
-                                                (mk-let ty v b (let-e-bname e)))))
-                                   (proj (let ((st (go1 (proj-struct e))))
-                                           (if (eq st (proj-struct e)) e (mk-proj (proj-sname e) (proj-idx e) st))))
-                                   (fvar e)))))))
-          (go1 e)))))
+      (let* ((cache (and *intern-perm* *universe-substitutions*))
+             (tag (when cache (universe-substitution-key params levels)))
+             (seed (if tag (car tag) 0)))
+        (declare (fixnum seed))
+        (with-memo (lookup store)
+          (labels ((lv (l) (level-instantiate l params levels))
+                   (go1 (e)
+                     (declare (optimize (speed 3) (safety 0)))
+                     (if (not (has-lparam-p e))
+                         e
+                         (if cache
+                             (let ((i (* 4 (logand 32767 (logxor (expr-hash e) seed)))))
+                               (if (and (eq (svref cache i) e) (eq (svref cache (+ i 1)) tag))
+                                   (svref cache (+ i 2))
+                                   (let ((r (compute e)))
+                                     (setf (svref cache i) e (svref cache (+ i 1)) tag
+                                           (svref cache (+ i 2)) r))))
+                             (compute e))))
+                   (compute (e)
+                     (or (lookup e 0)
+                         (store e 0 (etypecase e
+                                     (sort (let ((l (lv (sort-level e))))
+                                             (if (eq l (sort-level e)) e (mk-sort l))))
+                                     (const (let* ((old (const-levels e)) (new (mapcar #'lv old)))
+                                              (if (equal old new) e (mk-const (const-name e) new))))
+                                     (app (let ((f (go1 (app-fn e))) (a (go1 (app-arg e))))
+                                            (cond ((and (eq f (app-fn e)) (eq a (app-arg e))) e)
+                                                  (*intern-perm*
+                                                   (raw-app f (expr-info f) a (expr-info a)))
+                                                  (t (mk-app f a)))))
+                                     (binder (let ((d (go1 (binder-dom e))) (b (go1 (binder-body e))))
+                                               (cond ((and (eq d (binder-dom e)) (eq b (binder-body e))) e)
+                                                     (*intern-perm*
+                                                      (if (lam-p e)
+                                                          (raw-lam d (expr-info d) b (expr-info b) (binder-bname e) (binder-bi e))
+                                                          (raw-pi d (expr-info d) b (expr-info b) (binder-bname e) (binder-bi e))))
+                                                     ((lam-p e) (mk-lam d b (binder-bname e) (binder-bi e)))
+                                                     (t (mk-pi d b (binder-bname e) (binder-bi e))))))
+                                     (let-e (let ((ty (go1 (let-e-type e))) (v (go1 (let-e-val e))) (b (go1 (let-e-body e))))
+                                              (if (and (eq ty (let-e-type e)) (eq v (let-e-val e)) (eq b (let-e-body e))) e
+                                                  (mk-let ty v b (let-e-bname e)))))
+                                     (proj (let ((st (go1 (proj-struct e))))
+                                             (if (eq st (proj-struct e)) e (mk-proj (proj-sname e) (proj-idx e) st))))
+                                     (fvar e))))))
+            (go1 e))))))
 
 (defun expr-has-const-p (e pred)
   "Does E contain a constant whose name satisfies PRED?"
