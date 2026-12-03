@@ -1,4 +1,5 @@
 (in-package #:klean)
+(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
 
 ;;; A small, allocation-conscious JSON reader specialised for the
 ;;; olean-export NDJSON format (versions 3.1.0 and 3.2.0).  Each line goes

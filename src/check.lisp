@@ -1,4 +1,5 @@
 (in-package #:klean)
+(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
 
 ;;; Declaration checking and the quotient primitives.
 

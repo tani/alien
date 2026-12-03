@@ -1,4 +1,5 @@
 (in-package #:klean)
+(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
 
 ;;; Inductive declarations: the exported block (types, constructors and
 ;;; recursors) is not trusted. Types and constructors are checked, nested
@@ -369,6 +370,7 @@
   "Pre-order replace: F gets (node offset) and returns a replacement or nil."
   (with-memo (lookup store)
     (labels ((go1 (e d)
+               (declare (fixnum d))
                (or (lookup e d)
                    (store e d
                           (or (funcall f e d)

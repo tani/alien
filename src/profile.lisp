@@ -1,4 +1,5 @@
 (in-package #:klean)
+(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
 
 ;;; sb-sprof integration (statistical profiler).
 

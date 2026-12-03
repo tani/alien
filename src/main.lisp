@@ -1,4 +1,5 @@
 (in-package #:klean)
+(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
 
 ;;; Command line driver.
 
@@ -181,10 +182,50 @@ declarations that take longer than this many seconds.")
 ;;; slower when several threads take them at once.  Raising the runtime's
 ;;; small_generation_limit keeps the pages.
 
+;;; Survivors of the nursery (the imported terms, the permanent table and
+;;; caches) sit in generation 1; collecting it traces 600-800 MB, and with the
+;;; default trigger every other collection did.  A large trigger for
+;;; generation 1 leaves it alone (GC wall time 0.91 s -> 0.68 s for Std).
+
 (defun tune-gc ()
-  (setf (sb-ext:bytes-consed-between-gcs) (* 512 1024 1024))
+  (setf (sb-ext:bytes-consed-between-gcs) (* 512 1024 1024)
+        (sb-ext:generation-bytes-consed-between-gcs 1) (* 8 1024 1024 1024))
   (ignore-errors
    (setf (sb-alien:extern-alien "small_generation_limit" sb-alien:char) 7)))
+
+;;; SBCL maps the whole dynamic space read-write-execute, because code
+;;; objects live there.  On aarch64 Linux the first touch of an executable
+;;; page also synchronises the instruction cache, which makes a page fault
+;;; about four times as expensive (0.93 s against 0.22 s per GB here); the
+;;; run touches about 1.9 GB of fresh pages.  No code is allocated while
+;;; checking (the saved core's code is pseudo-static and never moves), so
+;;; the pages not yet in use are made read-write only.  Every code allocation
+;;; goes through SB-C:ALLOCATE-CODE-OBJECT; it is wrapped to restore execute
+;;; permission on the whole space first, should anything ever compile.
+
+(defvar *heap-noexec* nil "Start and end of the range made non-executable.")
+
+(defun heap-mprotect (start end prot)
+  (sb-alien:alien-funcall
+   (sb-alien:extern-alien "mprotect" (function sb-alien:int sb-alien:unsigned-long
+                                               sb-alien:unsigned-long sb-alien:int))
+   start (- end start) prot))
+
+(defun heap-noexec ()
+  (let* ((pb sb-vm:gencgc-page-bytes)
+         (start (+ sb-vm:dynamic-space-start
+                   (* pb (+ (sb-alien:extern-alien "next_free_page" sb-alien:long) 64))))
+         (end (+ sb-vm:dynamic-space-start (sb-ext:dynamic-space-size))))
+    (when (and (< start end)
+               (= 0 (heap-mprotect start end 3))) ; PROT_READ | PROT_WRITE
+      (setf *heap-noexec* (cons start end))
+      (sb-int:encapsulate 'sb-c:allocate-code-object 'heap-exec
+                          (lambda (f &rest args)
+                            (let ((r *heap-noexec*))
+                              (when r
+                                (setf *heap-noexec* nil)
+                                (heap-mprotect (car r) (cdr r) 7))) ; PROT_ALL
+                            (apply f args))))))
 
 (defun usage ()
   (format *error-output* "usage: klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
@@ -213,6 +254,7 @@ declarations that take longer than this many seconds.")
     (let ((f (uiop:getenv "KLEAN_GCFILE")))
       (when (and f (> (length f) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
+    (unless (uiop:getenv "KLEAN_HEAP_EXEC") (heap-noexec))
     (let ((bad
             (if profile
                 (let ((result nil))

@@ -1,4 +1,5 @@
 (in-package #:klean)
+(declaim (optimize (speed 3) (safety 0) (debug 0))) ; see package.lisp
 
 ;;; Expressions. All non-fvar nodes are hash-consed into one of two tables:
 ;;; the permanent table (imported terms) and a per-declaration scratch table
