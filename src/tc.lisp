@@ -134,6 +134,30 @@ terms."
 (defun const-value-inst (e c)
   (const-inst e c cinfo-value *const-value-cache* *global-const-value-cache*))
 
+(defun const-body-inst (e c m)
+  "The value of constant E (info C) under its first M lambdas, with universes
+instantiated.  Reduction consumes those binders without looking at their
+domains, so they need no instance."
+  (declare (fixnum m))
+  (if (zerop m)
+      (const-value-inst e c)
+      (flet ((body ()
+               (let ((v (cinfo-value c)))
+                 (dotimes (i m) (setf v (binder-body v)))
+                 (instantiate-lparams v (cinfo-lparams c) (const-levels e)))))
+        (if (cinfo-added c)
+            (cached (*global-const-value-cache* e m) (let ((*intern-perm* t)) (body)))
+            (cached (*const-value-cache* e m) (body))))))
+
+(defun unfold-onto (e c stack)
+  "Values BODY ENV REST: the unfolding of constant E (info C) applied to the
+entries on STACK, with the leading lambdas already applied."
+  (let ((v (cinfo-value c)) (m 0) (env '()))
+    (declare (fixnum m))
+    (loop while (and stack (lam-p v))
+          do (push (pop stack) env) (incf m) (setf v (binder-body v)))
+    (values (const-body-inst e c m) env stack)))
+
 ;;; ------------------------------------------------------------------
 ;;; Literals
 
@@ -1049,7 +1073,7 @@ constructor as a SUSP."
                                (let ((v (reduce-nat (state))))
                                  (when v (return-from run-head v))))
                              (moved)
-                             (setf e (const-value-inst e c) env nil))
+                             (multiple-value-setq (e env stack) (unfold-onto e c stack)))
                             ((and mode stack c
                                   (or (eq mode :delta) (eq (cinfo-kind c) :ctor)))
                              (let ((b base) (be base-env) (br base-rest) (e e) (env env) (st stack))
@@ -1065,34 +1089,37 @@ constructor as a SUSP."
           (t (return))))
       (state))))
 
-(defun unfold-definition-core (e)
+(defun unfoldable-const (e)
   (when (const-p e)
     (let ((c (find-const (const-name e))))
       (when (and c (cinfo-has-value-p c)
                  (= (length (cinfo-lparams c)) (length (const-levels e))))
-        (const-value-inst e c)))))
+        c))))
 
 (defun unfold-whnf-core (e)
   "WHNF-CORE of the delta unfolding of E, or NIL when E's head does not unfold."
   (or (stab-get *whnf-core-cache* e 1)
-      (let ((v (unfold-definition-core (get-app-fn e))))
-        (when v
+      (let* ((f (get-app-fn e)) (c (unfoldable-const f)))
+        (when c
           (let ((stack '()) (x e))
             (loop while (app-p x) do (push (app-arg x) stack) (setf x (app-fn x)))
-            (stab-put *whnf-core-cache* e 1 (run-head v nil stack nil nil)))))))
+            (multiple-value-bind (v env rest) (unfold-onto f c stack)
+              (stab-put *whnf-core-cache* e 1 (run-head v env rest nil nil))))))))
 
 (defun unfold-lazy (x)
   "Like UNFOLD-WHNF-CORE for lazy delta reduction: X is a term or a SUSP,
 and the result is a SUSP when it is again an application of a definition."
   (if (susp-p x)
-      (let ((v (unfold-definition-core (susp-head x))))
-        (and v (run-head v nil (susp-stack x) nil nil :delta)))
+      (let ((c (unfoldable-const (susp-head x))))
+        (and c (multiple-value-bind (v env rest) (unfold-onto (susp-head x) c (susp-stack x))
+                 (run-head v env rest nil nil :delta))))
       (or (stab-get *whnf-core-cache* x 2)
-          (let ((v (unfold-definition-core (get-app-fn x))))
-            (when v
+          (let* ((f (get-app-fn x)) (c (unfoldable-const f)))
+            (when c
               (let ((stack '()) (y x))
                 (loop while (app-p y) do (push (app-arg y) stack) (setf y (app-fn y)))
-                (stab-put *whnf-core-cache* x 2 (run-head v nil stack nil nil :delta))))))))
+                (multiple-value-bind (v env rest) (unfold-onto f c stack)
+                  (stab-put *whnf-core-cache* x 2 (run-head v env rest nil nil :delta)))))))))
 
 (defun get-delta-info (e)
   "Return cinfo if E's head is an unfoldable constant."
