@@ -206,9 +206,11 @@ there is none, put MAKE's value in the empty slot the search ended at."
                           (when ,test (return ,x))))))
                (setf ,i (logand (1+ ,i) ,mask)))))))
 
-(defmacro hashcons (hashform type (x) test make &optional (child-flags 0))
+(defmacro hashcons (hashform type (x) test make &optional (child-flags 0) (input t))
   "MAKE is evaluated with X bound to the hash and FL bound to the node flags
-(child flags, plus +temp+ when the node goes to the scratch table)."
+(child flags, plus +temp+ when the node goes to the scratch table).
+INPUT is false for compound nodes: the importer does not index those, so
+the shared input table rarely holds one and probing it only misses."
   (let ((h (gensym)) (cf (gensym)))
     `(let ((,h (logand ,hashform #xFFFFFFFF)) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
@@ -218,7 +220,7 @@ there is none, put MAKE's value in the empty slot the search ended at."
                   (declare (ignorable ,x) (inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
                   ,make)))
          (declare (inline test make))
-         (or (and *input-tab* (not (logtest ,cf +temp+))
+         (or (and ,input *input-tab* (not (logtest ,cf +temp+))
                   (probe-tab *input-tab* ,h (,x) (test ,x)))
              (if *intern-perm*
                  (probe-or-insert-tab *perm-tab* ,h (,x) (test ,x) (make ,cf))
@@ -311,10 +313,10 @@ key caches that outlive a declaration."
              (hashcons hash app (x)
                        (and (eq (app-fn x) f) (eq (app-arg x) a))
                        (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
-                       (logior (expr-flags f) (expr-flags a)))))
+                       (logior (expr-flags f) (expr-flags a)) nil)))
       (if (or *intern-perm* (null *recent-applications*))
           (intern-app)
-          (let* ((tab *recent-applications*) (i (logand hash 16383)) (app (svref tab i)))
+          (let* ((tab *recent-applications*) (i (logand hash 4095)) (app (svref tab i)))
             (if (and app (eq (app-fn app) f) (eq (app-arg app) a)) app
                 (setf (svref tab i) (intern-app))))))))
 
@@ -323,14 +325,14 @@ key caches that outlive a declaration."
   (hashcons (lam-hash (expr-hash dom) (expr-hash body)) lam (x)
             (and (eq (binder-dom x) dom) (eq (binder-body x) body))
             (%mk-lam (pack-info x (binder-bvr (expr-bvr dom) (expr-bvr body)) fl (bi-code bi)) dom body bname)
-            (logior (expr-flags dom) (expr-flags body))))
+            (logior (expr-flags dom) (expr-flags body)) nil))
 
 (defun mk-pi (dom body &optional bname (bi :default))
   (declare (type expr dom body))
   (hashcons (pi-hash (expr-hash dom) (expr-hash body)) pi (x)
             (and (eq (binder-dom x) dom) (eq (binder-body x) body))
             (%mk-pi (pack-info x (binder-bvr (expr-bvr dom) (expr-bvr body)) fl (bi-code bi)) dom body bname)
-            (logior (expr-flags dom) (expr-flags body))))
+            (logior (expr-flags dom) (expr-flags body)) nil))
 
 (defun mk-binder (lamp dom body &optional bname (bi :default))
   (if lamp (mk-lam dom body bname bi) (mk-pi dom body bname bi)))
@@ -341,7 +343,7 @@ key caches that outlive a declaration."
             (and (eq (let-e-type x) type) (eq (let-e-val x) val) (eq (let-e-body x) body))
             (%mk-let (pack-info x (max (expr-bvr type) (expr-bvr val) (binder-bvr 0 (expr-bvr body))) fl)
                      type val body bname)
-            (logior (expr-flags type) (expr-flags val) (expr-flags body))))
+            (logior (expr-flags type) (expr-flags val) (expr-flags body)) nil))
 
 (defun mk-natlit (n)
   (declare (type unsigned-byte n))
@@ -367,7 +369,7 @@ key caches that outlive a declaration."
   (hashcons (proj-hash sname idx (expr-hash struct)) proj (x)
             (and (eq (proj-sname x) sname) (= (proj-idx x) idx) (eq (proj-struct x) struct))
             (%mk-proj (pack-info x (expr-bvr struct) fl) sname idx struct)
-            (expr-flags struct)))
+            (expr-flags struct) nil))
 
 (defvar *fvar-counter* 0)
 (declaim (type fixnum *fvar-counter*))
