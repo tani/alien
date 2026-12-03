@@ -75,10 +75,9 @@
       (:axiom (check-type-expr (cinfo-type c)))
       ((:def :thm :opaque)
        (check-type-expr (cinfo-type c))
-       (let ((vt (infer (cinfo-value c) nil)))
-         (unless (is-def-eq vt (cinfo-type c))
-           (kfail "declaration type mismatch~%  value has type ~A~%  but is expected to have type ~A"
-                  (expr-to-string vt) (expr-to-string (cinfo-type c))))))
+       (unless (check-has-type (cinfo-value c) (cinfo-type c))
+         (kfail "declaration type mismatch~%  value has type ~A~%  but is expected to have type ~A"
+                (expr-to-string (infer (cinfo-value c) nil)) (expr-to-string (cinfo-type c)))))
       (:quot (check-quot c))
       (:induct (check-inductive-block (cinfo-block c))))))
 

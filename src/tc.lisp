@@ -36,8 +36,13 @@
 (declaim (inline perm-p))
 (defun perm-p (e) (not (logtest (expr-flags e) +temp+)))
 
+(defvar *check-cache* (make-stab))
+(defvar *g-check-cache* (make-stab 4096))
+(declaim (type stab *check-cache* *g-check-cache*)
+         (sb-ext:always-bound *check-cache* *g-check-cache*))
+
 (defun reset-tc-caches ()
-  (mapc #'stab-clear (list *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
+  (mapc #'stab-clear (list *check-cache* *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
                            *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
 
 (defun promote (e)
@@ -217,14 +222,48 @@ expose the next binder)."
           (setf fty (ensure-pi (instantiate-rev fty args (- i j) j))
                 j i))
         (let* ((a (svref args i))
-               (d (if (= j i) (binder-dom fty) (instantiate-rev (binder-dom fty) args (- i j) j)))
-               (aty (infer a nil)))
-          (unless (is-def-eq aty d)
+               (d (if (= j i) (binder-dom fty) (instantiate-rev (binder-dom fty) args (- i j) j))))
+          (unless (check-has-type a d)
             (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
                    (expr-to-string (mk-app-vec f args 0 (1+ i)))
-                   (expr-to-string aty) (expr-to-string d)))
+                   (expr-to-string (infer a nil)) (expr-to-string d)))
           (setf fty (binder-body fty))))
       (instantiate-rev fty args (- n j) j))))
+
+
+(defun check-has-type (e expected)
+  "Check E and return whether its type is definitionally equal to EXPECTED.
+A lambda is checked against a pi binder by binder, which decides the same
+as comparing its inferred pi type with EXPECTED but neither abstracts the
+inferred type nor instantiates it again."
+  (if (not (lam-p e))
+      (is-def-eq (infer e nil) expected)
+      (let ((global (and (perm-p e) (perm-p expected) (not (has-lparam-p e)))))
+        (or (stab-get *check-cache* e expected)
+            (and global (stab-get *g-check-cache* e expected))
+            (let ((r (check-lambda-has-type e expected)))
+              (when r
+                (stab-put *check-cache* e expected t)
+                (when global (stab-put *g-check-cache* e expected t)))
+              r)))))
+
+(defun check-lambda-has-type (e expected)
+  (let ((p (if (pi-p expected) expected (whnf expected))))
+    (if (not (pi-p p))
+        (is-def-eq (infer e nil) expected)
+        (let* ((vec (make-array (min (binder-telescope-length e #'lam-p)
+                                     (binder-telescope-length p #'pi-p))))
+               (n 0))
+          (declare (fixnum n))
+          (loop while (< n (length vec))
+                do (let ((dl (instantiate-rev (binder-dom e) vec n))
+                         (dp (instantiate-rev (binder-dom p) vec n)))
+                     (ensure-sort (infer dl nil))
+                     (unless (is-def-eq dl dp) (return-from check-lambda-has-type nil))
+                     (setf (svref vec n) (mk-fvar dp nil (binder-bname e)))
+                     (incf n)
+                     (setf e (binder-body e) p (binder-body p))))
+          (check-has-type (instantiate-rev e vec n) (instantiate-rev p vec n))))))
 
 (defun infer-app-only (e)
   (multiple-value-bind (f args) (get-app-args e)

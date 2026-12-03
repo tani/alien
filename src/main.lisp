@@ -25,9 +25,26 @@
 (defun report-error (c msg)
   (format *error-output* "~&error: ~A: ~A~%" (name-to-string (cinfo-name c)) msg))
 
+(defvar *slow-threshold* nil
+  "When set (KLEAN_SLOW, in milliseconds), report sequentially checked
+declarations that take longer than this many seconds.")
+
+(defun progress-stats ()
+  "Allocation and GC totals for the progress line, when KLEAN_STATS is set."
+  (when (uiop:getenv "KLEAN_STATS")
+    (format nil "consed ~DM gc ~,2Fs heap ~DM"
+            (floor (sb-ext:get-bytes-consed) 1048576)
+            (/ sb-ext:*gc-run-time* (float internal-time-units-per-second))
+            (floor (sb-kernel:dynamic-usage) 1048576))))
+
 (defun check-one (c &key (verbose nil))
   (when verbose (format *error-output* "~&checking ~A~%" (name-to-string (cinfo-name c))) (finish-output *error-output*))
-  (let ((msg (check-decl-result c)))
+  (let ((msg (if *slow-threshold*
+                 (let* ((t0 (now)) (m (check-decl-result c)) (dt (- (now) t0)))
+                   (when (> dt *slow-threshold*)
+                     (format *error-output* "~&slow ~,3F ~A~%" dt (name-to-string (cinfo-name c))))
+                   m)
+                 (check-decl-result c))))
     (mark-added c)
     (when msg (report-error c msg))
     (null msg)))
@@ -83,6 +100,7 @@
         (*memo-depth* 0)
         (*fvar-counter* *fvar-counter*)
         (*lparams* '())
+        (*check-cache* (make-stab)) (*g-check-cache* (make-stab 4096))
         (*infer-cache* (make-stab)) (*infer-only-cache* (make-stab))
         (*whnf-core-cache* (make-stab)) (*whnf-cache* (make-stab))
         (*eqv-cache* (make-stab)) (*fail-cache* (make-stab))
@@ -143,7 +161,7 @@
                (incf constants (decl-count c))
                (if (check-one c :verbose verbose) (incf ok) (incf bad))
                (when (and progress (not parallel) (zerop (mod (+ ok bad) 10000)))
-                 (format *error-output* "~&  ~D declarations checked (~,1Fs)~%" (+ ok bad) (- (now) t2))))))
+                 (format *error-output* "~&  ~D declarations checked (~,1Fs)~@[ ~A~]~%" (+ ok bad) (- (now) t2) (progress-stats))))))
       (when work
         (let* ((work (coerce (nreverse work) 'simple-vector))
                (results (check-in-parallel work jobs)))
@@ -188,6 +206,10 @@
                      ((and (> (length a) 0) (char= (char a 0) #\-)) (usage))
                      (t (setf file a)))))
     (unless file (usage))
+    (let ((s (uiop:getenv "KLEAN_SLOW")))
+      (when (and s (> (length s) 0)) (setf *slow-threshold* (/ (parse-integer s) 1000d0))))
+    (let ((f (uiop:getenv "KLEAN_GCFILE")))
+      (when (and f (> (length f) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
     (let ((bad
             (if profile
