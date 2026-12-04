@@ -8,7 +8,7 @@
 (defconstant +past+ 4)
 (defconstant +same-fuel+ 512)
 
-(declaim (ftype (function (val val) t) def-eq-core args-eq def-eq-binding)
+(declaim (ftype (function (val val) t) def-eq-core def-eq-reduce args-eq def-eq-binding)
          (ftype (function (val) t) unit-valued))
 
 ;;; ------------------------------------------------------------------
@@ -22,15 +22,24 @@
   (multiple-value-bind (x y) (verdict-order a b)
     (verdicts-get **verdicts** (hash2 (vid x) (vid y)) x y)))
 
-(defun put-verdict (a b r)
-  (multiple-value-bind (x y) (verdict-order a b)
-    (verdicts-put **verdicts** (hash2 (vid x) (vid y)) x y (if r :yes :no))))
+(declaim (inline quick-kinds))
+(defun quick-kinds (a b)
+  "(VALUES DECIDED RESULT) for the cases that the kinds of A and B decide."
+  (let ((k (vkind a)))
+    (if (/= k (vkind b))
+        (values nil nil)
+        (cond ((or (= k +lam+) (= k +pi+)) (values t (def-eq-binding a b)))
+              ((= k +sort+) (values t (level-equiv (vsort-level a) (vsort-level b))))
+              ((= k +nat+) (values t (nat= (vnat-n a) (vnat-n b))))
+              ((= k +str+) (values t (string= (vstr-s a) (vstr-s b))))
+              (t (values nil nil))))))
 
 (defun def-eq-verdict (a b)
-  (let ((k (verdict a b)))
-    (cond ((eq k :yes) t)
-          ((eq k :no) nil)
-          (t (def-eq-slow a b)))))
+  (multiple-value-bind (x y) (verdict-order a b)
+    (let* ((h (hash2 (vid x) (vid y))) (k (verdicts-get **verdicts** h x y)))
+      (cond ((eq k :yes) t)
+            ((eq k :no) nil)
+            (t (def-eq-slow a b h))))))
 
 (declaim (inline def-eq))
 (defun def-eq (a b)
@@ -39,13 +48,19 @@
 
 (defglobal **fuel** 0 fixnum)
 
-(defun def-eq-slow (a b)
+(defun def-eq-slow (a b h)
+  "Whether A and B, which are not EQ and have no verdict, are equal.  H
+hashes their ordered pair."
+  (declare (type (and fixnum unsigned-byte) h))
   (tick)
   (stat :deq-slow)
   (let ((r (or (progn (setf **fuel** +same-fuel+) (same a b))
-               (def-eq-core a b))))
+               ;; DEF-EQ-CORE, but QUICK's tests are known to fail.
+               (multiple-value-bind (d r) (quick-kinds a b)
+                 (if d r (def-eq-reduce a b))))))
     (when (or r (and (/= (vkind a) +lam+) (/= (vkind b) +lam+)))
-      (put-verdict a b r))
+      (multiple-value-bind (x y) (verdict-order a b)
+        (verdicts-put **verdicts** h x y (if r :yes :no))))
     r))
 
 ;;; ------------------------------------------------------------------
@@ -53,6 +68,7 @@
 
 (declaim (ftype (function (t t) t) same same-env))
 
+(declaim (inline same-clo))
 (defun same-clo (body1 typed1 sub1 env1 body2 typed2 sub2 env2)
   (and (eq body1 body2) (eq typed1 typed2) (eq sub1 sub2) (same-env env1 env2)))
 
@@ -115,22 +131,20 @@ scopes share one; nested scopes never do."
   (prog1 (conv-local d) (incf **depth**)))
 
 (defmacro restoring-depth (&body body)
+  "BODY's value, with **DEPTH** restored after it.  A non-local exit leaves
+the depth to its catcher: PROBE-ARGS restores it after an exhausted probe,
+and a rejection ends the declaration (NBE-DECLARATION-RESET zeroes it)."
   (let ((saved (gensym)))
     `(let ((,saved **depth**))
-       (unwind-protect (progn ,@body) (setf **depth** ,saved)))))
+       (prog1 (progn ,@body) (setf **depth** ,saved)))))
 
 (defun quick (a b)
   "(VALUES DECIDED RESULT) for the cheap cases."
-  (when (or (eq a b) (eq (verdict a b) :yes)) (return-from quick (values t t)))
-  (let ((k (vkind a)))
-    (if (/= k (vkind b))
-        (values nil nil)
-        (cond ((or (= k +lam+) (= k +pi+)) (values t (def-eq-binding a b)))
-              ((= k +sort+) (values t (level-equiv (vsort-level a) (vsort-level b))))
-              ((= k +nat+) (values t (nat= (vnat-n a) (vnat-n b))))
-              ((= k +str+) (values t (string= (vstr-s a) (vstr-s b))))
-              (t (values nil nil))))))
+  (if (or (eq a b) (eq (verdict a b) :yes))
+      (values t t)
+      (quick-kinds a b)))
 
+(declaim (inline identical-clo-p))
 (defun identical-clo-p (body1 typed1 sub1 env1 body2 typed2 sub2 env2)
   (and (eq body1 body2) (eq typed1 typed2) (eq sub1 sub2) (eq env1 env2)))
 
@@ -498,40 +512,43 @@ all proofs or unit-like, are all equal."
 
 (defun def-eq-core (a b)
   (multiple-value-bind (d r) (quick a b)
-    (when d (return-from def-eq-core r)))
+    (if d r (def-eq-reduce a b))))
+
+(defun def-eq-reduce (a b)
+  "DEF-EQ-CORE past QUICK."
   ;; Bool.true on the right: compare by evaluating the left.
   (when (and (not (vopen a))
              (= (vkind b) +const+) (eq (vconst-name b) *n-bool-true*)
              (let ((w (whnf a))) (and (= (vkind w) +const+) (eq (vconst-name w) *n-bool-true*))))
-    (return-from def-eq-core t))
+    (return-from def-eq-reduce t))
   (when (and (same-const-app-p a b)
              (let ((h (delta-hint a))) (and h (probe-args a b (probe-budget h)))))
-    (return-from def-eq-core t))
+    (return-from def-eq-reduce t))
   (unless (statically-not-proof a)
     (multiple-value-bind (d r) (proof-irrel a b)
-      (when d (return-from def-eq-core r))))
+      (when d (return-from def-eq-reduce r))))
   (let ((an (whnf-core a)) (bn (whnf-core b)))
     (when (or (not (eq an a)) (not (eq bn b)))
       (multiple-value-bind (d r) (quick an bn)
-        (when d (return-from def-eq-core r))))
+        (when d (return-from def-eq-reduce r))))
     (multiple-value-bind (d r an1 bn1) (lazy-delta an bn)
-      (when d (return-from def-eq-core r))
+      (when d (return-from def-eq-reduce r))
       (setf an an1 bn bn1))
     (let ((ka (vkind an)) (kb (vkind bn)))
       (when (and (= ka +const+) (= kb +const+)
                  (eq (vconst-name an) (vconst-name bn))
                  (levels-equiv* (vconst-levels an) (vconst-levels bn)))
-        (return-from def-eq-core t))
+        (return-from def-eq-reduce t))
       (when (and (= ka +proj+) (= kb +proj+)
                  (eq (vproj-sname an) (vproj-sname bn)) (= (vproj-idx an) (vproj-idx bn))
                  (def-eq (vproj-struct an) (vproj-struct bn)))
-        (return-from def-eq-core t)))
+        (return-from def-eq-reduce t)))
     (let ((ann (whnf-core an)) (bnn (whnf-core bn)))
       (when (or (not (eq ann an)) (not (eq bnn bn)))
-        (return-from def-eq-core (def-eq-core ann bnn))))
+        (return-from def-eq-reduce (def-eq-core ann bnn))))
     (when (or (def-eq-app an bn) (eta an bn) (eta bn an)
               (eta-struct an bn) (eta-struct bn an) (eta-partial an bn))
-      (return-from def-eq-core t))
+      (return-from def-eq-reduce t))
     (multiple-value-bind (d r) (string-expand an bn)
-      (when d (return-from def-eq-core r)))
+      (when d (return-from def-eq-reduce r)))
     (unit-like an bn)))

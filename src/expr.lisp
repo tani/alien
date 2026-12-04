@@ -275,16 +275,17 @@ the shared input table rarely holds one and probing it only misses."
 
 (defmacro with-support ((node bvr) &rest children)
   "NODE, with its support stored when each child's mask (CHILD INFO [SHIFT])
-is known."
-  (let ((e (gensym)) (b (gensym)) (ms (loop repeat (length children) collect (gensym))))
-    `(let ((,e ,node))
-       (when **import-supports**
-         (let ((,b ,bvr))
-           (when (<= 1 ,b +support-bits+)
-             (let ,(loop for m in ms for c in children collect `(,m (child-support ,@c)))
-               (when (and ,@ms)
-                 (setf (expr-checked-type ,e)
-                       (logior ,@(loop for m in ms collect `(the (and fixnum unsigned-byte) ,m)))))))))
+is known.  The mask is computed before NODE is made, so that fewer values
+stay live across its allocation."
+  (let ((e (gensym)) (b (gensym)) (s (gensym)) (ms (loop repeat (length children) collect (gensym))))
+    `(let* ((,s (when **import-supports**
+                  (let ((,b ,bvr))
+                    (when (<= 1 ,b +support-bits+)
+                      (let ,(loop for m in ms for c in children collect `(,m (child-support ,@c)))
+                        (when (and ,@ms)
+                          (logior ,@(loop for m in ms collect `(the (and fixnum unsigned-byte) ,m)))))))))
+            (,e ,node))
+       (when ,s (setf (expr-checked-type ,e) (the (and fixnum unsigned-byte) ,s)))
        ,e)))
 
 (declaim (inline raw-app raw-lam raw-pi))

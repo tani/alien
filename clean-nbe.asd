@@ -15,6 +15,7 @@
                (:file "whnf")
                (:file "conv")
                (:file "infer")
+               (:file "derive")
                (:file "decl"))
   :build-operation "program-op"
   :build-pathname "../../build/clean-nbe"

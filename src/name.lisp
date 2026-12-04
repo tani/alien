@@ -20,20 +20,54 @@
 (defvar *anonymous* (%make-name nil nil 7 0))
 (defvar *name-counter* 1)
 (declaim (type fixnum *name-counter*))
+
+(defun nil-vector (size)
+  "A fresh simple vector of SIZE NILs.  The NILs are stored as raw words,
+four per iteration: NIL lives in static space, so the stores need no card
+marks."
+  (declare (type (unsigned-byte 41) size) (optimize (speed 3) (safety 0)))
+  (let ((vec (make-array size))
+        (w (sb-kernel:get-lisp-obj-address nil)))
+    (declare (type sb-ext:word w))
+    (sb-sys:with-pinned-objects (vec)
+      (let ((sap (sb-sys:sap+ (sb-sys:int-sap (sb-kernel:get-lisp-obj-address vec))
+                              (- (* sb-vm:vector-data-offset sb-vm:n-word-bytes)
+                                 sb-vm:other-pointer-lowtag)))
+            (n4 (* 8 (logand size -4))))
+        (declare (fixnum n4))
+        (do ((o 0 (+ o 32))) ((>= o n4))
+          (declare (fixnum o))
+          (setf (sb-sys:sap-ref-word sap o) w
+                (sb-sys:sap-ref-word sap (+ o 8)) w
+                (sb-sys:sap-ref-word sap (+ o 16)) w
+                (sb-sys:sap-ref-word sap (+ o 24)) w))
+        (do ((o n4 (+ o 8))) ((>= o (* 8 size)))
+          (declare (fixnum o))
+          (setf (sb-sys:sap-ref-word sap o) w))))
+    vec))
+
 ;;; The intern table: open addressing on the name hash, compared by prefix
 ;;; (EQ) and part, so a lookup allocates nothing.
 (defvar *name-table* (make-array 4096 :initial-element nil))
 (defvar *name-count* 0)
 (declaim (type simple-vector *name-table*) (type fixnum *name-count*))
 
-(defun name-table-grow ()
-  (let* ((old *name-table*) (new (make-array (* 2 (length old)) :initial-element nil))
+(defun name-table-grow (&optional (size (* 2 (length *name-table*))))
+  "Rehash the intern table into SIZE (a power of two) slots."
+  (let* ((old *name-table*) (new (nil-vector size))
          (mask (1- (length new))))
     (loop for x across old
           when x do (let ((i (logand (name-hash x) mask)))
                       (loop while (svref new i) do (setf i (logand (1+ i) mask)))
                       (setf (svref new i) x)))
     (setf *name-table* new)))
+
+(defun name-table-reserve (n)
+  "Grow the intern table now so that N more names fit without growing it."
+  (declare (fixnum n))
+  (let ((want (* 2 (+ *name-count* n))))
+    (when (> want (length *name-table*))
+      (name-table-grow (ash 1 (integer-length want))))))
 
 ;;; String parts are always (SIMPLE-ARRAY CHARACTER (*)), so hashing and
 ;;; comparing them needs no dispatch on the element type.

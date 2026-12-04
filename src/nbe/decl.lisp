@@ -10,7 +10,7 @@
   "The sort of TY, checked binder by binder under canonical locals, so that
 the value check reuses the type check's caches."
   (if (or (/= 0 (expr-bvr ty)) (not (pi-p ty))
-          (infer-closed-get **infer-closed** (hash2 (expr-hash ty) 0) ty **id-sub** :check))
+          (infer-closed-get **infer-closed** (hash2 0 (expr-hash ty)) ty **id-sub** :check))
       (check-sort-of ty)
       (restoring-depth
         (let ((mark **scoped**) (env **empty-env**) (e ty) (sorts '()))
@@ -48,7 +48,7 @@ own domain needs no check, since the type is well formed."
   "Check an axiom, definition, theorem or opaque constant."
   (unless **ready** (nbe-reset))
   (nbe-declaration-reset)
-  (setf **uparams** (cinfo-lparams c))
+  (setf **uparams** (canonical-uparams (cinfo-lparams c)))
   (handler-bind ((serious-condition (lambda (e) (declare (ignore e)) (setf **ready** nil))))
     (ecase (cinfo-kind c)
       (:axiom (check-sort-of (cinfo-type c)))

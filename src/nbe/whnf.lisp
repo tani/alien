@@ -5,7 +5,9 @@
 
 (declaim (ftype (function (val) val) whnf-core whnf vtype)
          (ftype (function (val val) t) def-eq)
-         (ftype (function (val) t) is-prop))
+         (ftype (function (val) t) is-prop)
+         (ftype (function (vconst cinfo) t) derive)
+         (ftype (function (t simple-vector) t) fire))
 
 (declaim (inline stuck-local-p))
 (defun stuck-local-p (h)
@@ -47,7 +49,10 @@
               (push x path)
               (let* ((x1 (whnf-core x)) (n (reduce-nat x1)))
                 (when n (setf r n) (return))
-                (let ((u (unfold x1)))
+                ;; While deriving, Nat operations on locals stay folded: the
+                ;; rule leaves them to literal arithmetic.  Nothing is memoized.
+                (when (and **deriving** (opaque-nat-p x1)) (return-from whnf x1))
+                (let ((u (unfold-whnf x1)))
                   (if u (setf x u) (progn (setf r x1) (return))))))
             (dolist (p path) (when (neutral-p p) (setf (vneu-wh (truly-the vneu p)) r)))
             r))))
@@ -55,13 +60,25 @@
 ;;; ------------------------------------------------------------------
 ;;; Delta
 
+;;; Whether a constant unfolds is recorded in it once its name is visible:
+;;; a visible constant stays visible for the rest of the session, which
+;;; checks declarations in order, and its kind and parameters never change.
+
+(defun unfoldable-miss (h)
+  (declare (type vconst h))
+  (let ((c (find-const (vconst-name h))))
+    (and c
+         (setf (vconst-delta h)
+               (and (member (cinfo-kind c) '(:def :thm))
+                    (= (length (cinfo-lparams c)) (length (vconst-levels h)))
+                    c)))))
+
+(declaim (inline unfoldable delta-hint))
 (defun unfoldable (h)
   "The definition or theorem the head H names, when it unfolds at H's levels."
   (and (= (vkind h) +const+)
-       (let ((c (find-const (vconst-name (truly-the vconst h)))))
-         (and c (member (cinfo-kind c) '(:def :thm))
-              (= (length (cinfo-lparams c)) (length (vconst-levels (truly-the vconst h))))
-              c))))
+       (let ((d (vconst-delta (truly-the vconst h))))
+         (if (eql d 0) (unfoldable-miss h) d))))
 
 (defun delta-hint (v)
   (let ((c (unfoldable (head-of v)))) (and c (cinfo-hints c))))
@@ -73,6 +90,15 @@
         (setf (vconst-body h) (ev **empty-env** (mk-sub (cinfo-lparams c) (vconst-levels h)) (cinfo-value c)))
         b)))
 
+(defconstant +hot+ 32)
+
+(declaim (inline count-unfolding))
+(defun count-unfolding (h)
+  (declare (type vconst h))
+  (let ((n (vconst-hot h)))
+    (when (and (typep n 'fixnum) (not **deriving**))
+      (setf (vconst-hot h) (1+ n)))))
+
 (defun unfold (v)
   "V with its head definition unfolded, or NIL."
   (if (< (vkind v) +const+)
@@ -81,8 +107,63 @@
         (if (eql m 0)
             (setf (vneu-uf v)
                   (let* ((h (head-of v)) (c (unfoldable h)))
-                    (and c (let ((b (const-body h c)))
-                             (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b)))))
+                    (and c (progn
+                             (count-unfolding h)
+                             (let ((b (const-body h c)))
+                               (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b))))))
+            m))))
+
+;;; Derived rules (derive.lisp).  A definition unfolded +HOT+ times gets a
+;;; rule that may jump several steps at once.  Only WHNF fires rules: lazy
+;;; delta compares the states plain unfolding goes through.  A fired result
+;;; is not kept as V's unfolding for the same reason.
+
+(defun opaque-nat-p (v)
+  (and (vopen v) (>= (vkind v) +const+)
+       (let ((h (head-of v)))
+         (and (= (vkind h) +const+) (name-nat-op (vconst-name (truly-the vconst h)))))))
+
+(defun nat-backed-p (n)
+  "Whether N is a Nat primitive or one of its auxiliaries, which a rule would
+evaluate structurally where literal arithmetic declined."
+  (or (name-nat-op n)
+      (let ((p (clean::name-prefix n))) (and (typep p 'name) (name-nat-op p)))))
+
+;; DERIVE-CHECK binds this while comparing against plain unfolding, so its
+;; reference cannot recursively fire the rule being checked (or another one).
+(defvar *derive-checking* nil)
+
+(defun hot-rule (h c)
+  "The derived rule of the constant H (naming C), deriving it when H turns hot."
+  (declare (type vconst h))
+  (let ((n (vconst-hot h)))
+    (cond (*derive-checking* nil)
+          ((not (typep n 'fixnum)) (if (eq n :never) nil n))
+          ((or **deriving** (< (the fixnum n) +hot+)) nil)
+          ((nat-backed-p (vconst-name h)) (setf (vconst-hot h) :never) nil)
+          (t (let ((r (derive h c)))
+               (setf (vconst-hot h) (or r :never))
+               r)))))
+
+(defun unfold-whnf (v)
+  "V unfolded one step for WHNF: by the plain unfolding when known, else by
+its head's derived rule when that fires, else by plain unfolding."
+  (if (< (vkind v) +const+)
+      nil
+      (let ((m (vneu-uf (truly-the vneu v))))
+        (if (eql m 0)
+            (let* ((h (head-of v)) (c (unfoldable h)))
+              (if (null c)
+                  (setf (vneu-uf v) nil)
+                  (progn
+                    (count-unfolding h)
+                    (let ((rule (hot-rule h c)))
+                      (or (and rule
+                               #-nbe-derivecheck (fire rule (args-of v))
+                               #+nbe-derivecheck (derive-check v h c (fire rule (args-of v))))
+                          (setf (vneu-uf v)
+                                (let ((b (const-body h c)))
+                                  (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b))))))))
             m))))
 
 ;;; ------------------------------------------------------------------
@@ -187,7 +268,9 @@ constructor applied to its projections, so a major without a weak head
 normal form still reduces."
   (declare (simple-vector args))
   (let ((k (vkind major)))
-    (when (or (= k +nat+) (= k +str+) (ctor-info (head-of major)))
+    (when (or (= k +nat+) (= k +str+) (ctor-info (head-of major))
+              ;; The type of a local is a placeholder while deriving.
+              (and **deriving** (vopen major)))
       (return-from eta-major nil)))
   (let* ((ind (rec-induct rec)) (ctor (and ind (structure-ctor ind))))
     (when ctor
@@ -202,7 +285,7 @@ normal form still reduces."
 
 (defun expose-ctor-when-k (rec e)
   (let ((ind (rec-induct rec)))
-    (if (or (null ind) (null (cinfo-rules rec)))
+    (if (or (null ind) (null (cinfo-rules rec)) (and **deriving** (vopen e)))
         e
         (let* ((ty (whnf (vtype e))) (th (head-of ty)) (np (cinfo-nparams rec)))
           (if (not (and (= (vkind th) +const+) (eq (vconst-name th) ind) (>= (nargs ty) np)))
@@ -213,7 +296,7 @@ normal form still reduces."
 
 (defun expose-ctor-when-structure (ind e)
   (let ((ctor (structure-ctor ind)))
-    (if (or (null ctor) (ctor-info (head-of e)))
+    (if (or (null ctor) (ctor-info (head-of e)) (and **deriving** (vopen e)))
         e
         (let* ((ty (whnf (vtype e))) (th (head-of ty)))
           (if (or (not (and (= (vkind th) +const+) (eq (vconst-name th) ind))) (is-prop ty))

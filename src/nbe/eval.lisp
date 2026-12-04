@@ -129,9 +129,6 @@ only a term points to would be collected), or in the heap without one."
 (defconstant +wide-floor+ 128)
 (defconstant +sparse+ 4)
 
-(declaim (inline env-depth))
-(defun env-depth (env) (if (enode-p env) (enode-depth env) 0))
-
 (defun trim-mask (env mask)
   (declare (type env env) (fixnum mask))
   (let ((n (integer-length mask)) (len (logcount mask)))
@@ -140,16 +137,40 @@ only a term points to would be collected), or in the heap without one."
       (return-from trim-mask env))
     (let* ((h (hash2 (env-id env) mask)) (cache **prune-cache**))
       (or (prune-cache-get cache h env mask)
-          (let ((buf (make-array n)) (open nil) (dummy **dummy**))
-            (declare (dynamic-extent buf))
+          ;; One walk down the run, then the frame below it, hashing as
+          ;; MK-FRAME does; OB gathers the OPEN bits.
+          (let* ((buf **trim-buf**) (dummy **dummy**) (db (val-bits dummy)) (ob 0)
+                 (e env) (j 0) (k (hk)) (acc n) (mm mask))
+            ;; MM is MASK shifted right by J.
+            (declare (fixnum j) (type env e) (type (unsigned-byte 64) k acc)
+                     (type (and fixnum unsigned-byte) db ob mm))
             (stat :prune-miss)
-            (dotimes (j n)
-              (if (logbitp j mask)
-                  (let ((v (env-get env j)))
-                    (raw-set buf j v)
-                    (when (vopen v) (setf open t)))
-                  (raw-set buf j dummy)))
-            (prune-cache-put cache h env mask (mk-frame buf n open)))))))
+            (loop while (and (< j n) (/= 0 (env-depth e)))
+                  do (if (oddp mm)
+                         (let* ((v (enode-head (truly-the enode e))) (b (val-bits v)))
+                           (raw-set buf j v)
+                           (setf acc (hfold-k acc b k) ob (logior ob b)))
+                         (progn (raw-set buf j dummy)
+                                (setf acc (hfold-k acc db k))))
+                     (setf e (enode-tail (truly-the enode e)) mm (ash mm -1))
+                     (incf j))
+            (when (< j n)
+              (let ((vals (eframe-vals (truly-the eframe e))) (j0 j))
+                (declare (fixnum j0))
+                (loop while (< j n)
+                      do (if (oddp mm)
+                             (let ((i (- j j0)))
+                               (declare (fixnum i))
+                               (let* ((v (if (< i (length vals)) (svref vals i) (unbound-bvar j)))
+                                      (b (val-bits (truly-the val v))))
+                                 (raw-set buf j v)
+                                 (setf acc (hfold-k acc b k) ob (logior ob b))))
+                             (progn (raw-set buf j dummy)
+                                    (setf acc (hfold-k acc db k))))
+                         (setf mm (ash mm -1))
+                         (incf j))))
+            (prune-cache-put cache h env mask
+                             (mk-frame-hashed buf n (logbitp 0 ob) (hfin acc))))))))
 
 (defun trim-wide (env idx)
   (declare (type env env) (simple-vector idx))
@@ -192,7 +213,7 @@ only a term points to would be collected), or in the heap without one."
     `(let ((,ss ,s))
        (if (typep ,ss 'fixnum)
            (let ((,m ,ss))
-             (declare (fixnum ,m))
+             (declare (type (unsigned-byte #.+mask-bits+) ,m))
              (loop while (/= ,m 0)
                    do (let ((,j (1- (integer-length (logand ,m (- ,m))))))
                         (declare (fixnum ,j))
@@ -206,21 +227,34 @@ only a term points to would be collected), or in the heap without one."
 cursor (environment and its index) to continue from."
   (declare (fixnum at j))
   (loop
-    (if (enode-p e)
-        (let ((d (enode-depth e)) (k (- j at)))
-          (declare (fixnum d k))
-          (if (< k d)
-              (progn (loop repeat k do (setf e (enode-tail e)))
-                     (return (values (enode-head e) e j)))
-              (setf e (enode-base e) at (+ at d))))
-        (let ((vals (eframe-vals (truly-the eframe e))) (k (- j at)))
-          (declare (fixnum k))
-          (return (values (if (< k (length vals)) (svref vals k) nil) e at))))))
+    (let ((d (env-depth (truly-the env e))) (k (- j at)))
+      (declare (fixnum d k))
+      (cond ((< k d)
+             (loop repeat k do (setf e (enode-tail (truly-the enode e))))
+             (return (values (enode-head (truly-the enode e)) e j)))
+            ((/= d 0) (setf e (enode-base (truly-the enode e)) at (+ at d)))
+            (t (let ((vals (eframe-vals (truly-the eframe e))))
+                 (return (values (if (< k (length vals)) (svref vals k) nil) e at))))))))
 
 (defun agree (a b s)
   "Whether environments A and B hold the same value at every index of S.
 Past a suffix they share, every later index agrees once the last is in range."
+  (declare (type env a b))
   (when (eq s :wide) (return-from agree nil))
+  ;; Every index in both runs: walk them in step.  A node is at its run's
+  ;; depth minus the steps taken, so the walk never leaves the runs.
+  (when (typep s 'fixnum)
+    (let ((m s) (max (1- (integer-length s))))
+      (declare (type (unsigned-byte #.+mask-bits+) m) (fixnum max))
+      (when (and (< max (env-depth a)) (< max (env-depth b)))
+        (loop
+          (when (eq a b) (return-from agree t))
+          (when (and (oddp m)
+                     (not (eq (enode-head (truly-the enode a)) (enode-head (truly-the enode b)))))
+            (return-from agree nil))
+          (setf m (ash m -1))
+          (when (= m 0) (return-from agree t))
+          (setf a (enode-tail (truly-the enode a)) b (enode-tail (truly-the enode b)))))))
   (let ((ia 0) (ib 0)
         (max (if (typep s 'fixnum) (1- (integer-length s)) (svref s (1- (length s))))))
     (declare (fixnum ia ib max))
@@ -232,51 +266,119 @@ Past a suffix they share, every later index agrees once the last is in range."
           (setf a a1 ia ia1 b b1 ib ib1))))
     t))
 
+;;; The open evaluation memo and the projection memo are read and written
+;;; through a SAP to the entry: one load or store per word.  Both vectors
+;;; are in the tables' arena (see NBE-RESET), where nothing moves.
+(defmacro entry-sap (vec b)
+  "A SAP to word B of the simple-vector VEC, which must not move."
+  `(sb-sys:int-sap (logand (+ (sb-kernel:get-lisp-obj-address ,vec)
+                              ,(- (* sb-vm:vector-data-offset sb-vm:n-word-bytes) sb-vm:other-pointer-lowtag)
+                              (the fixnum (* ,b sb-vm:n-word-bytes)))
+                           #xFFFFFFFFFFFFFFFF)))
+(defmacro sap-eq (sap k obj)
+  `(= (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes)) (sb-kernel:get-lisp-obj-address ,obj)))
+(defmacro sap-obj (sap k)
+  `(sb-kernel:%make-lisp-obj (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes))))
+(defmacro sap-put (sap k obj)
+  `(setf (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes)) (sb-kernel:get-lisp-obj-address ,obj)))
+
+;; EVAL-OPEN is a DEFINE-LOSSY table of 2^20 entries [expr sub env value].
+(defmacro eval-open-sap (h) `(entry-sap **eval-open** (* 4 (logand ,h (1- (ash 1 20))))))
+
+(defmacro eval-open-store (h e sub env v)
+  "Store V for (E SUB ENV) in the open evaluation memo; V's value.  All are variables."
+  `(let ((%s (eval-open-sap ,h)))
+     (sap-put %s 0 ,e) (sap-put %s 1 ,sub) (sap-put %s 2 ,env) (sap-put %s 3 ,v)
+     ,v))
+
+(declaim (ftype (function (env sub expr (and fixnum unsigned-byte)) val) ev-open-miss))
+(defun ev-closed-miss (sub e h)
+  (declare (type (and fixnum unsigned-byte) h))
+  (stat :ev-closed-miss)
+  (eval-closed-put **eval-closed** h e sub (ev-miss **empty-env** sub e)))
+
+(defmacro sub-prefix (sub &optional k)
+  "The closed memo hash prefix for SUB, using multiplier K when supplied."
+  (if k `(hfold-k 0 (sub-id ,sub) ,k) `(hfold 0 (sub-id ,sub))))
+
+(defmacro env-prefix (cp env &optional k)
+  "The open memo hash prefix extending CP with ENV."
+  (if k `(hfold-k ,cp (env-id ,env) ,k) `(hfold ,cp (env-id ,env))))
+
+(defmacro ev-memo (env sub e cp op &optional k)
+  "EV of the non-variable term E, with its memo probe inline.  CP and OP are
+(SUB-PREFIX SUB) and (ENV-PREFIX CP ENV), evaluated only when needed.  The
+closed hash is HASH2(SUB-ID,EXPR-HASH), and the open hash extends that prefix
+with ENV-ID before EXPR-HASH, exactly HASH3(SUB-ID,ENV-ID,EXPR-HASH)."
+  `(if (= 0 (expr-bvr ,e))
+       (let ((%h ,(if k `(hfin (hfold-k ,cp (expr-hash ,e) ,k))
+                      `(hfin (hfold ,cp (expr-hash ,e))))))
+         (stat :ev-closed)
+         (or (eval-closed-get **eval-closed** %h ,e ,sub) (ev-closed-miss ,sub ,e %h)))
+       (let ((%h ,(if k `(hfin (hfold-k ,op (expr-hash ,e) ,k))
+                      `(hfin (hfold ,op (expr-hash ,e))))))
+         (stat :ev-open)
+         (or (eval-open-get **eval-open** %h ,e ,sub ,env)
+             (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e %h))))))
+
+(defmacro ev-inline (env sub e cp op &optional k)
+  "EV with the memo probe inline.  ENV, SUB and E are variables."
+  `(if (bvar-p ,e) (env-get ,env (bvar-idx ,e)) (ev-memo ,env ,sub ,e ,cp ,op ,k)))
+
+(defun ev-compound (env sub e)
+  (with-hk (%k)
+    (let ((cp (sub-prefix sub %k)))
+      (ev-memo env sub e cp (env-prefix cp env %k) %k))))
+
+(declaim (ftype (function (env sub app) val) ev-app) (inline ev-app))
+(defun ev-app (env sub e)
+  (declare (type app e))
+  (let ((n 1) (f (app-fn e)))
+    (declare (fixnum n))
+    (loop while (app-p f) do (incf n) (setf f (app-fn (truly-the app f))))
+    (with-args (stk base end n)
+      (with-hk (%hk)
+        (let* ((x e) (i end) (cp (sub-prefix sub %hk)) (op (env-prefix cp env %hk)))
+          (declare (fixnum i))
+          ;; Arguments are evaluated last to first, as the spine is walked.
+          (loop (let ((a (app-arg (truly-the app x))))
+                  ;; The value first: STK and I need not survive a miss's call.
+                  (let ((v (ev-inline env sub a cp op %hk)))
+                    (decf i)
+                    (raw-set stk i v))
+                  (setf x (app-fn (truly-the app x)))
+                  (when (eq x f) (return))))
+          ;; X is the head now.  A neutral head takes the arguments at once.
+          (let* ((fv (ev-inline env sub x cp op %hk)) (vk (vkind fv)))
+            (cond ((= vk +app+)
+                   (mk-app (vapp-head (truly-the vapp fv)) (vapp-args (truly-the vapp fv)) stk base end))
+                  ((>= vk +const+) (mk-app fv #() stk base end))
+                  (t (apply-args fv stk base end)))))))))
+
 (defun ev-open-miss (env sub e h)
   "Evaluate the open term E on a memo miss.  An application evaluated last in
 an environment that agrees with ENV on every slot E reads has the same value."
   (declare (type (and fixnum unsigned-byte) h))
   (if (app-p e)
       (let* ((vec **eval-proj**)
-             (b (* 4 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +proj-bits+))))))
+             (b (* 4 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +eval-proj-bits+))))))
         (declare (fixnum b))
         (stat :eproj)
         (if (and (eq (svref vec b) e) (eq (svref vec (+ b 1)) sub)
                  (agree (svref vec (+ b 2)) env (support e)))
-            (progn (stat :eproj-hit)
-                   (eval-open-put **eval-open** h e sub env (svref vec (+ b 3))))
-            (let ((v (ev-miss env sub e)))
-              (raw-set vec b e) (raw-set vec (+ b 1) sub) (raw-set vec (+ b 2) env) (raw-set vec (+ b 3) v)
-              (eval-open-put **eval-open** h e sub env v))))
-      (eval-open-put **eval-open** h e sub env (ev-miss env sub e))))
-
-(defun ev-compound (env sub e)
-  (if (= 0 (expr-bvr e))
-      (let ((h (hash2 (expr-hash e) (sub-id sub))))
-        (stat :ev-closed)
-        (or (eval-closed-get **eval-closed** h e sub)
-            (progn (stat :ev-closed-miss)
-                   (eval-closed-put **eval-closed** h e sub (ev-miss **empty-env** sub e)))))
-      (let ((h (hash3 (expr-hash e) (sub-id sub) (env-id env))))
-        (stat :ev-open)
-        (or (eval-open-get **eval-open** h e sub env)
-            (progn (stat :ev-open-miss)
-                   (ev-open-miss env sub e h))))))
-
-(defun ev-app (env sub e)
-  (declare (type app e))
-  (let ((n 0) (f e))
-    (declare (fixnum n))
-    (loop while (app-p f) do (incf n) (setf f (app-fn (truly-the app f))))
-    ;; Arguments are evaluated last to first, as the spine is walked.
-    (let ((args (make-array n)) (x e))
-      (declare (dynamic-extent args))
-      (loop for i of-type fixnum from (1- n) downto 0
-            do (raw-set args i (ev env sub (app-arg (truly-the app x))))
-               (setf x (app-fn (truly-the app x))))
-      (apply-args (ev env sub f) args 0 n))))
+            (let ((v (svref vec (+ b 3))))
+              (stat :eproj-hit)
+              (eval-open-store h e sub env v))
+            (let ((v (progn (tick) (ev-app env sub e))))
+              ;; The evaluation moved nothing: VEC is in the arena.
+              (let ((s (entry-sap vec b)))
+                (sap-put s 0 e) (sap-put s 1 sub) (sap-put s 2 env) (sap-put s 3 v))
+              (eval-open-store h e sub env v))))
+      (let ((v (ev-miss env sub e)))
+        (eval-open-store h e sub env v))))
 
 (defun ev-miss (env sub e)
+  (declare (notinline ev-app))
   (tick)
   (expr-case e
     (app (ev-app env sub e))
@@ -308,12 +410,13 @@ an environment that agrees with ENV on every slot E reads has the same value."
 (defun force (l)
   (declare (type lazy l))
   (or (lazy-val l)
-      (setf (lazy-val l) (ev (lazy-env l) (lazy-sub l) (lazy-expr l)))))
+      (setf (lazy-val l) (let ((env (lazy-env l)) (sub (lazy-sub l)) (e (lazy-expr l)))
+                           (ev-inline env sub e (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))
 
 (defun inst (env sub body typed x)
   "The body of a closure at X."
   (let ((env (env-push env x)))
-    (if typed (infer env sub body :only) (ev env sub body))))
+    (if typed (infer env sub body :only) (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))
 
 (declaim (inline inst-pi))
 (defun inst-pi (p x)
@@ -340,17 +443,17 @@ an environment that agrees with ENV on every slot E reads has the same value."
                              do (setf env (env-push env (svref args i))
                                       body (binder-body (truly-the lam body)))
                                 (incf i))
-                       (setf f (ev env (vlam-sub l) body))))))
+                       (setf f (let ((sub (vlam-sub l)))
+                                  (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))))
               ((= k +app+)
                (return (mk-app (vapp-head (truly-the vapp f)) (vapp-args (truly-the vapp f)) args i end)))
               ((>= k +const+) (return (mk-app f #() args i end)))
               (t (kfail "function expected")))))))
 
 (defun apply1 (f x)
-  (let ((args (make-array 1)))
-    (declare (dynamic-extent args))
-    (raw-set args 0 x)
-    (apply-args f args 0 1)))
+  (with-args (stk base end 1)
+    (raw-set stk base x)
+    (apply-args f stk base end)))
 
 (defun apply-vec (f args)
   (declare (simple-vector args))
