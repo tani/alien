@@ -668,6 +668,13 @@ SUBST[START..START+N) lists the values outermost binder first."
 (defun make-subst-cache () (make-array (* +subst-record+ 32768) :initial-element nil))
 (defvar *subst-cache* (make-subst-cache))
 (declaim (type simple-vector *subst-cache*) (sb-ext:always-bound *subst-cache*))
+;; The records fill 4 MB, so reading one usually misses the L2 cache, and
+;; most probes find another substitution there.  A 32-bit tag per record,
+;; kept apart in 128 KB, turns those probes away without the record.
+(deftype subst-tags () '(simple-array (unsigned-byte 32) (32768)))
+(defun make-subst-tags () (make-array 32768 :element-type '(unsigned-byte 32) :initial-element 0))
+(defvar *subst-tags* (make-subst-tags))
+(declaim (type subst-tags *subst-tags*) (sb-ext:always-bound *subst-tags*))
 
 (declaim (inline expr-hash*))
 (defun expr-hash* (v) (if v (expr-hash v) 0))
@@ -684,15 +691,21 @@ SUBST[START..START+N) lists the values outermost binder first."
                  (mk-bvar (- idx n)))))
           (t
            (let* ((end (+ start n))
-                  (i (* +subst-record+ (logand 32767 (logxor (expr-hash e) (expr-hash* (svref subst (- end 1)))))))
+                  (h1 (expr-hash e)) (h2 (expr-hash* (svref subst (- end 1))))
+                  (slot (logand 32767 (logxor h1 h2)))
+                  (tag (logand #xFFFFFFFF (+ h1 (* 40503 h2) k)))
+                  (tags *subst-tags*)
+                  (i (* +subst-record+ slot))
                   (tab *subst-cache*))
-             (declare (fixnum end i))
-             (if (and (eq (svref tab i) e) (eql (svref tab (+ i 1)) k)
+             (declare (fixnum end i slot) (type (unsigned-byte 32) h1 h2 tag))
+             (if (and (= (aref tags slot) tag)
+                      (eq (svref tab i) e) (eql (svref tab (+ i 1)) k)
                       (loop for j of-type fixnum from 0 below k
                             always (eq (svref tab (+ i 3 j)) (svref subst (- end 1 j)))))
                  (svref tab (+ i 2))
                  (let ((r (instantiate-slice e subst n start)))
-                   (setf (svref tab i) e (svref tab (+ i 1)) k (svref tab (+ i 2)) r)
+                   (setf (aref tags slot) tag
+                         (svref tab i) e (svref tab (+ i 1)) k (svref tab (+ i 2)) r)
                    (dotimes (j k) (setf (svref tab (+ i 3 j)) (svref subst (- end 1 j))))
                    r)))))))
 
