@@ -53,8 +53,6 @@
   (ctors nil :type list)
   (recs nil :type list))
 
-(defvar *quot-initialized* nil)
-
 (defvar *visible-limit* most-positive-fixnum
   "Only constants of declarations before this position are visible.  The
 parallel checker adds every declaration first and then checks declaration

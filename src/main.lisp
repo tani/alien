@@ -7,8 +7,6 @@
 
 ;;; Command line driver.
 
-(defvar *stats* (list :checked 0 :failed 0))
-
 (declaim (inline now))
 (defun now ()
   "Seconds since an arbitrary origin, as a double-float."
@@ -164,6 +162,39 @@ declarations that take longer than this many seconds.")
     (unwind-protect (funcall fn)
       (dolist (e *checked-nodes*) (setf (expr-checked-type e) nil)))))
 
+;;; The global tables and caches as they are before the first run.  The main
+;;; thread fills them while it imports the input and checks the inductive
+;;; types, and the workers read them, so CHECK resets them with SETF (a
+;;; binding would not reach the workers): before a run, and after it, before
+;;; it frees the import arena they point into.
+(defun reset-state ()
+  (setf *name-table* (make-array 4096 :initial-element nil) *name-count* 0 *name-counter* 1
+        (name-decl *anonymous*) nil
+        *level-table* (make-hash-table :test 'eql) *input-levels* nil
+        *normalize-cache* (make-hash-table :test 'eq) *leq-cache* (make-hash-table :test 'eql)
+        *perm-tab* (make-htab (expt 2 16)) *temp-tab* (make-htab 4096 t) *input-tab* nil
+        *const-tab* (make-htab 1024) *const-input-tab* nil
+        *recent-applications* nil *fvar-counter* 0
+        *memo-pool* (make-array 8 :adjustable t :fill-pointer 0)
+        *subst-cache* (make-subst-cache) *subst-tags* (make-subst-tags)
+        *universe-substitutions* nil *universe-keys* nil
+        *visible-limit* most-positive-fixnum *lparams* '() *previous-decl* nil
+        *rec-rhs-cache* (make-stab) *check-cache* (make-stab) *g-check-cache* (make-stab 4096)
+        *infer-cache* (make-stab) *infer-only-cache* (make-stab)
+        *whnf-core-cache* (make-stab) *whnf-cache* (make-stab)
+        *eqv-cache* (make-stab) *fail-cache* (make-stab)
+        *const-type-cache* (make-stab) *const-value-cache* (make-stab)
+        *global-const-type-cache* (make-stab 65536) *global-const-value-cache* (make-stab 65536)
+        *g-infer-only-cache* (make-stab 65536)
+        *g-whnf-cache* (make-stab 65536) *g-eqv-cache* (make-stab 65536)
+        *check-token* nil *scope-tokens* (make-hash-table :test 'equal) *checked-nodes* nil
+        *prefix-cache* (make-array (* 4 8192) :initial-element nil)
+        *occurs-cache* (make-array (* 2 8192) :initial-element nil)
+        *materialize-cache* (make-materialize-cache)
+        *negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
+  (fill *key-slot-bytes* nil)
+  (init-globals))
+
 ;;; A large input conses little on the heap while it is checked (about 1 GB
 ;;; over all of Mathlib: the inductive types, checked in the main loop, and
 ;;; what the workers keep outside their arenas), yet each collection then
@@ -234,17 +265,41 @@ declarations that take longer than this many seconds.")
       (if (= jobs 1)
           (let ((*log-checked-nodes* t)) (worker))
           (let ((threads (loop repeat (min jobs n)
-                               collect (sb-thread:make-thread #'worker :name "clean worker"))))
-            (mapc #'sb-thread:join-thread threads))))
+                               collect (sb-thread:make-thread #'worker :name "clean worker")))
+                (joined nil))
+            ;; On a non-local exit (an interrupt in the REPL), stop handing
+            ;; out work and wait: the workers read the imported terms, which
+            ;; the caller frees next.
+            (unwind-protect
+                 (progn (mapc #'sb-thread:join-thread threads) (setf joined t))
+              (unless joined
+                (setf (car next) n)
+                (dolist (th threads) (sb-thread:join-thread th :default nil)))))))
     results))
 
-;; MAIN owns one input and exits after checking it. Keep that input alive
-;; for the process lifetime; library calls allocate in the normal heap.
-(defvar *cli-import-arena* nil)
+;;; The imported terms, names and declarations live as long as the run, so
+;;; they go to an arena of their own, which the collector does not trace.
+;;; MAIN keeps it until the process exits; CHECK frees it after the run.
+(defvar *import-arena* nil)
+
+(defun new-import-arena ()
+  (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
+
 (defun load-check-input (path)
-  (if (typep *cli-import-arena* 'sb-vm:arena)
-      (sb-vm:with-arena (*cli-import-arena*) (load-ndjson path))
-      (load-ndjson path)))
+  (let ((arena *import-arena*))
+    (if (typep arena 'sb-vm:arena)
+        ;; SB-VM:WITH-ARENA, except that a condition leaves the arena before a
+        ;; handler or the debugger runs, so that nothing they keep is in
+        ;; memory that CHECK frees afterwards.  (Leaving it twice is an error;
+        ;; UNUSE-ARENA does nothing outside an arena.)
+        (progn
+          (sb-vm:switch-to-arena arena)
+          (unwind-protect
+               (handler-bind ((serious-condition
+                                (lambda (c) (declare (ignore c)) (sb-vm:unuse-arena))))
+                 (load-ndjson path))
+            (sb-vm:unuse-arena)))
+        (load-ndjson path))))
 
 (defun check-file (path &key only limit verbose (progress t) (skip 0) (jobs 1))
   (declare (type (or null fixnum) limit) (fixnum skip jobs))
@@ -327,6 +382,18 @@ declarations that take longer than this many seconds.")
   (ignore-errors
    (setf (sb-alien:extern-alien "small_generation_limit" sb-alien:char) 7)))
 
+(defun call-with-tuned-gc (fn)
+  "Call FN with the settings of TUNE-GC, then restore the previous ones."
+  (declare (function fn))
+  (let ((nursery (sb-ext:bytes-consed-between-gcs))
+        (gen1 (sb-ext:generation-bytes-consed-between-gcs 1))
+        (limit (ignore-errors (sb-alien:extern-alien "small_generation_limit" sb-alien:char))))
+    (unwind-protect (progn (tune-gc) (funcall fn))
+      (setf (sb-ext:bytes-consed-between-gcs) nursery
+            (sb-ext:generation-bytes-consed-between-gcs 1) gen1)
+      (when limit
+        (setf (sb-alien:extern-alien "small_generation_limit" sb-alien:char) limit)))))
+
 ;;; SBCL maps the whole dynamic space read-write-execute, because code
 ;;; objects live there.  On aarch64 Linux the first touch of an executable
 ;;; page also synchronises the instruction cache, which makes a page fault
@@ -381,6 +448,46 @@ declarations that take longer than this many seconds.")
                                 (heap-mprotect (car r) (cdr r) 7))) ; PROT_ALL
                             (apply f args))))))
 
+;;; ------------------------------------------------------------------
+;;; Entry points: CHECK in a REPL, TOPLEVEL in the executable.
+
+(defun check (path &key (jobs (min 8 (cpu-count))) only limit (skip 0) verbose (progress t))
+  "Check the Lean export at PATH (NDJSON format 3.1.0 or 3.2.0, as written by
+leanexport).  Return T when every declaration is accepted, else NIL.
+Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
+
+  JOBS      worker threads (default: the number of CPUs, at most 8)
+  ONLY      a list of declaration names (strings) to check; the rest are
+            added unchecked
+  LIMIT     stop after this many declarations
+  SKIP      add the first SKIP declarations unchecked
+  VERBOSE   print each name before checking it (checks on one thread)
+  PROGRESS  report every 10,000 declarations when checking on one thread"
+  (check-type jobs (integer 1 1024))
+  (check-type limit (or null (and fixnum unsigned-byte)))
+  (check-type skip (and fixnum unsigned-byte))
+  (check-type only list)
+  (advise-huge-pages sb-vm:dynamic-space-start (sb-ext:dynamic-space-size)) ; as MAIN does
+  (let ((file (truename path))          ; a missing file is an ordinary FILE-ERROR
+        (arena (new-import-arena))
+        (bad nil))
+    (unwind-protect
+         (handler-case
+             (call-with-tuned-gc
+              (lambda ()
+                (reset-state)
+                (let ((*import-arena* arena))
+                  (setf bad (check-file file :jobs jobs :only only :limit limit :skip skip
+                                             :verbose verbose :progress progress)))))
+           (kernel-error (e)              ; the input itself is rejected
+             (format *error-output* "~&~:[fatal~;error~]: ~A~%"
+                     (typep e 'invalid-declaration) (kernel-error-message e))))
+      (reset-state)
+      (when (typep arena 'sb-vm:arena)
+        (sb-sys:without-gcing (sb-vm:destroy-arena arena)))
+      (sb-ext:gc :full t))
+    (eql bad 0)))
+
 (declaim (ftype (function () nil) usage)) ; exits
 (defun usage ()
   (format *error-output* "usage: clean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
@@ -418,7 +525,7 @@ declarations that take longer than this many seconds.")
     (tune-gc)
     (unless (uiop:getenv "CLEAN_HEAP_EXEC") (heap-noexec))
     (advise-huge-pages sb-vm:dynamic-space-start (sb-ext:dynamic-space-size))
-    (let* ((*cli-import-arena* (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
+    (let* ((*import-arena* (new-import-arena))
            (bad
             (if profile
                 (let ((result nil))

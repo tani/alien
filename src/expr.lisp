@@ -249,8 +249,6 @@ the shared input table rarely holds one and probing it only misses."
 ;;; ------------------------------------------------------------------
 ;;; Constructors
 
-(defvar *bvar-cache* (make-array 64 :initial-element nil :adjustable t :fill-pointer 0))
-
 ;;; The constructors take the children's info words (hash, bound variable
 ;;; range, flags). The importer reads these from its expression table.
 

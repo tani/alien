@@ -1,5 +1,7 @@
 ;;;; clean (CL-Lean) — a Lean 4 kernel checker for olean-export NDJSON.
 ;;;;
+;;;; In a REPL: (asdf:load-system :clean), then (lean:check "file.ndjson").
+;;;;
 ;;;; Build the standalone executable (build/clean) with `make build`, which
 ;;;; compiles the system in one SBCL process and then runs
 ;;;;   sbcl --dynamic-space-size 16GB --control-stack-size 64MB \
@@ -29,7 +31,7 @@
                (:file "main"))
   :build-operation "program-op"
   :build-pathname "../build/clean"
-  :entry-point "clean:toplevel"
+  :entry-point "clean::toplevel"
   :in-order-to ((test-op (test-op "clean/tests"))))
 
 (defsystem "clean/tests"
