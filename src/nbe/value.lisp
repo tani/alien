@@ -435,7 +435,7 @@ SPEC is NAME, or (NAME :BARRIER T) for a table that may live on the heap
 (define-mtab level-substs level sub)
 (define-mtab rec-inducts name)
 (define-lossy env-cache 16 val env)
-(define-lossy eval-open 16 expr sub env)
+(define-lossy eval-open 20 expr sub env)
 (define-lossy inst-cache 16 pi arg)
 (define-lossy prune-cache 12 env mask)
 
