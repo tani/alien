@@ -294,17 +294,31 @@ the shared input table rarely holds one and probing it only misses."
             (%mk-sort (pack-info x 0 fl) l)
             (if (level-has-param l) +has-lparam+ 0)))
 
+;; Constants have tables of their own: the imported ones, and those a worker
+;; makes (universe instances), which stay far smaller than the tables of
+;; compound nodes and so mostly in cache.
+(defvar *const-tab* (make-htab 1024))
+(defvar *const-input-tab* nil)
+(declaim (type htab *const-tab*) (type (or null htab) *const-input-tab*)
+         (sb-ext:always-bound *const-tab* *const-input-tab*))
+
 (defun mk-const (n ls)
   "Constants are leaves; they always go to the permanent table, so they can
 key caches that outlive a declaration."
-  (let ((*intern-perm* t))
-   (hashcons (mix (mix 7 (name-hash n)) (levels-hash ls)) const (x)
-            (and (eq (const-name x) n) (let ((a (const-levels x)) (b ls))
-                                         (loop (cond ((null a) (return (null b)))
-                                                     ((null b) (return nil))
-                                                     ((not (eq (pop a) (pop b))) (return nil))))))
-            (%mk-const (pack-info x 0 fl) n ls)
-            (if (some #'level-has-param ls) +has-lparam+ 0))))
+  (let ((h (logand (mix (mix 7 (name-hash n)) (levels-hash ls)) #xFFFFFFFF)))
+    (declare (type (unsigned-byte 32) h))
+    (flet ((test (x)
+             (let ((x (truly-the const x)))
+               (and (eq (const-name x) n)
+                    (let ((a (const-levels x)) (b ls))
+                      (loop (cond ((null a) (return (null b)))
+                                  ((null b) (return nil))
+                                  ((not (eq (pop a) (pop b))) (return nil)))))))))
+      (declare (inline test))
+      (or (let ((in *const-input-tab*)) (and in (probe-tab in h (x) (test x))))
+          (probe-or-insert-tab *const-tab* h (x) (test x)
+                               (%mk-const (pack-info h 0 (if (some #'level-has-param ls) +has-lparam+ 0))
+                                          n ls))))))
 
 (defun intern-app (f a hash)
   (declare (type expr f a) (type (unsigned-byte 32) hash))
