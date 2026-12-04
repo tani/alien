@@ -270,6 +270,33 @@ lists of them) and T."
     (hfin h)))
 
 ;;; ------------------------------------------------------------------
+;;; Stores without the collector's card mark, for vectors it scans whole
+;;; anyway: those in an arena (the session tables: NBE-RESET puts them in
+;;; one), on the stack, or allocated since the last allocation point.  The
+;;; value passes through a raw register, which is sound while no other
+;;; thread can move it meanwhile: the checker runs on one thread, and most
+;;; values are in arenas, where nothing moves.
+
+(defmacro raw-set (vec i val)
+  `(setf (sb-kernel:%vector-raw-bits ,vec ,i) (sb-kernel:get-lisp-obj-address ,val)))
+(defmacro svref-set (vec i val) `(setf (svref ,vec ,i) ,val))
+
+;;; When no arena is current (a small input is checked without a worker
+;;; arena), the tables go to the checker's own.
+(defglobal **table-arena** nil)
+
+(defun table-arena ()
+  (or **table-arena** (setf **table-arena** (sb-vm:new-arena (ash 1 26) (ash 1 26) 1000))))
+
+(defmacro in-table-arena (&body body)
+  "BODY's value, allocated in the current arena, or in the table arena."
+  `(flet ((body () ,@body))
+     (declare (dynamic-extent #'body))
+     (if (sb-vm::arena-p (sb-vm::thread-current-arena))
+         (body)
+         (sb-vm:with-arena ((table-arena)) (body)))))
+
+;;; ------------------------------------------------------------------
 ;;; Tables.  An MTAB is open-addressed on a flat vector of entries
 ;;; [hash key... value]; 0 in the hash slot marks a free entry, so a new
 ;;; vector needs no fill (fresh memory is zeroed).  Stored hashes carry
@@ -299,7 +326,7 @@ lists of them) and T."
   #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" (mtab-stride tab) (* 2 (1+ (mtab-mask tab))) (mtab-count tab))
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
          (n (* (if (< (mtab-mask tab) (ash 1 21)) 8 2) (1+ (mtab-mask tab)))) (mask (1- n))
-         (new (make-array (* stride n) :initial-element 0)))
+         (new (in-table-arena (make-array (* stride n) :initial-element 0))))
     (declare (simple-vector old new) (fixnum stride n mask))
     (when (>= (mtab-hint tab) 0) (setf (aref **size-hints** (mtab-hint tab)) n))
     (loop for b of-type fixnum from 0 below (length old) by stride
@@ -310,7 +337,7 @@ lists of them) and T."
                       (loop until (eql (svref new (* i stride)) 0) do (stat :grow-probe) (setf i (logand (1+ i) mask)))
                       (let ((d (* i stride)))
                         (declare (fixnum d))
-                        (dotimes (k stride) (setf (svref new (+ d k)) (svref old (+ b k)))))))
+                        (dotimes (k stride) (raw-set new (+ d k) (svref old (+ b k)))))))
     (setf (mtab-vec tab) new (mtab-mask tab) mask)))
 
 (defun mtab-clear (tab)
@@ -318,10 +345,15 @@ lists of them) and T."
     (fill (mtab-vec tab) 0)
     (setf (mtab-count tab) 0)))
 
-(defmacro define-mtab (name &rest keys)
+(defmacro define-mtab (spec &rest keys)
   "Define NAME-GET (TAB HASH KEY...) and NAME-PUT (TAB HASH KEY... VALUE).
-Each key is a variable or (VARIABLE TEST); the default test is EQ."
-  (let* ((n (length keys)) (stride (+ n 2))
+SPEC is NAME, or (NAME :BARRIER T) for a table that may live on the heap
+(stores into the others skip the card mark).  Each key is a variable or
+(VARIABLE TEST); the default test is EQ."
+  (let* ((name (if (consp spec) (first spec) spec))
+         (barrier (and (consp spec) (getf (rest spec) :barrier)))
+         (set (if barrier 'svref-set 'raw-set))
+         (n (length keys)) (stride (+ n 2))
          (vars (mapcar (lambda (k) (if (consp k) (first k) k)) keys))
          (tests (mapcar (lambda (k) (if (consp k) (second k) 'eq)) keys))
          (get (symbolicate name "-GET")) (put (symbolicate name "-PUT"))
@@ -349,15 +381,16 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
            (loop (let* ((%b (* %i ,stride)) (%eh (svref %vec %b)))
                    (declare (fixnum %b))
                    (cond ((eql %eh 0)
-                          (setf (svref %vec %b) %h
-                                ,@(loop for v in vars for j from 1 collect `(svref %vec (+ %b ,j)) collect v)
-                                (svref %vec (+ %b ,(1+ n))) %value)
+                          (setf (svref %vec %b) %h)
+                          ,@(loop for v in vars for j from 1 collect `(,set %vec (+ %b ,j) ,v))
+                          (,set %vec (+ %b ,(1+ n)) %value)
                           (incf (mtab-count %tab))
                           (return %value))
                          ((and (eq %eh %h)
                                ,@(loop for v in vars for tst in tests for j from 1
                                        collect `(,tst (svref %vec (+ %b ,j)) ,v)))
-                          (return (setf (svref %vec (+ %b ,(1+ n))) %value)))))
+                          (,set %vec (+ %b ,(1+ n)) %value)
+                          (return %value))))
                  (setf %i (logand (1+ %i) %mask))))))))
 
 ;;; A lossy table is direct-mapped: a colliding entry replaces the old one.
@@ -378,8 +411,9 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
          (declare (simple-vector %vec) (type (and fixnum unsigned-byte) %h))
          (let ((%b (* (logand %h ,(1- size)) ,stride)))
            (declare (fixnum %b))
-           (setf ,@(loop for v in vars for j from 0 collect `(svref %vec (+ %b ,j)) collect v)
-                 (svref %vec (+ %b ,n)) %value))))))
+           ,@(loop for v in vars for j from 0 collect `(raw-set %vec (+ %b ,j) ,v))
+           (raw-set %vec (+ %b ,n) %value)
+           %value)))))
 
 (define-mtab sorts level)
 (define-mtab consts name (levels levels=))
@@ -463,7 +497,13 @@ with the same HINT grew to in the last session."
 
 (defun nbe-reset ()
   "Fresh tables: before the first declaration, in a new worker arena, and
-after a rejection."
+after a rejection.  They must be in an arena (see RAW-SET); the table arena
+is emptied first when it holds them."
+  (unless (sb-vm::arena-p (sb-vm::thread-current-arena))
+    (sb-sys:without-gcing (sb-vm:rewind-arena (table-arena))))
+  (in-table-arena (reset-tables)))
+
+(defun reset-tables ()
   (setf **sorts** (sized 10 make-sorts 256) **consts** (sized 0 make-consts (scaled 16384))
         **nats** (sized 17 make-nats 256) **strs** (sized 18 make-strs 64)
         **projs** (sized 1 make-projs (scaled 4096)) **lams** (sized 2 make-lams (scaled 16384))
@@ -602,10 +642,10 @@ budgets share the outermost one."
             (setf i (logand (1+ i) mask))))
     (stat :app-miss)
     (let ((va (make-array n)) (open (vopen head)))
-      (dotimes (j m) (let ((a (svref sp j))) (setf (svref va j) a) (when (vopen a) (setf open t))))
+      (dotimes (j m) (let ((a (svref sp j))) (raw-set va j a) (when (vopen a) (setf open t))))
       (loop for j of-type fixnum from m below n
             for k of-type fixnum from start
-            do (let ((a (svref args k))) (setf (svref va j) a) (when (vopen a) (setf open t))))
+            do (let ((a (svref args k))) (raw-set va j a) (when (vopen a) (setf open t))))
       (let ((v (%vapp (value-bits +app+ open) head va)))
         (vtab-insert **apps** h v)
         v)))))
@@ -616,7 +656,8 @@ budgets share the outermost one."
   (let* ((vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
     (declare (fixnum i mask) (simple-vector vec))
     (loop (when (eql (svref vec (* i 2)) 0)
-            (setf (svref vec (* i 2)) h (svref vec (1+ (* i 2))) v)
+            (setf (svref vec (* i 2)) h)
+            (raw-set vec (1+ (* i 2)) v)
             (incf (mtab-count tab))
             (return v))
           (setf i (logand (1+ i) mask)))))
@@ -652,10 +693,10 @@ budgets share the outermost one."
 (defun env-collapse (env v)
   "A frame for V pushed on ENV, whose run is full."
   (let* ((n (1+ (env-size env))) (buf (make-array n)) (open (vopen v)))
-    (setf (svref buf 0) v)
+    (raw-set buf 0 v)
     (loop for i of-type fixnum from 1 below n
           do (let ((x (env-get env (1- i))))
-               (setf (svref buf i) x)
+               (raw-set buf i x)
                (when (vopen x) (setf open t))))
     (mk-frame buf n open)))
 

@@ -131,7 +131,7 @@
 ;;; ------------------------------------------------------------------
 ;;; Zeta: a let-bound local replaced by its value
 
-(define-mtab zeta-memo val)
+(define-mtab (zeta-memo :barrier t) val)
 
 (defun zeta (x v ty)
   (declare (type vlocal x))
@@ -217,7 +217,7 @@ and A substituted into its type."
       (declare (dynamic-extent args))
       (let ((x e))
         (loop for i of-type fixnum from (1- n) downto 0
-              do (setf (svref args i) (app-arg (truly-the app x)) x (app-fn (truly-the app x)))))
+              do (raw-set args i (app-arg (truly-the app x))) (setf x (app-fn (truly-the app x)))))
       (let ((start 0) (ft nil))
         (declare (fixnum start))
         (if (and (lam-p f) (eq mode :check))
@@ -358,6 +358,6 @@ and A substituted into its type."
         (let* ((vec **infer-proj**)
                (b (* 5 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +proj-bits+))))))
           (declare (fixnum b))
-          (setf (svref vec b) e (svref vec (+ b 1)) sub (svref vec (+ b 2)) env
-                (svref vec (+ b 3)) entry (svref vec (+ b 4)) mode)))
+          (raw-set vec b e) (raw-set vec (+ b 1) sub) (raw-set vec (+ b 2) env)
+          (raw-set vec (+ b 3) entry) (raw-set vec (+ b 4) mode)))
       ty)))

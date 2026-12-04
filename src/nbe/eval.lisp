@@ -146,9 +146,9 @@ only a term points to would be collected), or in the heap without one."
             (dotimes (j n)
               (if (logbitp j mask)
                   (let ((v (env-get env j)))
-                    (setf (svref buf j) v)
+                    (raw-set buf j v)
                     (when (vopen v) (setf open t)))
-                  (setf (svref buf j) dummy)))
+                  (raw-set buf j dummy)))
             (prune-cache-put cache h env mask (mk-frame buf n open)))))))
 
 (defun trim-wide (env idx)
@@ -161,7 +161,7 @@ only a term points to would be collected), or in the heap without one."
     (let ((buf (make-array n :initial-element **dummy**)) (open nil))
       (loop for j across idx
             do (let ((v (env-get env j)))
-                 (setf (svref buf j) v)
+                 (raw-set buf j v)
                  (when (vopen v) (setf open t))))
       (mk-frame buf n open))))
 
@@ -246,7 +246,7 @@ an environment that agrees with ENV on every slot E reads has the same value."
             (progn (stat :eproj-hit)
                    (eval-open-put **eval-open** h e sub env (svref vec (+ b 3))))
             (let ((v (ev-miss env sub e)))
-              (setf (svref vec b) e (svref vec (+ b 1)) sub (svref vec (+ b 2)) env (svref vec (+ b 3)) v)
+              (raw-set vec b e) (raw-set vec (+ b 1) sub) (raw-set vec (+ b 2) env) (raw-set vec (+ b 3) v)
               (eval-open-put **eval-open** h e sub env v))))
       (eval-open-put **eval-open** h e sub env (ev-miss env sub e))))
 
@@ -272,8 +272,8 @@ an environment that agrees with ENV on every slot E reads has the same value."
     (let ((args (make-array n)) (x e))
       (declare (dynamic-extent args))
       (loop for i of-type fixnum from (1- n) downto 0
-            do (setf (svref args i) (ev env sub (app-arg (truly-the app x)))
-                     x (app-fn (truly-the app x))))
+            do (raw-set args i (ev env sub (app-arg (truly-the app x))))
+               (setf x (app-fn (truly-the app x))))
       (apply-args (ev env sub f) args 0 n))))
 
 (defun ev-miss (env sub e)
@@ -349,7 +349,7 @@ an environment that agrees with ENV on every slot E reads has the same value."
 (defun apply1 (f x)
   (let ((args (make-array 1)))
     (declare (dynamic-extent args))
-    (setf (svref args 0) x)
+    (raw-set args 0 x)
     (apply-args f args 0 1)))
 
 (defun apply-vec (f args)
