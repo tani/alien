@@ -24,6 +24,7 @@
                (:file "expr")
                (:file "env")
                (:file "ndjson")
+               (:file "speculation")
                (:file "tc")
                (:file "inductive")
                (:file "check")

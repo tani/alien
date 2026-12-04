@@ -1532,21 +1532,24 @@ whose own type is a provably positive universe, or a Pi type into one?"
     (when (and (app-p p) (app-p q))
       (let ((f (get-app-fn p)) (g (get-app-fn q)) (n (get-app-num-args p)))
         (when (and (const-p f) (eq f g) (= n (get-app-num-args q)))
-          (let* ((c (find-const (const-name f)))
-                 (mask (cond ((null c) -1) ((cinfo-has-value-p c) (relevant-arguments c n))
-                             (t (nonproof-argument-mask c n))))
-                 (*argument-probe-fuel* (min (or *argument-probe-fuel* 32) 32)))
-            (declare (fixnum mask))
-            (catch 'probe-exhausted
-              (loop for i fixnum downfrom (1- n) to 0
-                    for x = (app-arg p) for y = (app-arg q)
-                    unless (or (not (logbitp i mask))
-                               (and (eq x y) (not (has-loose-bvars-p x)))
-                               (is-def-eq (instantiate-rev x args count (the fixnum (- end count)))
-                                          (if suspended (instantiate-rev y ys) y)))
-                      return nil
-                    do (setf p (app-fn p) q (app-fn q))
-                    finally (return t)))))))))
+          (with-trial (:domain (const-name f))
+            (let* ((c (find-const (const-name f)))
+                   (mask (cond ((null c) -1) ((cinfo-has-value-p c) (relevant-arguments c n))
+                               (t (nonproof-argument-mask c n))))
+                   (*argument-probe-fuel* (min (or *argument-probe-fuel* 32) 32)))
+              (declare (fixnum mask))
+              (prog1
+                  (catch 'probe-exhausted
+                    (loop for i fixnum downfrom (1- n) to 0
+                          for x = (app-arg p) for y = (app-arg q)
+                          unless (or (not (logbitp i mask))
+                                     (and (eq x y) (not (has-loose-bvars-p x)))
+                                     (is-def-eq (instantiate-rev x args count (the fixnum (- end count)))
+                                                (if suspended (instantiate-rev y ys) y)))
+                            return nil
+                          do (setf p (app-fn p) q (app-fn q))
+                          finally (return t)))
+                (note-exhausted-trial)))))))))
 
 (defun same-delta-application (a b definition)
   ;; Terms stopped on the same definition can be compared before rebuilding
@@ -1565,7 +1568,8 @@ whose own type is a provably positive universe, or a Pi type into one?"
              ;; Nested trials share the outer budget. Exhaustion resumes delta reduction.
              (if *argument-probe-fuel* (check)
                  (let ((*argument-probe-fuel* (if (integerp (cinfo-hints definition)) 64 4)))
-                   (catch 'probe-exhausted (check)))))))))
+                   (prog1 (catch 'probe-exhausted (check))
+                     (note-exhausted-trial)))))))))
 
 (defun remember-delta-head (past n right expr decl)
   (declare (simple-vector past) (fixnum n))
@@ -1582,14 +1586,16 @@ TN and SN are terms or SUSPs."
     (dotimes (i n)
       (let ((right (svref past (+ i 8))))
         (when (and (eq (if right dt ds) (svref past (+ i 4)))
-                   (same-delta-application (if right tn sn) (svref past i) (svref past (+ i 4))))
+                   (with-trial (:past-head (cinfo-name (svref past (+ i 4))))
+                     (same-delta-application (if right tn sn) (svref past i) (svref past (+ i 4)))))
           (return-from lazy-delta-reduction-step (values :true tn sn n)))))
     (cond ((and (null dt) (null ds))
            (when (or (susp-p tn) (susp-p sn))
              (let ((f (if (susp-p tn) (susp-head tn) (get-app-fn tn)))
                    (g (if (susp-p sn) (susp-head sn) (get-app-fn sn))))
                (when (and (const-p f) (const-p g) (eq (const-name f) (const-name g))
-                          (same-delta-application tn sn (get-const (const-name f))))
+                          (with-trial (:stuck (const-name f))
+                            (same-delta-application tn sn (get-const (const-name f)))))
                  (return-from lazy-delta-reduction-step (values :true tn sn)))))
            (return-from lazy-delta-reduction-step (values :unknown (force tn) (force sn))))
           ((and dt (null ds)) (setf tn (unfold-lazy tn)))
@@ -1599,7 +1605,8 @@ TN and SN are terms or SUSPs."
                      ((> c 0) (setf n (remember-delta-head past n t sn ds) sn (unfold-lazy sn)))
                      (t
                       (when (and (eq dt ds)
-                                 (same-delta-application tn sn dt))
+                                 (with-trial (:equal-height (cinfo-name dt))
+                                   (same-delta-application tn sn dt)))
                         (return-from lazy-delta-reduction-step (values :true tn sn)))
                       (setf tn (unfold-lazy tn))
                       (setf sn (unfold-lazy sn)))))))
@@ -1628,14 +1635,15 @@ TN and SN are terms or SUSPs."
                            (nat-lit-ext-p (app-arg (app-fn a))))))
         (let ((definition (find-const (const-name f))))
           (when definition
-            (loop repeat 16
-                  for g = (if (susp-p b) (susp-head b) (get-app-fn b))
-                  while (const-p g)
-                  when (eq (const-name f) (const-name g))
-                    return (same-delta-application a b definition)
-                  when (name-nat-op (const-name g)) return nil
-                  do (setf b (unfold-lazy b))
-                  while b)))))))
+            (with-trial (:nat-op (const-name f))
+              (loop repeat 16
+                    for g = (if (susp-p b) (susp-head b) (get-app-fn b))
+                    while (const-p g)
+                    when (eq (const-name f) (const-name g))
+                      return (same-delta-application a b definition)
+                    when (name-nat-op (const-name g)) return nil
+                    do (setf b (unfold-lazy b))
+                    while b))))))))
 
 (defun lazy-delta-reduction (tn sn)
   (let ((past (make-array 12)) (n 0))
@@ -1700,6 +1708,7 @@ TN and SN are terms or SUSPs."
          (levels-equiv (const-levels f) (const-levels g)))))
 
 (defun is-def-eq-core (t1 s1)
+  (when *spec-table* (incf *spec-calls*))
   (when (and *argument-probe-fuel* (minusp (decf (the fixnum *argument-probe-fuel*))))
     (throw 'probe-exhausted nil))
   (when (and *worker-arena* (zerop (logand (incf *arena-poll*) 1023))
@@ -1708,14 +1717,16 @@ TN and SN are terms or SUSPs."
   (let ((r (quick-is-def-eq t1 s1)))
     (when r (return-from is-def-eq-core (eq r :true))))
   (when (and (not (has-fvar-p t1)) (is-const-of s1 *n-bool-true*))
-    (when (is-const-of (whnf t1) *n-bool-true*) (return-from is-def-eq-core t)))
+    (when (with-trial (:bool-true (head-name t1)) (is-const-of (whnf t1) *n-bool-true*))
+      (return-from is-def-eq-core t)))
   (when (and (app-p t1) (app-p s1) (same-head-delta-p t1 s1))
     (unless (stab-get *fail-cache* t1 s1)
-      (if (same-delta-application t1 s1 (get-const (const-name (get-app-fn t1))))
+      (if (let ((n (const-name (get-app-fn t1))))
+            (with-trial (:same-delta n) (same-delta-application t1 s1 (get-const n))))
           (return-from is-def-eq-core t)
           (stab-put *fail-cache* t1 s1 t))))
   (unless (known-non-proof-p t1)
-    (let ((r (is-def-eq-proof-irrel t1 s1)))
+    (let ((r (with-trial (:irrelevance (head-name t1)) (is-def-eq-proof-irrel t1 s1))))
       (when r (return-from is-def-eq-core (eq r :true)))))
   (let ((tn (whnf-core t1))
         (sn (whnf-core s1)))
