@@ -215,9 +215,6 @@ entries on STACK, with the leading lambdas already applied."
 ;; Tokens identify both the declaration environment and its allowed universe
 ;; names. In a worker the shared input DAG is read-only.
 (defvar *scope-tokens* (make-hash-table :test 'equal))
-(defvar *shared-input-p* nil)
-(defvar *log-checked-nodes* nil)
-(defvar *checked-nodes* nil)
 (defun check-token (params)
   (or (gethash params *scope-tokens*)
       (setf (gethash params *scope-tokens*) (list nil))))
@@ -243,15 +240,12 @@ entries on STACK, with the leading lambdas already applied."
         (kfail "incorrect number of universe levels for ~A" (name-to-string (const-name e))))
       (return-from infer (cinfo-type c))))
   (when (has-loose-bvars-p e) (kfail "unexpected loose bound variable"))
-  (let* ((cached (if *shared-input-p* (stab-get *infer-cache* e nil) (expr-checked-type e)))
+  (let* ((cached (stab-get *infer-cache* e nil))
          (token (if (has-lparam-p e) *check-token* *scope-tokens*)))
     (cond ((and cached (eq (car cached) token)) (if deferred (cdr cached) (force-application-type (cdr cached))))
           ((not infer-only)
            (let* ((r (if (and deferred (app-p e)) (infer-app e t) (infer-core e nil))) (entry (cons token r)))
-             (if *shared-input-p*
-                 (stab-put *infer-cache* e nil entry)
-                 (progn (when *log-checked-nodes* (push e *checked-nodes*))
-                        (setf (expr-checked-type e) entry)))
+             (stab-put *infer-cache* e nil entry)
              r))
           ((perm-p e)
            (or (stab-get *g-infer-only-cache* e nil)
@@ -1216,18 +1210,8 @@ Cache the result by the instantiated premise so separate closures share a reduct
 ;;; ------------------------------------------------------------------
 ;;; Definitional equality
 
-(defvar *worker-arena* nil)
-(defvar *worker-arena-limit* (ash 1 27))
-(declaim (type (unsigned-byte 32) *worker-arena-limit*))
-(defvar *arena-poll* 0)
-(declaim (type fixnum *arena-poll*) (sb-ext:always-bound *worker-arena* *arena-poll*))
-
 (defvar *argument-probe-fuel* nil)
 (declaim (type (or null fixnum) *argument-probe-fuel*) (sb-ext:always-bound *argument-probe-fuel*))
-
-(defvar *negative-eq-scope* nil)
-(defvar *negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
-(declaim (type simple-vector *negative-eq-cache*))
 
 (defun is-def-eq (t1 s1)
   ;; The equivalence caches hold each pair once, the side with the smaller
@@ -1237,17 +1221,7 @@ Cache the result by the instantiated premise so separate closures share a reduct
   (or (stab-get *eqv-cache* a b)
       (let ((global (and (perm-p t1) (perm-p s1))))
         (or (and global (stab-get *g-eqv-cache* a b))
-            (let* ((cache *negative-eq-cache*)
-                   (i (* 3 (stab-index t1 s1 16383))))
-              (when (and *negative-eq-scope* (eq t1 (svref cache i))
-                         (eq s1 (svref cache (+ i 1)))
-                         (eq *negative-eq-scope* (svref cache (+ i 2))))
-                (return-from is-def-eq nil))
-              (unless (is-def-eq-core t1 s1)
-                (when *negative-eq-scope*
-                  (setf (svref cache i) t1 (svref cache (+ i 1)) s1
-                        (svref cache (+ i 2)) *negative-eq-scope*))
-                (return-from is-def-eq nil))
+            (when (is-def-eq-core t1 s1)
               (let ((both (= (expr-hash t1) (expr-hash s1))))
                 (stab-put *eqv-cache* a b t)
                 (when both (stab-put *eqv-cache* b a t))
@@ -1323,15 +1297,6 @@ Cache the result by the instantiated premise so separate closures share a reduct
         ((and (nat-lit-ext-p t1) (nat-lit-ext-p s1))
          (if (nat= (nat-lit-ext-val t1) (nat-lit-ext-val s1)) :true :false))
         (t nil)))
-
-(defun syntactic-codomain (term)
-  "Return a constant application's uninstantiated codomain, if its binders are visible."
-  (let* ((head (get-app-fn term)) (c (and (const-p head) (find-const (const-name head)))))
-    (when c
-      (let ((ty (cinfo-type c)))
-        (dotimes (i (get-app-num-args term) ty)
-          (unless (pi-p ty) (return nil))
-          (setf ty (binder-body ty)))))))
 
 (defun static-non-proof-type-p (ty doms)
   "Is TY, read under binders with domains DOMS (innermost first), a type
@@ -1730,9 +1695,6 @@ TN and SN are terms or SUSPs."
   (when *spec-table* (incf *spec-calls*))
   (when (and *argument-probe-fuel* (minusp (decf (the fixnum *argument-probe-fuel*))))
     (throw 'probe-exhausted nil))
-  (when (and *worker-arena* (zerop (logand (incf *arena-poll*) 1023))
-             (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used *worker-arena*)) (+ *worker-arena-limit* (ash 3 27))))
-    (throw 'retry-on-heap t))
   (let ((r (quick-is-def-eq t1 s1)))
     (when r (return-from is-def-eq-core (eq r :true))))
   (when (and (not (has-fvar-p t1)) (is-const-of s1 *n-bool-true*))

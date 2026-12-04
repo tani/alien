@@ -1,4 +1,36 @@
-(in-package #:clean)
+(defpackage #:clean/src/cli/main
+  (:use #:common-lisp)
+  (:import-from #:clean
+                #:*anonymous* #:*check-cache* #:*check-token* #:*const-input-tab*
+                #:*const-tab* #:*const-type-cache* #:*const-value-cache* #:*eqv-cache*
+                #:*fail-cache* #:*fvar-counter* #:*fvar-depth* #:*g-check-cache*
+                #:*g-eqv-cache* #:*g-infer-only-cache* #:*g-whnf-cache*
+                #:*global-const-type-cache* #:*global-const-value-cache* #:*import-arena*
+                #:*infer-cache* #:*infer-only-cache* #:*input-levels* #:*input-tab*
+                #:*intern-perm* #:*leq-cache* #:*level-table* #:*level-zero*
+                #:*lparams* #:*materialize-cache* #:*memo-pool* #:*name-count*
+                #:*name-counter* #:*name-table* #:*normalize-cache* #:*occurs-cache*
+                #:*perm-tab* #:*prefix-cache* #:*prop* #:*rec-rhs-cache*
+                #:*recent-applications* #:*scope-tokens* #:*spec-calls* #:*spec-dropped*
+                #:*spec-table* #:*subst-cache* #:*subst-tags* #:*temp-tab*
+                #:*universe-keys* #:*universe-substitutions* #:*visible-limit*
+                #:*whnf-cache* #:*whnf-core-cache* #:check #:check-special-decl
+                #:cinfo #:cinfo-block #:cinfo-kind #:cinfo-name #:cinfo-pos #:fx+
+                #:generic-arithmetic #:htab-count #:htab-hashes #:htab-vec
+                #:ind-block-ctors #:ind-block-recs #:ind-block-types #:init-builtin-names
+                #:invalid-declaration #:kernel-error #:kernel-error-message #:make-htab
+                #:make-materialize-cache #:make-spec-table #:make-stab #:make-subst-cache
+                #:make-subst-tags #:mark-added #:mk-sort #:name-decl #:name-to-string
+                #:reset-tc-caches #:reset-temp-tab #:to-character-string #:write-spec-log)
+  (:import-from #:clean-nbe
+                #:check-ordinary #:nbe-start #:nbe-reset #:nbe-release #:report-stats)
+  (:import-from #:clean/src/io/ndjson
+                #:load-ndjson #:reset-keys)
+  (:import-from #:clean/src/io/profile
+                #:call-with-profiling #:write-perf-map)
+  (:export #:toplevel))
+
+(in-package #:clean/src/cli/main)
 (declaim (optimize (speed 3)
                    (safety 0)
                    (debug 0)
@@ -18,33 +50,29 @@
 (defun init-globals ()
   (let ((*intern-perm* t))
     (init-builtin-names)
-    (setf *prop* (mk-sort *level-zero*)
-          *type0* (mk-sort (mk-succ *level-zero*)))))
+    (setf *prop* (mk-sort *level-zero*))))
 
-(defvar *previous-decl* nil)
+(declaim (inline special-declaration-p))
+(defun special-declaration-p (c)
+  (member (cinfo-kind c) '(:induct :quot)))
 
 (defun check-decl-result (c)
   "Check C; return NIL when it is accepted, else the error message."
-  (let ((*intern-perm* nil) (*fvar-depth* 0)
-        (ordinary (member (cinfo-kind c) '(:thm :def :axiom :opaque))))
-    ;; A worker sees an increasing prefix of the environment. Retain its
-    ;; scratch tables until they get large or an inductive block intervenes.
-    (if (and *previous-decl* ordinary
-             (< (cinfo-pos *previous-decl*) (cinfo-pos c))
-             (< (htab-count *temp-tab*) 16384))
-        (unless (equal (cinfo-lparams c) (cinfo-lparams *previous-decl*))
-          (stab-clear *check-cache*))
-        (progn (reset-tc-caches) (reset-temp-tab)))
-    (setf *previous-decl* nil)
+  (let ((special (special-declaration-p c)))
     (handler-case
-        (progn (let ((*negative-eq-scope* (and ordinary c))) (check-decl c))
-               (when ordinary (setf *previous-decl* c))
-               nil)
+        (progn
+          (if special
+              (let ((*intern-perm* nil) (*fvar-depth* 0))
+                (reset-tc-caches)
+                (reset-temp-tab)
+                (check-special-decl c))
+              (check-ordinary c))
+          nil)
       (kernel-error (e)
-        (setf *scope-tokens* (make-hash-table :test 'equal))
+        (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
         (kernel-error-message e))
       (storage-condition (e)
-        (setf *scope-tokens* (make-hash-table :test 'equal))
+        (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
         (format nil "resource exhausted (~A)" (type-of e))))))
 
 (defun report-error (c msg)
@@ -102,81 +130,23 @@ declarations that take longer than this many seconds.")
       (setf (cinfo-pos c) pos)))
 
 ;;; ------------------------------------------------------------------
-;;; Parallel checking
+;;; NbE sessions
 ;;;
-;;; Inductive blocks and the quotient extend the environment while they are
-;;; checked, so they are checked in order on the main thread; every other
-;;; declaration is only added there, and checked afterwards by a worker
-;;; thread, which sees just the declarations before it (*VISIBLE-LIMIT*).
-;;; Each worker has its own scratch and permanent hash-consing tables,
-;;; caches and level tables; the shared state (imported terms, names, the
-;;; environment) is only read.
-
-(defun cpu-count ()
-  (let ((n (or (ignore-errors
-                (sb-alien:alien-funcall
-                 (sb-alien:extern-alien "sysconf" (function sb-alien:long sb-alien:int))
-                 84))                   ; _SC_NPROCESSORS_ONLN
-               1)))
-    (declare (type (signed-byte 64) n))
-    (if (< 0 n 65536) n 1)))
-
-(defvar *session-hook* nil
-  "When set, a function called at the start of each worker session, in the
-worker's arena (clean-nbe resets its tables).")
-(defvar *force-shared-input* nil
-  "When true, the inductive checker keeps its inferred types in tables, not
-in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
-(defvar *worker-arena-bytes* nil
-  "When set, how much a worker allocates in its arena before rewinding it.")
+;;; Large inputs check the special declarations first, then check the ordinary
+;;; ones in order. The visibility limit still hides forward references.
+;;; Each batch has private level tables and NbE caches. Release their arena
+;;; references before the worker arena is rewound or destroyed.
 
 (defun call-with-worker-state (fn)
   (declare (function fn))
-  (let ((*shared-input-p* (or *force-shared-input* (not *log-checked-nodes*))) (*checked-nodes* nil)
-        (*negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
-        (*scope-tokens* (make-hash-table :test 'equal))
-        (*prefix-cache* (make-array (* 4 8192) :initial-element nil))
-        (*occurs-cache* (make-array (* 2 8192) :initial-element nil))
-        (*subst-cache* (make-subst-cache)) (*subst-tags* (make-subst-tags))
-        (*universe-substitutions* (make-array (* 4 8192) :initial-element nil))
-        (*universe-keys* (make-array 1024 :initial-element nil))
-        (*recent-applications* (make-array 4096 :initial-element nil))
-        (*materialize-cache* (make-materialize-cache))
-        (*previous-decl* nil)
-        (*rec-rhs-cache* (make-stab))
-        (*input-tab* *perm-tab*)
-        (*perm-tab* (make-htab 32768))
-        (*const-input-tab* *const-tab*)
-        (*const-tab* (make-htab 4096))
-        (*temp-tab* (make-htab 4096 t))
-        (*intern-perm* nil)
-        (*memo-pool* (make-array 8 :adjustable t :fill-pointer 0))
-        (*memo-depth* 0)
-        (*fvar-counter* *fvar-counter*)
-        (*fvar-depth* 0)
-        (*lparams* '())
-        (*check-cache* (make-stab)) (*g-check-cache* (make-stab 4096))
-        (*infer-cache* (make-stab)) (*infer-only-cache* (make-stab))
-        (*whnf-core-cache* (make-stab)) (*whnf-cache* (make-stab))
-        (*eqv-cache* (make-stab)) (*fail-cache* (make-stab))
-        (*const-type-cache* (make-stab)) (*const-value-cache* (make-stab))
-        (*global-const-type-cache* (make-stab 65536))
-        (*global-const-value-cache* (make-stab 65536))
-        (*g-infer-only-cache* (make-stab 65536))
-        (*g-whnf-cache* (make-stab 65536)) (*g-eqv-cache* (make-stab 65536))
-        (*input-levels* *level-table*)
+  (let ((*input-levels* *level-table*)
         (*level-table* (make-hash-table :test 'eql))
         (*normalize-cache* (make-hash-table :test 'eq))
         (*leq-cache* (make-hash-table :test 'eql)))
-    (unwind-protect (progn (when *session-hook* (funcall (the function *session-hook*)))
-                           (funcall fn))
-      (dolist (e *checked-nodes*) (setf (expr-checked-type e) nil)))))
+    (unwind-protect (progn (nbe-reset) (funcall fn))
+      (nbe-release))))
 
-;;; The global tables and caches as they are before the first run.  The main
-;;; thread fills them while it imports the input and checks the inductive
-;;; types, and the workers read them, so CHECK resets them with SETF (a
-;;; binding would not reach the workers): before a run, and after it, before
-;;; it frees the import arena they point into.
+;;; Release the shared kernel's references to the previous import arena.
 (defun reset-state ()
   (setf *name-table* (make-array 4096 :initial-element nil) *name-count* 0 *name-counter* 1
         (name-decl *anonymous*) nil
@@ -188,7 +158,7 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
         *memo-pool* (make-array 8 :adjustable t :fill-pointer 0)
         *subst-cache* (make-subst-cache) *subst-tags* (make-subst-tags)
         *universe-substitutions* nil *universe-keys* nil
-        *visible-limit* most-positive-fixnum *lparams* '() *previous-decl* nil
+        *visible-limit* most-positive-fixnum *lparams* '()
         *rec-rhs-cache* (make-stab) *check-cache* (make-stab) *g-check-cache* (make-stab 4096)
         *infer-cache* (make-stab) *infer-only-cache* (make-stab)
         *whnf-core-cache* (make-stab) *whnf-cache* (make-stab)
@@ -197,17 +167,16 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
         *global-const-type-cache* (make-stab 65536) *global-const-value-cache* (make-stab 65536)
         *g-infer-only-cache* (make-stab 65536)
         *g-whnf-cache* (make-stab 65536) *g-eqv-cache* (make-stab 65536)
-        *check-token* nil *scope-tokens* (make-hash-table :test 'equal) *checked-nodes* nil
+        *check-token* nil *scope-tokens* (make-hash-table :test 'equal)
         *prefix-cache* (make-array (* 4 8192) :initial-element nil)
         *occurs-cache* (make-array (* 2 8192) :initial-element nil)
-        *materialize-cache* (make-materialize-cache)
-        *negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
-  (fill *key-slot-bytes* nil)
+        *materialize-cache* (make-materialize-cache))
+  (reset-keys)
   (init-globals))
 
 ;;; A large input conses little on the heap while it is checked (about 1 GB
 ;;; over all of Mathlib: the inductive types, checked in the main loop, and
-;;; what the workers keep outside their arenas), yet each collection then
+;;; what the NbE sessions keep outside their arenas), yet each collection then
 ;;; costs about 2 s.  Allow far more consing before the next collection while
 ;;; checking it.  Raising the setting does not move the pending trigger, so
 ;;; move that too.
@@ -224,75 +193,49 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
                (funcall fn))
           (setf (sb-ext:bytes-consed-between-gcs) old)))))
 
-(defun check-in-parallel (work jobs progress completed start)
-  "WORK is a vector of (position . cinfo).  Return a vector of results
-(NIL or an error message) in the same order."
-  (declare (simple-vector work) (fixnum jobs completed) (double-float start))
+(defun check-in-worker (work progress completed start)
+  "Check the (position . cinfo) pairs in WORK in one thread, returning their
+error messages (NIL for successes) in order."
+  (declare (simple-vector work) (fixnum completed) (double-float start))
   (let* ((n (length work))
          (results (make-array n :initial-element nil))
-         (next (list 0)))
-    ;; Rebuild every worker-owned table before rewinding its arena. The
-    ;; results vector lives on the heap, so copy diagnostic strings there.
-    ;; Small inputs avoid arena setup. SBCL builds without system TLABs
-    ;; return a placeholder from NEW-ARENA and use the normal heap path.
-    (labels ((check-at (k)
-               (destructuring-bind (pos . c) (svref work k)
-                 (let* ((*visible-limit* pos) (msg (check-with-timing c)))
-                   (when progress (report-progress (fx+ completed (fx+ k 1)) start))
-                   (when msg
-                     (setf (svref results k)
-                           (sb-vm:in-same-arena (results "worker diagnostic")
-                             (copy-seq (the string msg))))))))
-             (batch (arena)
+         (next 0)
+         (mb (uiop:getenv "CLEAN_NBE_ARENA_MB"))
+         (budget (ash (if (and mb (plusp (length mb))) (parse-integer mb) 4096) 20))
+         (arena (and (> n 8192)
+                     (sb-vm:new-arena (+ budget (ash 1 25)) (ash 1 26) 256 :hidable t))))
+    (declare (fixnum next))
+    (labels ((batch (arena)
                (call-with-worker-state
                 (lambda ()
-                  (let ((*worker-arena* arena) (*arena-poll* 0))
-                    (loop for step of-type fixnum from 0
-                          for k of-type fixnum = (sb-ext:atomic-incf (car next))
-                          do (when (>= k n) (return :done))
-                             (when (catch 'retry-on-heap (check-at k) nil)
-                               (when *spec-table* (incf *spec-retries*))
-                               (return k))
-                             (when (and arena (zerop (logand step 7))
-                                        (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) *worker-arena-limit*))
-                               (return nil)))))))
-             (worker ()
-               ;; With a single worker the scratch budget is shared by all work.
-               ;; Rewind less often so adjacent declarations can reuse results.
-               (let* ((*worker-arena-limit* (or *worker-arena-bytes* (if (= jobs 1) (ash 1 28) (ash 1 27))))
-                      (arena (and (> n 8192) (sb-vm:new-arena (+ *worker-arena-limit* (ash 1 25)) (ash 1 26) 256 :hidable t))))
-                 (when (typep arena 'sb-vm:arena)
-                   (advise-huge-pages (slot-value arena 'sb-vm::first-block)
-                                      (slot-value arena 'sb-vm::original-size)))
-                 (if (typep arena 'sb-vm:arena)
-                     (unwind-protect
-                          (loop for result = (sb-vm:with-arena (arena) (batch arena))
-                                until (eq result :done)
-                                do (sb-sys:without-gcing (sb-vm:rewind-arena arena))
-                                   (when result
-                                     (call-with-worker-state (lambda () (check-at result)))))
-                       (sb-sys:without-gcing (sb-vm:destroy-arena arena)))
-                     (batch nil)))))
-      (if (= jobs 1)
-          (let ((*log-checked-nodes* t)) (worker))
-          (let ((threads (loop repeat (min jobs n)
-                               collect (sb-thread:make-thread #'worker :name "clean worker")))
-                (joined nil))
-            ;; On a non-local exit (an interrupt in the REPL), stop handing
-            ;; out work and wait: the workers read the imported terms, which
-            ;; the caller frees next.
+                  (loop for step of-type fixnum from 0
+                        while (< next n)
+                        do (destructuring-bind (pos . c) (svref work next)
+                             (let* ((*visible-limit* pos) (msg (check-with-timing c)))
+                               (when msg
+                                 (setf (svref results next)
+                                       (sb-vm:in-same-arena (results "worker diagnostic")
+                                         (copy-seq (the string msg)))))))
+                           (incf next)
+                           (when progress (report-progress (fx+ completed next) start))
+                        when (and arena (zerop (logand step 7))
+                                  (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) budget))
+                          do (return))))))
+      (if (typep arena 'sb-vm:arena)
+          (progn
+            (advise-huge-pages (slot-value arena 'sb-vm::first-block)
+                               (slot-value arena 'sb-vm::original-size))
             (unwind-protect
-                 (progn (mapc #'sb-thread:join-thread threads) (setf joined t))
-              (unless joined
-                (setf (car next) n)
-                (dolist (th threads) (sb-thread:join-thread th :default nil)))))))
+                 (loop do (sb-vm:with-arena (arena) (batch arena))
+                       until (= next n)
+                       do (sb-sys:without-gcing (sb-vm:rewind-arena arena)))
+              (sb-sys:without-gcing (sb-vm:destroy-arena arena))))
+          (batch nil)))
     results))
 
 ;;; The imported terms, names and declarations live as long as the run, so
 ;;; they go to an arena of their own, which the collector does not trace.
 ;;; MAIN keeps it until the process exits; CHECK frees it after the run.
-(defvar *import-arena* nil)
-
 (defun new-import-arena ()
   (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
 
@@ -312,13 +255,13 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
             (sb-vm:unuse-arena)))
         (load-ndjson path))))
 
-(defun check-file (path &key only limit verbose (progress t) (skip 0) (jobs 1))
-  (declare (type (or null fixnum) limit) (fixnum skip jobs))
+(defun check-file (path &key only limit verbose (progress t) (skip 0))
+  (declare (type (or null fixnum) limit) (fixnum skip))
   (init-globals)
+  (nbe-start)
   (let* ((log (let ((s (uiop:getenv "CLEAN_SPECLOG"))) (and s (plusp (length s)) s)))
-         (jobs (if log 1 jobs))     ; the trial table is not shared between threads
          (*spec-table* (and log (make-spec-table)))
-         (*spec-calls* 0) (*spec-dropped* 0) (*spec-retries* 0)
+         (*spec-calls* 0) (*spec-dropped* 0)
          (*scope-tokens* (make-hash-table :test 'equal))
          (*prefix-cache* (make-array (* 4 8192) :initial-element nil))
          (*subst-cache* (make-subst-cache)) (*subst-tags* (make-subst-tags))
@@ -326,7 +269,6 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
          (*universe-keys* (make-array 1024 :initial-element nil))
          (*recent-applications* (make-array 4096 :initial-element nil))
          (*materialize-cache* (make-materialize-cache))
-         (*previous-decl* nil)
          (*rec-rhs-cache* (make-stab))
          (t0 (now))
          (decls (prog1 (load-check-input path)
@@ -340,7 +282,7 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
          (only-names (when only
                        (let ((h (make-hash-table :test 'equal)))
                          (dolist (n only h) (setf (gethash n h) t)))))
-         (parallel (and (or (> jobs 1) (> (length decls) 8192)) (not verbose)))
+         (batch-ordinary (and (> (length decls) 8192) (not verbose)))
          (work '()))
     (declare (list decls) (fixnum ok bad constants))
     (generic-arithmetic                 ; boxes the time for FORMAT
@@ -358,18 +300,18 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
            (cond ((or (<= i skip)
                       (and only-names (not (gethash (name-to-string (cinfo-name c)) only-names))))
                   (mark-added c))
-                 ((and parallel (not (member (cinfo-kind c) '(:induct :quot))))
+                 ((and batch-ordinary (not (special-declaration-p c)))
                   (incf constants (decl-count c))
                   (mark-added c)
                   (push (cons i c) work))
                  (t
                   (incf constants (decl-count c))
                   (if (check-one c :verbose verbose) (incf ok) (incf bad))
-                  (when (and progress (or (not parallel) (= jobs 1)))
+                  (when progress
                     (report-progress (fx+ ok bad) t2)))))
          (when work
            (let* ((work (coerce (nreverse work) 'simple-vector))
-                  (results (check-in-parallel work jobs (and progress (= jobs 1)) (fx+ ok bad) t2)))
+                  (results (check-in-worker work progress (fx+ ok bad) t2)))
              (loop for (nil . c) across work
                    for msg across results
                    do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
@@ -467,19 +409,17 @@ in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
 ;;; ------------------------------------------------------------------
 ;;; Entry points: CHECK in a REPL, TOPLEVEL in the executable.
 
-(defun check (path &key (jobs (min 8 (cpu-count))) only limit (skip 0) verbose (progress t))
+(defun check (path &key only limit (skip 0) verbose (progress t))
   "Check the Lean export at PATH (NDJSON format 3.1.0 or 3.2.0, as written by
 leanexport).  Return T when every declaration is accepted, else NIL.
 Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
 
-  JOBS      worker threads (default: the number of CPUs, at most 8)
   ONLY      a list of declaration names (strings) to check; the rest are
             added unchecked
   LIMIT     stop after this many declarations
   SKIP      add the first SKIP declarations unchecked
-  VERBOSE   print each name before checking it (checks on one thread)
-  PROGRESS  report every 10,000 declarations when checking on one thread"
-  (check-type jobs (integer 1 1024))
+  VERBOSE   print each name before checking it
+  PROGRESS  report every 10,000 declarations"
   (check-type limit (or null (and fixnum unsigned-byte)))
   (check-type skip (and fixnum unsigned-byte))
   (check-type only list)
@@ -493,11 +433,12 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
               (lambda ()
                 (reset-state)
                 (let ((*import-arena* arena))
-                  (setf bad (check-file file :jobs jobs :only only :limit limit :skip skip
+                  (setf bad (check-file file :only only :limit limit :skip skip
                                              :verbose verbose :progress progress)))))
            (kernel-error (e)              ; the input itself is rejected
              (format *error-output* "~&~:[fatal~;error~]: ~A~%"
                      (typep e 'invalid-declaration) (kernel-error-message e))))
+      (nbe-release)
       (reset-state)
       (when (typep arena 'sb-vm:arena)
         (sb-sys:without-gcing (sb-vm:destroy-arena arena)))
@@ -506,7 +447,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
 
 (declaim (ftype (function () nil) usage)) ; exits
 (defun usage ()
-  (format *error-output* "usage: clean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
+  (format *error-output* "usage: clean [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
   (sb-ext:exit :code 2))
 
 (defun parse-count (s)
@@ -515,13 +456,10 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
     (if (typep n '(and fixnum unsigned-byte)) n (usage))))
 
 (defun main (&optional (args (uiop:command-line-arguments)))
-  (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu)
-        (jobs (min 8 (cpu-count))))
+  (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu))
     (loop while args
           do (let ((a (to-character-string (pop args))))
-               (cond ((or (string= a "-j") (string= a "--jobs"))
-                      (setf jobs (max 1 (parse-count (pop args)))))
-                     ((string= a "--only") (push (or (pop args) (usage)) only))
+               (cond ((string= a "--only") (push (or (pop args) (usage)) only))
                      ((string= a "--limit") (setf limit (parse-count (pop args))))
                      ((string= a "--verbose") (setf verbose t))
                      ((string= a "--skip") (setf skip (parse-count (pop args))))
@@ -547,14 +485,16 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
                 (let ((result nil))
                   (call-with-profiling
                    (lambda () (setf result (check-file file :only only :limit limit :verbose verbose
-                                                       :skip skip :jobs 1)))
+                                                       :skip skip)))
                    profile mode)
                   result)
-                (check-file file :only only :limit limit :verbose verbose :skip skip :jobs jobs))))
+                (check-file file :only only :limit limit :verbose verbose :skip skip))))
       (sb-ext:exit :code (if (eql bad 0) 0 1) :abort nil))))
 
 (defun toplevel ()
-  (handler-case (main)
+  (handler-case (unwind-protect (main)
+                  (nbe-release)
+                  (report-stats))
     (invalid-declaration (e)
       (format *error-output* "~&error: ~A~%" e)
       (sb-ext:exit :code 1 :abort t))

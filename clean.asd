@@ -12,33 +12,53 @@
 ;;;; the executable.
 ;;;; Then (asdf:test-system :clean) runs the golden-verdict fixtures.
 
-(defsystem "clean"
-  :description "Lean 4 kernel type checker for olean-export NDJSON"
-  :version "0.1.0"
-  :depends-on ("sb-sprof")
+(defsystem "clean/shared/kernel"
+  :description "Shared kernel utilities and inductive/quotient checking"
   :pathname "src"
   :serial t
-  :components ((:file "package")
-               (:file "name")
-               (:file "level")
-               (:file "expr")
-               (:file "env")
-               (:file "ndjson")
-               (:file "speculation")
-               (:file "tc")
-               (:file "inductive")
-               (:file "check")
-               (:file "profile")
-               (:file "main"))
-  :build-operation "program-op"
-  :build-pathname "../build/clean"
-  :entry-point "clean::toplevel"
-  :in-order-to ((test-op (test-op "clean/tests"))))
+  :components ((:module "shared"
+                :serial t
+                :components ((:file "package")
+                             (:file "name")
+                             (:file "level")
+                             (:file "expr")
+                             (:file "env")))
+               (:module "inductive"
+                :serial t
+                :components ((:file "speculation")
+                             (:file "tc")
+                             (:file "inductive")
+                             (:file "check")))))
 
-(defsystem "clean/tests"
-  :description "Golden-verdict tests for the clean executable"
-  :pathname "tests"
-  :components ((:file "fixtures"))
+(register-system-packages "clean/shared/kernel" '(:clean :lean))
+
+;; The kernel packages each contain mutually recursive implementation files.
+(defsystem "clean/nbe/kernel"
+  :description "Normalization by evaluation for ordinary Lean declarations"
+  :pathname "src/nbe"
+  :depends-on ("clean/shared/kernel")
+  :serial t
+  :components ((:file "package")
+               (:file "value")
+               (:file "eval")
+               (:file "whnf")
+               (:file "conv")
+               (:file "infer")
+               (:file "derive")
+               (:file "decl")))
+
+(register-system-packages "clean/nbe/kernel" '(:clean-nbe))
+(register-system-packages "sb-sprof" '(:sb-sprof))
+
+(defsystem "clean"
+  :class :package-inferred-system
+  :description "Lean 4 kernel type checker for olean-export NDJSON"
+  :version "0.1.0"
+  :depends-on ("clean/src/cli/main")
+  :build-operation "program-op"
+  :build-pathname "build/clean"
+  :entry-point "clean/src/cli/main:toplevel"
+  :in-order-to ((test-op (load-op "clean/tests/fixtures")))
   :perform (test-op (o c)
-             (unless (uiop:symbol-call '#:clean/tests '#:run-fixtures)
+             (unless (uiop:symbol-call :clean/tests/fixtures :run-fixtures)
                (error "clean fixture tests failed"))))

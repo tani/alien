@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Summarize the speculation logs written with CLEAN_SPECLOG=FILE build/clean -j 1 EXPORT.
+"""Summarize the speculation logs written with CLEAN_SPECLOG=FILE build/clean EXPORT.
 
 usage: speclog.py NAME=LOG [NAME=LOG ...]
 
 A trial is a cheap but incomplete test tried before the complete path (see
-src/speculation.lisp).  Each log line counts the trials of one trial point,
+src/inductive/speculation.lisp).  Each log line counts the trials of one trial point,
 head constant and nesting.  Nested trials run inside another trial, so only
 outermost trials add up to time; nested ones are reported separately.
 
@@ -90,8 +90,7 @@ def report_package(name, summary, rows):
     tl = sum(r["loss_ns"] for r in outer)
     print(f"\n# {name}\n")
     print(f"check {check / 1e9:.2f} s, {summary['declarations']} declarations, "
-          f"{summary['calls']} is-def-eq-core calls, dropped {summary.get('dropped', 0)}, "
-          f"retries {summary.get('retries', 0)}")
+          f"{summary['calls']} is-def-eq-core calls, dropped {summary.get('dropped', 0)}")
     print(f"outermost trials: {tw / 1e9:.2f} s successful ({pct(tw, check):.1f}%), "
           f"{tl / 1e9:.2f} s failed ({pct(tl, check):.1f}% of check = upper bound)")
 

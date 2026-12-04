@@ -349,7 +349,7 @@ vector; especially deep spines finish iteratively in the argument arena."
                                                      (ev-open-miss env sub a h))))
                                         **dummy**)))))
                          (inst-pi-memo p (if (uses-arg (vpi-body p))
-                                             (ev-inline env sub a cp op)
+                                             (ev-memo env sub a cp op)
                                              **dummy**))))))
              (wide (x)
                (declare (type app x))

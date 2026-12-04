@@ -183,11 +183,6 @@ ordered by frequency is cheaper."
 
 (declaim (sb-ext:freeze-type val vsort vpi vlam vnat vstr vneu vconst vlocal vproj vapp))
 
-(defmacro vcase (v &body clauses)
-  "Dispatch on the kind of value V.  Clause keys are kind constants (or
-lists of them) and T."
-  `(case (vkind ,v) ,@clauses))
-
 (declaim (inline head-of args-of nargs))
 (defun head-of (v) (if (= (vkind v) +app+) (vapp-head (truly-the vapp v)) v))
 (defun args-of (v) (if (= (vkind v) +app+) (vapp-args (truly-the vapp v)) #()))
@@ -598,6 +593,32 @@ growth limit for as many as the table with the same HINT held last."
     `(let ((,tab (,make (max ,n (ash 1 (integer-length (* 2 (aref **last-counts** ,hint))))))))
        (setf (svref **hinted** ,hint) ,tab)
        ,tab)))
+
+(defun nbe-start ()
+  "Reset per-run table sizing and load the table scale for a logical run."
+  (fill **last-counts** 0)
+  (setf **table-scale** (let ((s (uiop:getenv "CLEAN_NBE_SCALE")))
+                          (if (and s (plusp (length s))) (parse-integer s) 16))
+        **ready** nil))
+
+(defun nbe-release ()
+  "Drop every arena-bearing root, then destroy the private table arena.
+Safe to call repeatedly and before worker or import arena teardown."
+  (record-counts)
+  (setf **hinted** #()
+        **sorts** nil **consts** nil **nats** nil **strs** nil
+        **projs** nil **lams** nil **apps** nil **frames** nil
+        **subs** nil **lazies** nil **eval-closed** nil **eval-open** #()
+        **infer-closed** nil **infer-open** nil **verdicts** nil **fails** nil
+        **conv-locals** nil **arg-masks** nil **rec-rules** nil **included** nil
+        **uparams-lists** nil **rec-inducts** nil **env-cache** #()
+        **inst-cache** #() **prune-cache** #() **eval-proj** #() **infer-proj** #()
+        **level-subst** nil **trim-buf** #() **arg-stack** #() **arg-top** 0
+        **uparams** nil **dummy** nil **ready** nil)
+  (let ((arena **table-arena**))
+    (setf **table-arena** nil)
+    (when (typep arena 'sb-vm:arena)
+      (sb-sys:without-gcing (sb-vm:destroy-arena arena)))))
 
 (defun nbe-reset ()
   "Fresh tables: before the first declaration, in a new worker arena, and

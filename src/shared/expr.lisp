@@ -256,14 +256,11 @@ the shared input table rarely holds one and probing it only misses."
   `(locally (declare (optimize (speed 3) (safety 0)))
      (,make (pack-info ,hash ,bvr ,flags ,bi))))
 
-;;; Supports.  When **IMPORT-SUPPORTS** is set (by clean-nbe, whose
-;;; inductive checker then keeps its types in tables), the importer stores
-;;; in CHECKED-TYPE the mask of the loose bound variables of each term whose
-;;; range is at most +SUPPORT-BITS+ (bit I for variable I), when its
-;;; children's masks are known.  Other terms are left for clean-nbe to
-;;; compute when it first needs them.
+;;; Supports.  The importer stores in CHECKED-TYPE the mask of the loose
+;;; bound variables of each term whose range is at most +SUPPORT-BITS+ (bit
+;;; I for variable I), when its children's masks are known.  Other terms are
+;;; left for NbE to compute when it first needs them.
 
-(sb-ext:defglobal **import-supports** nil)
 (defconstant +support-bits+ 60)
 
 (defmacro child-support (child info &optional (shift 0))
@@ -278,12 +275,11 @@ the shared input table rarely holds one and probing it only misses."
 is known.  The mask is computed before NODE is made, so that fewer values
 stay live across its allocation."
   (let ((e (gensym)) (b (gensym)) (s (gensym)) (ms (loop repeat (length children) collect (gensym))))
-    `(let* ((,s (when **import-supports**
-                  (let ((,b ,bvr))
-                    (when (<= 1 ,b +support-bits+)
-                      (let ,(loop for m in ms for c in children collect `(,m (child-support ,@c)))
-                        (when (and ,@ms)
-                          (logior ,@(loop for m in ms collect `(the (and fixnum unsigned-byte) ,m)))))))))
+    `(let* ((,b ,bvr)
+            (,s (when (<= 1 ,b +support-bits+)
+                  (let ,(loop for m in ms for c in children collect `(,m (child-support ,@c)))
+                    (when (and ,@ms)
+                      (logior ,@(loop for m in ms collect `(the (and fixnum unsigned-byte) ,m)))))))
             (,e ,node))
        (when ,s (setf (expr-checked-type ,e) (the (and fixnum unsigned-byte) ,s)))
        ,e)))
@@ -323,7 +319,7 @@ stay live across its allocation."
     (declare (type (integer 0 (#.(1- +bvr-limit+))) i))
    (hashcons (mix 3 i) bvar (x) (= (bvar-idx x) i)
             (let ((v (%mk-bvar (pack-info x (1+ i) fl) i)))
-              (when (and **import-supports** (< i +support-bits+))
+              (when (< i +support-bits+)
                 (setf (expr-checked-type v) (ash 1 i)))
               v))))
 
@@ -473,7 +469,6 @@ so is the variable."
               cf)))
 
 (defvar *prop* nil)
-(defvar *type0* nil)
 
 ;;; ------------------------------------------------------------------
 ;;; Application helpers
@@ -790,10 +785,6 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
                                                    (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
                                     (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
           (go1 e 0)))))
-
-(defun replace-fvars (e fvars vals)
-  "Substitute closed-ish values for fvars."
-  (instantiate-rev (abstract-fvars e fvars) vals))
 
 (defun mk-binding-fvars (lamp fvars body)
   "Close BODY over FVARS (vector, outermost first) as lambdas or pis."

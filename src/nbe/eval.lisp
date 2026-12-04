@@ -275,10 +275,6 @@ Past a suffix they share, every later index agrees once the last is in range."
                               ,(- (* sb-vm:vector-data-offset sb-vm:n-word-bytes) sb-vm:other-pointer-lowtag)
                               (the fixnum (* ,b sb-vm:n-word-bytes)))
                            #xFFFFFFFFFFFFFFFF)))
-(defmacro sap-eq (sap k obj)
-  `(= (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes)) (sb-kernel:get-lisp-obj-address ,obj)))
-(defmacro sap-obj (sap k)
-  `(sb-kernel:%make-lisp-obj (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes))))
 (defmacro sap-put (sap k obj)
   `(setf (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes)) (sb-kernel:get-lisp-obj-address ,obj)))
 

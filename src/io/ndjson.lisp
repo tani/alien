@@ -1,4 +1,25 @@
-(in-package #:clean)
+(defpackage #:clean/src/io/ndjson
+  (:use #:common-lisp)
+  (:import-from #:clean
+                #:%mk-let #:%mk-proj
+                #:*anonymous* #:*intern-perm* #:*level-zero*
+                #:binder-bvr
+                #:cinfo-block #:cinfo-quot-kind
+                #:expr #:expr-info
+                #:generic-arithmetic
+                #:info-bvr #:info-flags #:info-hash
+                #:kernel-error #:kernel-error-message #:kfail
+                #:let-hash
+                #:make-cinfo #:make-ind-block #:make-rec-rule
+                #:mk-bvar #:mk-const #:mk-imax-core #:mk-max-core #:mk-name
+                #:mk-natlit #:mk-param #:mk-sort #:mk-strlit #:mk-succ
+                #:name #:name-decl #:name-table-reserve #:name-to-string #:nil-vector
+                #:proj-hash
+                #:raw-app #:raw-lam #:raw-node #:raw-pi #:reject-declaration
+                #:truly-the #:with-support)
+  (:export #:load-ndjson #:reset-keys))
+
+(in-package #:clean/src/io/ndjson)
 (declaim (optimize (speed 3)
                    (safety 0)
                    (debug 0)
@@ -62,8 +83,12 @@
           do (setf h (logand (+ (* h 33) (aref buf i)) #xFFFFFF)))
     (logand (logxor h (ash h -9)) (1- +key-slots+))))
 
+(defun reset-keys ()
+  "Release the key byte vectors retained by the previous input."
+  (fill *key-slot-bytes* nil))
+
 (defun init-keys ()
-  (fill *key-slot-bytes* nil)
+  (reset-keys)
   (fill *key-slot-idx* -1)
   (loop for k in *keys* for idx of-type fixnum from 0
         do (let* ((s (handler-case (key-name k) (error () (string-downcase (symbol-name k)))))

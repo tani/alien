@@ -14,8 +14,8 @@
 ;;; inside another trial), the trials, the successes, the exhausted budgets,
 ;;; and the time and IS-DEF-EQ-CORE calls spent in successful and in failed
 ;;; trials, and writes them to that file as NDJSON.  The table is a
-;;; preallocated fixnum array, so recording allocates nothing, even inside a
-;;; worker arena.  Checking runs on one thread while recording.
+;;; preallocated fixnum array, so recording allocates nothing.  Checking runs
+;;; on one thread while recording.
 
 (defconstant +spec-fields+ 8) ; key tries wins exhausted win-ns loss-ns win-calls loss-calls
 (defconstant +spec-slots+ (ash 1 21))
@@ -25,11 +25,9 @@
 (defvar *spec-depth* 0 "Number of enclosing trials.")
 (defvar *spec-exhausted* nil "Set when the current trial ran out of fuel.")
 (defvar *spec-dropped* 0 "Trials not recorded because the table was full.")
-(defvar *spec-retries* 0 "Declarations checked again on the heap; their first attempt is counted too.")
 (declaim (type (or null (simple-array fixnum (*))) *spec-table*)
-         (fixnum *spec-calls* *spec-depth* *spec-dropped* *spec-retries*)
-         (sb-ext:always-bound *spec-table* *spec-calls* *spec-depth* *spec-exhausted* *spec-dropped*
-                              *spec-retries*))
+         (fixnum *spec-calls* *spec-depth* *spec-dropped*)
+         (sb-ext:always-bound *spec-table* *spec-calls* *spec-depth* *spec-exhausted* *spec-dropped*))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defparameter *spec-points*
@@ -134,8 +132,8 @@ trial point, head constant and nesting."
          (tab *spec-table*))
      (loop for n across *name-table* when n do (setf (svref names (name-id n)) n))
      (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
-       (format out "{\"summary\":true,\"check_ns\":~D,\"calls\":~D,\"declarations\":~D,\"dropped\":~D,\"retries\":~D}~%"
-               check-ns *spec-calls* declarations *spec-dropped* *spec-retries*)
+       (format out "{\"summary\":true,\"check_ns\":~D,\"calls\":~D,\"declarations\":~D,\"dropped\":~D}~%"
+               check-ns *spec-calls* declarations *spec-dropped*)
        (dotimes (i +spec-slots+)
          (let* ((base (* i +spec-fields+)) (key (aref tab base)))
            (unless (= key -1)

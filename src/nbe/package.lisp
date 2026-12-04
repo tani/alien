@@ -45,4 +45,4 @@
    #:*n-nat* #:*n-nat-zero* #:*n-nat-succ* #:*n-string* #:*n-string-oflist*
    #:*n-char* #:*n-char-ofnat* #:*n-list-nil* #:*n-list-cons*
    #:*n-bool-true* #:*n-bool-false* #:*n-quot-mk*)
-  (:export #:main #:toplevel))
+  (:export #:check-ordinary #:nbe-start #:nbe-reset #:nbe-release #:report-stats))

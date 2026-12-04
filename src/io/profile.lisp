@@ -1,4 +1,11 @@
-(in-package #:clean)
+(defpackage #:clean/src/io/profile
+  (:use #:common-lisp)
+  (:import-from #:clean
+                #:generic-arithmetic)
+  (:import-from #:sb-sprof)
+  (:export #:call-with-profiling #:write-perf-map))
+
+(in-package #:clean/src/io/profile)
 (declaim (optimize (speed 3)
                    (safety 0)
                    (debug 0)

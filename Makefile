@@ -6,7 +6,7 @@ STD ?= $(ROOT)/reference/nano-lean/.local/std-v4.34.1.ndjson
 NANO_LEAN ?= $(ROOT)/reference/nano-lean/target/release/nl-fast
 OUT ?= $(ROOT)/out
 
-.PHONY: all build build-nbe test fixtures mutate check-std profile-std perf-nano-lean clean
+.PHONY: all build test fixtures mutate check-std profile-std perf-nano-lean clean
 
 all: build
 
@@ -15,7 +15,7 @@ all: build
 # which would otherwise be saved into the executable as zero pages.
 build: $(BIN)
 
-$(BIN): $(wildcard $(ROOT)/src/*.lisp) $(ROOT)/clean.asd
+$(BIN): $(wildcard $(ROOT)/src/shared/*.lisp) $(wildcard $(ROOT)/src/inductive/*.lisp) $(wildcard $(ROOT)/src/io/*.lisp) $(wildcard $(ROOT)/src/cli/*.lisp) $(wildcard $(ROOT)/src/nbe/*.lisp) $(ROOT)/clean.asd
 	@mkdir -p $(ROOT)/build
 	$(SBCL) --non-interactive --eval '(require :asdf)' \
 	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
@@ -24,22 +24,6 @@ $(BIN): $(wildcard $(ROOT)/src/*.lisp) $(ROOT)/clean.asd
 	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
 	  --eval '(asdf:make :clean)'
 	@test -x $(BIN)
-
-NBE_BIN := $(ROOT)/build/clean-nbe
-
-build-nbe: $(NBE_BIN)
-
-$(NBE_BIN): $(wildcard $(ROOT)/src/*.lisp) $(wildcard $(ROOT)/src/nbe/*.lisp) $(ROOT)/clean.asd $(ROOT)/clean-nbe.asd
-	@mkdir -p $(ROOT)/build
-	$(SBCL) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean-nbe.asd")' \
-	  --eval '(asdf:compile-system :clean-nbe)'
-	$(SBCL) $(SBCL_RUNTIME) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean-nbe.asd")' \
-	  --eval '(asdf:make :clean-nbe)'
-	@test -x $(NBE_BIN)
 
 test: fixtures mutate
 

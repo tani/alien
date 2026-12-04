@@ -74,27 +74,10 @@
       (unless (expr-equal (cinfo-type c) want)
         (kfail "unexpected type for quotient primitive ~A" (name-to-string (cinfo-name c)))))))
 
-(defvar *ordinary-checker* nil
-  "When set, the function that checks axioms, definitions, theorems and
-opaque constants instead of this checker (clean-nbe installs one).")
-
-(defun check-decl (c)
-  (when (and *ordinary-checker* (member (cinfo-kind c) '(:axiom :def :thm :opaque)))
-    (return-from check-decl (funcall (the function *ordinary-checker*) c)))
-  (let ((*scope-tokens* (if (member (cinfo-kind c) '(:induct :quot))
-                             (make-hash-table :test 'equal)
-                             *scope-tokens*)))
+(defun check-special-decl (c)
+  (let ((*scope-tokens* (make-hash-table :test 'equal)))
     (with-lparams ((cinfo-lparams c))
       (ecase (cinfo-kind c)
-        (:axiom (check-type-expr (cinfo-type c)))
-        ((:def :thm :opaque)
-         (let ((sort (check-type-expr (cinfo-type c))))
-           (when (and (eq (cinfo-kind c) :thm)
-                      (not (level-equiv (sort-level sort) *level-zero*)))
-             (kfail "theorem type must be a proposition")))
-         (unless (check-has-type (cinfo-value c) (cinfo-type c))
-           (kfail "declaration type mismatch~%  value has type ~A~%  but is expected to have type ~A"
-                  (expr-to-string (infer (cinfo-value c) nil)) (expr-to-string (cinfo-type c)))))
         (:quot (check-quot c))
         (:induct (check-inductive-block (cinfo-block c)))))))
 

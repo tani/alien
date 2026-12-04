@@ -24,7 +24,7 @@ def run_case(checker, inputs, case):
     expected = {"accept": (0,), "reject": (1,), "either": (0, 1)}[case["outcome"]]
     try:
         result = subprocess.run(
-            [checker, "-j", "1", path],
+            [checker, path],
             env={**os.environ, "GC_THREADS": "0"},
             capture_output=True,
             timeout=case.get("timeout"),

@@ -2,17 +2,17 @@
 ;;;; compare the exit status with the "reference:" line of each .verdict file.
 ;;;; Run with (asdf:test-system :clean) after (asdf:make :clean).
 
-(defpackage #:clean/tests
+(defpackage #:clean/tests/fixtures
   (:use #:common-lisp)
   (:export #:run-fixtures))
 
-(in-package #:clean/tests)
+(in-package #:clean/tests/fixtures)
 
 (defun fixture-dir ()
   (asdf:system-relative-pathname "clean" "reference/nano-lean/tests/fixtures/"))
 
 (defun executable ()
-  "build/clean, or the executable that CLEAN_BIN names (such as build/clean-nbe)."
+  "build/clean, or the executable that CLEAN_BIN names."
   (let ((bin (uiop:getenv "CLEAN_BIN")))
     (if (and bin (plusp (length bin)))
         (uiop:parse-native-namestring bin)

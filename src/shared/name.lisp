@@ -143,11 +143,6 @@ marks."
         ((eq n *anonymous*) n)
         (t (mk-name (name-replace-prefix (name-prefix n) old new) (name-part n)))))
 
-(defun name-has-prefix-p (n prefix)
-  (loop for x = n then (name-prefix x)
-        thereis (eq x prefix)
-        until (eq x *anonymous*)))
-
 (defvar *n-nat*) (defvar *n-nat-zero*) (defvar *n-nat-succ*) (defvar *n-string*)
 (defvar *n-string-oflist*) (defvar *n-char*) (defvar *n-char-ofnat*) (defvar *n-list*)
 (defvar *n-list-nil*) (defvar *n-list-cons*) (defvar *n-bool*) (defvar *n-bool-true*)

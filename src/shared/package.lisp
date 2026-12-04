@@ -1,7 +1,7 @@
 ;;;; clean (CL-Lean) — a Lean 4 kernel checker for olean-export NDJSON, in Common Lisp.
 ;;;;
 ;;;; The entry point is (lean:check "file.ndjson") in a REPL; the executable
-;;;; build/clean runs the same checker from the command line (main.lisp).
+;;;; build/clean runs the same checker from the command line (src/cli/main.lisp).
 
 (defpackage #:clean
   (:nicknames #:lean)
@@ -10,6 +10,8 @@
   (:export #:check))
 
 (in-package #:clean)
+
+(defvar *import-arena* nil)
 
 ;;; Compilation policy.  COMPILE-FILE and LOAD bind the policy for each file,
 ;;; so a DECLAIM here would not reach the other files: each file starts with

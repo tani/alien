@@ -1,7 +1,7 @@
 (in-package #:clean-nbe)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
-;;; Declarations, and the command line entry point.
+;;; Ordinary declarations.
 
 (defun check-sort-of (ty)
   (ensure-sort (infer **empty-env** **id-sub** ty :check)))
@@ -59,40 +59,3 @@ own domain needs no check, since the type is well formed."
                 (kfail "theorem type must be a proposition")))
        (check-value (cinfo-value c) (cinfo-type c))))))
 
-;;; ------------------------------------------------------------------
-;;; Entry point: clean's driver, with this checker for the ordinary
-;;; declarations.  The tables are global, so the run uses one worker.
-
-(defun install ()
-  (setf clean::*ordinary-checker* #'check-ordinary
-        clean::*session-hook* #'nbe-reset
-        clean::*force-shared-input* t
-        clean::*shared-input-p* t
-        clean::**import-supports** t
-        clean::*worker-arena-bytes* (let ((s (uiop:getenv "CLEAN_NBE_ARENA_MB")))
-                                      (ash (if (and s (plusp (length s))) (parse-integer s) 4096) 20))
-        **table-scale** (let ((s (uiop:getenv "CLEAN_NBE_SCALE")))
-                          (if (and s (plusp (length s))) (parse-integer s) 16))
-        **ready** nil))
-
-(defun main (&optional (args (uiop:command-line-arguments)))
-  (install)
-  (let ((rest '()))
-    (loop while args
-          do (let ((a (pop args)))
-               (if (or (string= a "-j") (string= a "--jobs"))
-                   (pop args)
-                   (push a rest))))
-    (unwind-protect (clean::main (list* "-j" "1" (nreverse rest)))
-      (report-stats))))
-
-(defun toplevel ()
-  (handler-case (main)
-    (clean::invalid-declaration (e)
-      (format *error-output* "~&error: ~A~%" e)
-      (sb-ext:exit :code 1 :abort t))
-    (kernel-error (e)
-      (format *error-output* "~&fatal: ~A~%" (kernel-error-message e))
-      (sb-ext:exit :code 3 :abort t))
-    (sb-sys:interactive-interrupt ()
-      (sb-ext:exit :code 130 :abort t))))
