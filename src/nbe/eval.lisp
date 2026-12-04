@@ -14,7 +14,13 @@
 (defconstant +mask-bits+ 60)
 (defconstant +exact+ 256)
 
-(declaim (ftype (function (expr) t) support))
+(declaim (ftype (function (expr) t) store-support))
+
+(declaim (inline support))
+(defun support (e)
+  (if (= 0 (expr-bvr e))
+      0
+      (or (expr-checked-type e) (store-support e))))
 
 (defun support-list (s)
   "The indices of support S, increasing."
@@ -76,14 +82,11 @@ range is BVR."
              (t '()))
            bvr)))))
 
-(defun support (e)
-  (if (= 0 (expr-bvr e))
-      0
-      (or (expr-checked-type e)
-          (let ((s (compute-support e)))
-            ;; The term outlives a worker arena, so a wide support goes to the heap.
-            (setf (expr-checked-type e)
-                  (if (simple-vector-p s) (sb-vm:without-arena (copy-seq s)) s))))))
+(defun store-support (e)
+  (let ((s (compute-support e)))
+    ;; The term outlives a worker arena, so a wide support goes to the heap.
+    (setf (expr-checked-type e)
+          (if (simple-vector-p s) (sb-vm:without-arena (copy-seq s)) s))))
 
 (declaim (inline uses-arg))
 (defun uses-arg (body)
@@ -102,6 +105,7 @@ range is BVR."
 (defconstant +wide-floor+ 128)
 (defconstant +sparse+ 4)
 
+(declaim (inline env-depth))
 (defun env-depth (env) (if (enode-p env) (enode-depth env) 0))
 
 (defun trim-mask (env mask)
@@ -251,17 +255,17 @@ an environment that agrees with ENV on every slot E reads has the same value."
 
 (defun ev-miss (env sub e)
   (tick)
-  (typecase e
-    (sort (mk-sort (subst-level (sort-level e) sub)))
-    (const (konst (const-name e) (subst-levels (const-levels e) sub)))
+  (expr-case e
     (app (ev-app env sub e))
     (lam (let ((env (trim env e)))
            (mk-lam (mk-lazy env sub (binder-dom e)) env sub (binder-body e) nil)))
     (pi (let* ((env (trim env e)) (d (ev env sub (binder-dom e))))
           (mk-pi d env sub (binder-body e) nil)))
+    (const (konst (const-name e) (subst-levels (const-levels e) sub)))
+    (sort (mk-sort (subst-level (sort-level e) sub)))
+    (proj (do-proj (proj-sname e) (proj-idx e) (ev env sub (proj-struct e))))
     (let-e (let ((v (ev env sub (let-e-val e))))
              (ev (env-push env v) sub (let-e-body e))))
-    (proj (do-proj (proj-sname e) (proj-idx e) (ev env sub (proj-struct e))))
     (natlit (mk-nat (natlit-val e)))
     (strlit (mk-str (strlit-val e)))
     (bvar (env-get env (bvar-idx e)))

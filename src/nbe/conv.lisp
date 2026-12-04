@@ -14,6 +14,7 @@
 ;;; ------------------------------------------------------------------
 ;;; Verdicts: pairs decided equal, or established unequal.
 
+(declaim (inline verdict-order))
 (defun verdict-order (a b)
   (if (< (vid a) (vid b)) (values a b) (values b a)))
 
@@ -25,13 +26,16 @@
   (multiple-value-bind (x y) (verdict-order a b)
     (verdicts-put **verdicts** (hash2 (vid x) (vid y)) x y (if r :yes :no))))
 
+(defun def-eq-verdict (a b)
+  (let ((k (verdict a b)))
+    (cond ((eq k :yes) t)
+          ((eq k :no) nil)
+          (t (def-eq-slow a b)))))
+
+(declaim (inline def-eq))
 (defun def-eq (a b)
   (stat :deq)
-  (or (eq a b)
-      (let ((k (verdict a b)))
-        (cond ((eq k :yes) t)
-              ((eq k :no) nil)
-              (t (def-eq-slow a b))))))
+  (or (eq a b) (def-eq-verdict a b)))
 
 (defglobal **fuel** 0 fixnum)
 

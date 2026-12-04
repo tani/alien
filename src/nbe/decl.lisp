@@ -70,6 +70,8 @@ own domain needs no check, since the type is well formed."
         clean::*shared-input-p* t
         clean::*worker-arena-bytes* (let ((s (uiop:getenv "CLEAN_NBE_ARENA_MB")))
                                       (ash (if (and s (plusp (length s))) (parse-integer s) 4096) 20))
+        **table-scale** (let ((s (uiop:getenv "CLEAN_NBE_SCALE")))
+                          (if (and s (plusp (length s))) (parse-integer s) 16))
         **ready** nil))
 
 (defun main (&optional (args (uiop:command-line-arguments)))

@@ -47,5 +47,5 @@
                do (generic-arithmetic   ; printing boxes the addresses
                     (format s "~X ~X ~A~%" (sb-sys:sap-int start)
                             (max 1 (logand sb-ext:most-positive-word (- end (sb-sys:sap-int start))))
-                            (substitute #\_ #\Space (princ-to-string (sb-kernel:%simple-fun-name f))))))))
+                            (substitute #\_ #\Space (let ((*package* (find-package :keyword))) (prin1-to-string (sb-kernel:%simple-fun-name f)))))))))
      :all)))

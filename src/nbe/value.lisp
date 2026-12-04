@@ -14,6 +14,15 @@
   `(progn (sb-ext:define-load-time-global ,name ,value)
           ,@(when type `((declaim (type ,type ,name))))))
 
+(defmacro expr-case (e &body clauses)
+  "TYPECASE on the expression variable E, testing the clauses in order.
+SBCL compiles a TYPECASE over many structure types into a cached
+dispatch whose misses go through a full call; a chain of layout tests
+ordered by frequency is cheaper."
+  (check-type e symbol)
+  `(cond ,@(loop for (type . body) in clauses
+                 collect (if (eq type t) `(t ,@body) `((typep ,e ',type) ,@body)))))
+
 (defmacro symbolicate (&rest parts)
   `(intern (format nil "~{~A~}" (list ,@parts)) '#:clean-nbe))
 
@@ -23,11 +32,15 @@
     '(:ev-closed :ev-closed-miss :ev-open :ev-open-miss :app :app-miss :push :push-miss
       :frame :frame-miss :grow :infer :infer-miss :deq :deq-slow :whnf :whnf-miss
       :whnf-core-miss :unfold :lam :lam-miss :trim :prune-miss :inst :inst-miss :type-miss
-      :session :probe :probe-fail :eproj :eproj-hit :iproj :iproj-hit)))
+      :session :probe :probe-fail :eproj :eproj-hit :iproj :iproj-hit :app-probe :frame-probe :grow-slots :grow-probe :app-len :app-old :frame-len)))
 (defglobal **stats** (make-array 64 :element-type 'fixnum :initial-element 0))
 (defmacro stat (name)
   (if (member :nbe-stats *features*)
       `(incf (aref (the (simple-array fixnum (64)) **stats**) ,(position name *stat-names*)))
+      nil))
+(defmacro stat-add (name k)
+  (if (member :nbe-stats *features*)
+      `(incf (aref (the (simple-array fixnum (64)) **stats**) ,(position name *stat-names*)) ,k)
       nil))
 (defun report-stats ()
   (when (member :nbe-stats *features*)
@@ -39,7 +52,7 @@
 ;;; id, which keys the tables (addresses would move under the collector).
 ;;; Ids from different sessions may coincide; tables compare keys with EQ.
 
-(defglobal **next-id** 1 (and fixnum unsigned-byte))
+(defglobal **next-id** 1 (unsigned-byte 56))
 
 (declaim (inline new-id))
 (defun new-id ()
@@ -47,9 +60,19 @@
     (setf **next-id** (logand (1+ i) #xFFFFFFFFFFFFFF))
     i))
 
-(defmacro hash2 (a b) `(mix ,a ,b))
-(defmacro hash3 (a b c) `(mix (mix ,a ,b) ,c))
-(defmacro hash4 (a b c d) `(mix (mix (mix ,a ,b) ,c) ,d))
+;; Table hashes fold words FxHash-style, an add and a multiply each, and
+;; finish by folding the high half into the low bits the tables index by.
+(defconstant +hk+ #xf1357aea2e62a9c5)
+(declaim (inline hfold hfin))
+(defun hfold (h w)
+  (declare (type (unsigned-byte 64) h) (type (and fixnum unsigned-byte) w))
+  (logand (* (logand (+ h w) #xFFFFFFFFFFFFFFFF) +hk+) #xFFFFFFFFFFFFFFFF))
+(defun hfin (h)
+  (declare (type (unsigned-byte 64) h))
+  (logand (logxor h (ash h -32)) most-positive-fixnum))
+(defmacro hash2 (a b) `(hfin (hfold (hfold 0 ,a) ,b)))
+(defmacro hash3 (a b c) `(hfin (hfold (hfold (hfold 0 ,a) ,b) ,c)))
+(defmacro hash4 (a b c d) `(hfin (hfold (hfold (hfold (hfold 0 ,a) ,b) ,c) ,d)))
 
 ;;; ------------------------------------------------------------------
 ;;; Values
@@ -234,12 +257,18 @@ lists of them) and T."
 
 (defun levels-hash (ls)
   (let ((h 29))
-    (declare (type (and fixnum unsigned-byte) h))
-    (dolist (l ls h) (setf h (mix h (level-hash l))))))
+    (declare (type (unsigned-byte 64) h))
+    (dolist (l ls) (setf h (hfold h (level-hash l))))
+    (hfin h)))
 
 ;;; ------------------------------------------------------------------
 ;;; Tables.  An MTAB is open-addressed on a flat vector of entries
-;;; [hash key... value]; NIL in the hash slot marks a free entry.
+;;; [hash key... value]; 0 in the hash slot marks a free entry, so a new
+;;; vector needs no fill (fresh memory is zeroed).  Stored hashes carry
+;;; +HASH-TAG+, which keeps them nonzero.
+
+(defconstant +hash-tag+ (ash 1 61))
+(defmacro tag-hash (h) `(logior ,h +hash-tag+))
 
 (defstruct (mtab (:constructor %make-mtab (vec mask stride)) (:copier nil) (:predicate nil))
   (vec #() :type simple-vector)
@@ -248,25 +277,29 @@ lists of them) and T."
   (count 0 :type fixnum))
 
 (defun make-mtab (stride &optional (entries 1024))
-  (%make-mtab (make-array (* stride entries) :initial-element nil) (1- entries) stride))
+  (%make-mtab (make-array (* stride entries) :initial-element 0) (1- entries) stride))
 
 (defun mtab-grow (tab)
   (stat :grow)
+  #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" (mtab-stride tab) (* 2 (1+ (mtab-mask tab))) (mtab-count tab))
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
          (n (* 2 (1+ (mtab-mask tab)))) (mask (1- n))
-         (new (make-array (* stride n) :initial-element nil)))
+         (new (make-array (* stride n) :initial-element 0)))
     (declare (simple-vector old new) (fixnum stride n mask))
     (loop for b of-type fixnum from 0 below (length old) by stride
           for h = (svref old b)
-          when h do (let ((i (logand (the fixnum h) mask)))
+          unless (eql h 0) do (let ((i (logand (the fixnum h) mask)))
                       (declare (fixnum i))
-                      (loop while (svref new (* i stride)) do (setf i (logand (1+ i) mask)))
-                      (replace new old :start1 (* i stride) :start2 b :end2 (+ b stride))))
+                      (stat :grow-slots)
+                      (loop until (eql (svref new (* i stride)) 0) do (stat :grow-probe) (setf i (logand (1+ i) mask)))
+                      (let ((d (* i stride)))
+                        (declare (fixnum d))
+                        (dotimes (k stride) (setf (svref new (+ d k)) (svref old (+ b k)))))))
     (setf (mtab-vec tab) new (mtab-mask tab) mask)))
 
 (defun mtab-clear (tab)
   (when (plusp (mtab-count tab))
-    (fill (mtab-vec tab) nil)
+    (fill (mtab-vec tab) 0)
     (setf (mtab-count tab) 0)))
 
 (defmacro define-mtab (name &rest keys)
@@ -282,11 +315,11 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
        (declaim (inline ,get))
        (defun ,get (%tab %h ,@vars)
          (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h))
-         (let* ((%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
+         (let* ((%h (tag-hash %h)) (%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
            (declare (fixnum %i %mask) (simple-vector %vec))
            (loop (let* ((%b (* %i ,stride)) (%eh (svref %vec %b)))
                    (declare (fixnum %b))
-                   (cond ((null %eh) (return nil))
+                   (cond ((eql %eh 0) (return nil))
                          ((and (eq %eh %h)
                                ,@(loop for v in vars for tst in tests for j from 1
                                        collect `(,tst (svref %vec (+ %b ,j)) ,v)))
@@ -294,12 +327,12 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
                  (setf %i (logand (1+ %i) %mask)))))
        (defun ,put (%tab %h ,@vars %value)
          (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h))
-         (when (> (* 2 (1+ (mtab-count %tab))) (mtab-mask %tab)) (mtab-grow %tab))
-         (let* ((%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
+         (when (>= (mtab-count %tab) (ash (mtab-mask %tab) -1)) (mtab-grow %tab))
+         (let* ((%h (tag-hash %h)) (%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
            (declare (fixnum %i %mask) (simple-vector %vec))
            (loop (let* ((%b (* %i ,stride)) (%eh (svref %vec %b)))
                    (declare (fixnum %b))
-                   (cond ((null %eh)
+                   (cond ((eql %eh 0)
                           (setf (svref %vec %b) %h
                                 ,@(loop for v in vars for j from 1 collect `(svref %vec (+ %b ,j)) collect v)
                                 (svref %vec (+ %b ,(1+ n))) %value)
@@ -401,16 +434,19 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
 (defglobal **probing** nil)
 (defglobal **ready** nil)
 
+(defglobal **table-scale** 1 fixnum)
+(defun scaled (n) (declare (fixnum n)) (* n **table-scale**))
+
 (defun nbe-reset ()
   "Fresh tables: before the first declaration, in a new worker arena, and
 after a rejection."
-  (setf **sorts** (make-sorts 256) **consts** (make-consts 16384) **nats** (make-nats 256)
-        **strs** (make-strs 64) **projs** (make-projs 4096) **lams** (make-lams 16384)
-        **apps** (make-vtab 65536) **frames** (make-vtab 4096) **subs** (make-subs 1024)
-        **lazies** (make-lazies 4096)
-        **eval-closed** (make-eval-closed 65536) **eval-open** (make-eval-open)
-        **infer-closed** (make-infer-closed 16384) **infer-open** (make-infer-open 16384)
-        **verdicts** (make-verdicts 16384) **fails** (make-fails 1024)
+  (setf **sorts** (make-sorts 256) **consts** (make-consts (scaled 16384)) **nats** (make-nats 256)
+        **strs** (make-strs 64) **projs** (make-projs (scaled 4096)) **lams** (make-lams (scaled 16384))
+        **apps** (make-vtab (scaled 65536)) **frames** (make-vtab (scaled 4096)) **subs** (make-subs 1024)
+        **lazies** (make-lazies (scaled 4096))
+        **eval-closed** (make-eval-closed (scaled 65536)) **eval-open** (make-eval-open)
+        **infer-closed** (make-infer-closed (scaled 16384)) **infer-open** (make-infer-open (scaled 16384))
+        **verdicts** (make-verdicts (scaled 16384)) **fails** (make-fails 1024)
         **conv-locals** (make-conv-locals 1024) **arg-masks** (make-arg-masks 1024)
         **rec-rules** (make-rec-rules 1024) **included** (make-included 64)
         **rec-inducts** (make-rec-inducts 1024)
@@ -514,16 +550,19 @@ budgets share the outermost one."
   (declare (type vneu head) (simple-vector sp args) (fixnum start end))
   (stat :app)
   (let* ((m (length sp)) (n (fx+ m (- end start)))
-         (h (hash2 (vid head) n)))
-    (declare (fixnum m n) (type (and fixnum unsigned-byte) h))
+         (acc (hfold (hfold 0 (vid head)) n)))
+    (declare (fixnum m n) (type (unsigned-byte 64) acc))
     (when (= n 0) (return-from mk-app head))
-    (dotimes (i m) (setf h (mix h (vid (svref sp i)))))
-    (loop for i of-type fixnum from start below end do (setf h (mix h (vid (svref args i)))))
+    (stat-add :app-len n) (stat-add :app-old m)
+    (dotimes (i m) (setf acc (hfold acc (vid (svref sp i)))))
+    (loop for i of-type fixnum from start below end do (setf acc (hfold acc (vid (svref args i)))))
+    (let ((h (tag-hash (hfin acc))))
+    (declare (type (and fixnum unsigned-byte) h))
     (let* ((tab **apps**) (vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
       (declare (fixnum i mask) (simple-vector vec))
       (loop (let* ((b (* i 2)) (eh (svref vec b)))
               (declare (fixnum b))
-              (cond ((null eh) (return))
+              (cond ((eql eh 0) (return))
                     ((eq eh h)
                      (let* ((v (truly-the vapp (svref vec (1+ b)))) (va (vapp-args v)))
                        (when (and (eq (vapp-head v) head) (= (length va) n)
@@ -533,6 +572,7 @@ budgets share the outermost one."
                                         for k of-type fixnum from start
                                         always (eq (svref va j) (svref args k))))
                          (return-from mk-app v))))))
+            (stat :app-probe)
             (setf i (logand (1+ i) mask))))
     (stat :app-miss)
     (let ((va (make-array n)) (open (vopen head)))
@@ -542,14 +582,14 @@ budgets share the outermost one."
             do (let ((a (svref args k))) (setf (svref va j) a) (when (vopen a) (setf open t))))
       (let ((v (%vapp (value-bits +app+ open) head va)))
         (vtab-insert **apps** h v)
-        v))))
+        v)))))
 
 (defun vtab-insert (tab h v)
   (declare (type mtab tab) (type (and fixnum unsigned-byte) h))
-  (when (> (* 2 (1+ (mtab-count tab))) (mtab-mask tab)) (mtab-grow tab))
+  (when (>= (mtab-count tab) (ash (mtab-mask tab) -1)) (mtab-grow tab))
   (let* ((vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
     (declare (fixnum i mask) (simple-vector vec))
-    (loop (when (null (svref vec (* i 2)))
+    (loop (when (eql (svref vec (* i 2)) 0)
             (setf (svref vec (* i 2)) h (svref vec (1+ (* i 2))) v)
             (incf (mtab-count tab))
             (return v))
@@ -559,26 +599,29 @@ budgets share the outermost one."
   "The frame holding BUF[0, N)."
   (declare (simple-vector buf) (fixnum n))
   (when (= n 0) (return-from mk-frame **empty-env**))
-  (stat :frame)
-  (let ((h n))
+  (stat :frame) (stat-add :frame-len n)
+  (let ((acc n))
+    (declare (type (unsigned-byte 64) acc))
+    (dotimes (i n) (setf acc (hfold acc (vid (svref buf i)))))
+    (let ((h (tag-hash (hfin acc))))
     (declare (type (and fixnum unsigned-byte) h))
-    (dotimes (i n) (setf h (mix h (vid (svref buf i)))))
     (let* ((tab **frames**) (vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
       (declare (fixnum i mask) (simple-vector vec))
       (loop (let* ((b (* i 2)) (eh (svref vec b)))
               (declare (fixnum b))
-              (cond ((null eh) (return))
+              (cond ((eql eh 0) (return))
                     ((eq eh h)
                      (let* ((f (truly-the eframe (svref vec (1+ b)))) (fv (eframe-vals f)))
                        (when (and (= (length fv) n)
                                   (loop for j of-type fixnum below n
                                         always (eq (svref fv j) (svref buf j))))
                          (return-from mk-frame f))))))
+            (stat :frame-probe)
             (setf i (logand (1+ i) mask))))
     (stat :frame-miss)
     (let ((f (%eframe (logior (ash (new-id) 1) (if open 1 0)) (subseq buf 0 n))))
       (vtab-insert **frames** h f)
-      f)))
+      f))))
 
 (defun env-collapse (env v)
   "A frame for V pushed on ENV, whose run is full."
@@ -616,8 +659,9 @@ budgets share the outermost one."
                   always (and (level-param-p l) (eq (level-a l) p))))
     (return-from mk-sub **id-sub**))
   (let ((h (let ((h 31))
-             (declare (type (and fixnum unsigned-byte) h))
-             (dolist (p params h) (setf h (mix h (name-hash p)))))))
+             (declare (type (unsigned-byte 64) h))
+             (dolist (p params) (setf h (hfold h (name-hash p))))
+             (hfin h))))
     (declare (type (and fixnum unsigned-byte) h))
     (setf h (hash2 h (levels-hash levels)))
     (or (subs-get **subs** h params levels)

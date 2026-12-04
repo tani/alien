@@ -28,8 +28,9 @@
 (defun within (params)
   "Whether every name of PARAMS is a universe parameter in scope."
   (or (null params) (levels= params **uparams**)
-      (let* ((h (let ((h 37)) (declare (type (and fixnum unsigned-byte) h))
-                  (dolist (p params h) (setf h (mix h (name-hash p))))))
+      (let* ((h (let ((h 37)) (declare (type (unsigned-byte 64) h))
+                  (dolist (p params) (setf h (hfold h (name-hash p))))
+                  (hfin h)))
              (r (included-get **included** h params)))
         (if r
             (eq r :yes)
@@ -299,7 +300,8 @@ and A substituted into its type."
           (return-from infer-slow ty))))
     (let* ((check (eq mode :check))
            (ty
-             (typecase e
+             (expr-case e
+               (app (infer-app env sub e mode))
                (sort (when check (check-level (sort-level e)))
                 (mk-sort (mk-succ (subst-level (sort-level e) sub))))
                (const
@@ -309,7 +311,6 @@ and A substituted into its type."
                     (kfail "incorrect number of universe levels for ~A" (name-to-string (const-name e))))
                   (when check (mapc #'check-level (const-levels e)))
                   (const-type (konst (const-name e) (subst-levels (const-levels e) sub)))))
-               (app (infer-app env sub e mode))
                (lam
                 (let ((dom (ev env sub (binder-dom e))))
                   (when check
