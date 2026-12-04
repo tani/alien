@@ -642,18 +642,23 @@ SUBST[START..START+N) lists the values outermost binder first."
                                 (mk-bvar (the fixnum (- (bvar-idx e) n))))))
                          (t (walk e d))))
                  (walk (e d)
-                   (declare (fixnum d) (inline go1))
-                   (or (lookup e d)
-                       (store e d
-                              (etypecase e
-                                    (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
-                                    (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                                 (binder-bname e) (binder-bi e)))
-                                    (pi (mk-pi (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
+                   (declare (fixnum d))
+                   ;; A child without loose bvars at this depth is kept; test
+                   ;; that here rather than in a call.
+                   (macrolet ((sub (x dd) `(let ((y ,x) (dd ,dd))
+                                             (declare (fixnum dd))
+                                             (if (<= (expr-bvr y) dd) y (go1 y dd)))))
+                     (or (lookup e d)
+                         (store e d
+                                (etypecase e
+                                  (app (mk-app (sub (app-fn e) d) (sub (app-arg e) d)))
+                                  (lam (mk-lam (sub (binder-dom e) d) (sub (binder-body e) (1+ d))
                                                (binder-bname e) (binder-bi e)))
-                                    (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
-                                                   (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
-                                    (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d))))))))
+                                  (pi (mk-pi (sub (binder-dom e) d) (sub (binder-body e) (1+ d))
+                                             (binder-bname e) (binder-bi e)))
+                                  (let-e (mk-let (sub (let-e-type e) d) (sub (let-e-val e) d)
+                                                 (sub (let-e-body e) (1+ d)) (let-e-bname e)))
+                                  (proj (mk-proj (proj-sname e) (proj-idx e) (sub (proj-struct e) d)))))))))
           (go1 e 0)))))
 
 
