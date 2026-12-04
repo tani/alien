@@ -643,39 +643,38 @@ SUBST[START..START+N) lists the values outermost binder first."
           (go1 e 0)))))
 
 
-;; Records contain the immutable expression, substitution length, up to four
-;; arguments (innermost first), and result. A collision simply evicts a record.
-(defun make-subst-cache () (make-array (* 8 32768) :initial-element nil))
+;; Records contain the immutable expression, substitution length, result
+;; and up to thirteen arguments (innermost first). A collision evicts a record.
+(defconstant +subst-record+ 16)
+(defun make-subst-cache () (make-array (* +subst-record+ 32768) :initial-element nil))
 (defvar *subst-cache* (make-subst-cache))
 (declaim (type simple-vector *subst-cache*) (sb-ext:always-bound *subst-cache*))
+
+(declaim (inline expr-hash*))
+(defun expr-hash* (v) (if v (expr-hash v) 0))
 
 (defun instantiate-rev (e subst &optional (n (length subst)) (start 0))
   (declare (simple-vector subst) (fixnum n start))
   (let* ((bvr (expr-bvr e)) (k (min n bvr)))
+    (declare (fixnum k))
     (cond ((zerop k) e)
-          ((or (> k 4) *intern-perm*) (instantiate-slice e subst n start))
+          ((or (> k 13) *intern-perm*) (instantiate-slice e subst n start))
           ((bvar-p e)
            (let ((idx (bvar-idx e)))
              (if (< idx n) (svref subst (- (+ start n) 1 idx))
                  (mk-bvar (- idx n)))))
           (t
            (let* ((end (+ start n))
-                  (v0 (svref subst (- end 1)))
-                  (v1 (and (> k 1) (svref subst (- end 2))))
-                  (v2 (and (> k 2) (svref subst (- end 3))))
-                  (v3 (and (> k 3) (svref subst (- end 4))))
-                  (i (* 8 (logand 32767 (logxor (expr-hash e) (if v0 (expr-hash v0) 0)))))
+                  (i (* +subst-record+ (logand 32767 (logxor (expr-hash e) (expr-hash* (svref subst (- end 1)))))))
                   (tab *subst-cache*))
              (declare (fixnum end i))
              (if (and (eq (svref tab i) e) (eql (svref tab (+ i 1)) k)
-                      (eq (svref tab (+ i 2)) v0) (eq (svref tab (+ i 3)) v1)
-                      (eq (svref tab (+ i 4)) v2) (eq (svref tab (+ i 5)) v3))
-                 (svref tab (+ i 6))
+                      (loop for j of-type fixnum from 0 below k
+                            always (eq (svref tab (+ i 3 j)) (svref subst (- end 1 j)))))
+                 (svref tab (+ i 2))
                  (let ((r (instantiate-slice e subst n start)))
-                   (setf (svref tab i) e (svref tab (+ i 1)) k
-                         (svref tab (+ i 2)) v0 (svref tab (+ i 3)) v1
-                         (svref tab (+ i 4)) v2 (svref tab (+ i 5)) v3
-                         (svref tab (+ i 6)) r)
+                   (setf (svref tab i) e (svref tab (+ i 1)) k (svref tab (+ i 2)) r)
+                   (dotimes (j k) (setf (svref tab (+ i 3 j)) (svref subst (- end 1 j))))
                    r)))))))
 
 (declaim (inline binder-telescope-length))
