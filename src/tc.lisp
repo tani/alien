@@ -1223,10 +1223,13 @@ Cache the result by the instantiated premise so separate closures share a reduct
 (declaim (type simple-vector *negative-eq-cache*))
 
 (defun is-def-eq (t1 s1)
-  (or (eq t1 s1)
-      (stab-get *eqv-cache* t1 s1)
+  ;; The equivalence caches hold each pair once, the side with the smaller
+  ;; hash first (both orders when the hashes agree).
+  (when (eq t1 s1) (return-from is-def-eq t))
+  (multiple-value-bind (a b) (if (<= (expr-hash t1) (expr-hash s1)) (values t1 s1) (values s1 t1))
+  (or (stab-get *eqv-cache* a b)
       (let ((global (and (perm-p t1) (perm-p s1))))
-        (or (and global (stab-get *g-eqv-cache* t1 s1))
+        (or (and global (stab-get *g-eqv-cache* a b))
             (let* ((cache *negative-eq-cache*)
                    (i (* 3 (stab-index t1 s1 16383))))
               (when (and *negative-eq-scope* (eq t1 (svref cache i))
@@ -1238,13 +1241,13 @@ Cache the result by the instantiated premise so separate closures share a reduct
                   (setf (svref cache i) t1 (svref cache (+ i 1)) s1
                         (svref cache (+ i 2)) *negative-eq-scope*))
                 (return-from is-def-eq nil))
-              (progn
-                (stab-put *eqv-cache* t1 s1 t)
-                (stab-put *eqv-cache* s1 t1 t)
+              (let ((both (= (expr-hash t1) (expr-hash s1))))
+                (stab-put *eqv-cache* a b t)
+                (when both (stab-put *eqv-cache* b a t))
                 (when global
-                  (stab-put *g-eqv-cache* t1 s1 t)
-                  (stab-put *g-eqv-cache* s1 t1 t)))
-              t)))))
+                  (stab-put *g-eqv-cache* a b t)
+                  (when both (stab-put *g-eqv-cache* b a t))))
+              t))))))
 
 (defun is-def-eq-binding (t1 s1)
   "T1 and S1 are both lambdas or both pis."
@@ -1300,7 +1303,10 @@ Cache the result by the instantiated premise so separate closures share a reduct
   "Return :true, :false or nil (unknown)."
   (cond ((eq t1 s1) :true)
         ((and (= (expr-hash t1) (expr-hash s1)) (same-syntax t1 s1)) :true)
-        ((stab-get *eqv-cache* t1 s1) :true)
+        ((if (<= (expr-hash t1) (expr-hash s1))
+             (stab-get *eqv-cache* t1 s1)
+             (stab-get *eqv-cache* s1 t1))
+         :true)
         ((and (lam-p t1) (lam-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
         ((and (pi-p t1) (pi-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
         ((and (sort-p t1) (sort-p s1))
