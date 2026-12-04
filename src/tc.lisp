@@ -1551,6 +1551,19 @@ whose own type is a provably positive universe, or a Pi type into one?"
                           finally (return t)))
                 (note-exhausted-trial)))))))))
 
+(defun trial-budget (c)
+  "Fuel for an argument trial with head C.  Abbreviations start with 4; a head
+whose trials succeed less than 5% of the time gets none (every 64th visit
+still runs one), and one whose trials succeed at least half the time gets 16."
+  (let ((visits (incf (cinfo-trial-visits c)))
+        (runs (cinfo-trial-runs c)) (wins (cinfo-trial-wins c)))
+    (declare (fixnum visits runs wins))
+    (cond ((integerp (cinfo-hints c)) 64)
+          ((< runs 8) 4)
+          ((< (* 20 wins) runs) (if (zerop (logand visits 63)) 4 0))
+          ((>= (* 2 wins) runs) 16)
+          (t 4))))
+
 (defun same-delta-application (a b definition)
   ;; Terms stopped on the same definition can be compared before rebuilding
   ;; either application. Only open an argument closure when its turn arrives.
@@ -1567,9 +1580,15 @@ whose own type is a provably positive universe, or a Pi type into one?"
                                      (is-def-eq (entry-value x) (entry-value y))))))
              ;; Nested trials share the outer budget. Exhaustion resumes delta reduction.
              (if *argument-probe-fuel* (check)
-                 (let ((*argument-probe-fuel* (if (integerp (cinfo-hints definition)) 64 4)))
-                   (prog1 (catch 'probe-exhausted (check))
-                     (note-exhausted-trial)))))))))
+                 (let ((fuel (trial-budget definition)))
+                   (declare (fixnum fuel))
+                   (and (> fuel 0)
+                        (let ((r (let ((*argument-probe-fuel* fuel))
+                                   (prog1 (catch 'probe-exhausted (check))
+                                     (note-exhausted-trial)))))
+                          (incf (cinfo-trial-runs definition))
+                          (when r (incf (cinfo-trial-wins definition)))
+                          r)))))))))
 
 (defun remember-delta-head (past n right expr decl)
   (declare (simple-vector past) (fixnum n))

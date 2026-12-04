@@ -38,7 +38,11 @@
   ;; block (for inductive declarations): the raw block record
   (block nil)
   ;; misc caches
-  (struct-like :unknown))
+  (struct-like :unknown)
+  ;; argument trials with this head: visits, trials run, successes
+  (trial-visits 0 :type fixnum)
+  (trial-runs 0 :type fixnum)
+  (trial-wins 0 :type fixnum))
 
 (defstruct (rec-rule (:copier nil))
   (ctor nil :type name)
