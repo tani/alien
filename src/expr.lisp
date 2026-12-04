@@ -577,7 +577,7 @@ Memoisation starts once the traversal has visited 128 nodes."
        (flet ((,lookup (node off)
                 (if ,m
                     (locally (declare (inline stab-get)) (stab-get ,m node off))
-                    (progn (when (> (incf ,cnt) 128) (setf ,m (memo-acquire *memo-depth*)))
+                    (progn (when (> (incf ,cnt) 64) (setf ,m (memo-acquire *memo-depth*)))
                            nil)))
               (,store (node off r)
                 (if ,m (stab-put ,m node off r) r)))

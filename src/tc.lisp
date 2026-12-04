@@ -429,20 +429,25 @@ inferred type nor instantiates it again."
   ;; the entire argument DAG every time we open a surrounding lambda.
   (declare (simple-vector locals) (fixnum n))
   (loop
-    (loop while (and (lam-p e) (pi-p expected))
-          do (let ((d (instantiate-rev (binder-dom e) locals n))
-                   (domain (binder-dom expected)))
-               (unless (and wf (or (eq d domain)
-                                   (and (= (expr-hash d) (expr-hash domain)) (same-syntax d domain))))
-                 (ensure-sort (infer d nil))
-                 (unless (is-def-eq d domain) (return-from check-open-body nil)))
-               (when (= n (length locals))
-                 (setf locals (adjust-array locals (* 2 (max 1 n)))))
-               (let ((local (mk-local domain nil (binder-bname e))))
-                 (setf (svref locals n) local
-                       expected (instantiate1 (binder-body expected) local)
-                       e (binder-body e))
-                 (incf n))))
+    ;; EXPECTED stays open over the locals from P on; it is instantiated
+    ;; once after the lambdas instead of once per binder.
+    (let ((p n))
+      (declare (fixnum p))
+      (loop while (and (lam-p e) (pi-p expected))
+            do (let ((d (instantiate-rev (binder-dom e) locals n))
+                     (domain (instantiate-rev (binder-dom expected) locals (- n p) p)))
+                 (unless (and wf (or (eq d domain)
+                                     (and (= (expr-hash d) (expr-hash domain)) (same-syntax d domain))))
+                   (ensure-sort (infer d nil))
+                   (unless (is-def-eq d domain) (return-from check-open-body nil)))
+                 (when (= n (length locals))
+                   (setf locals (adjust-array locals (* 2 (max 1 n)))))
+                 (let ((local (mk-local domain nil (binder-bname e))))
+                   (setf (svref locals n) local
+                         expected (binder-body expected)
+                         e (binder-body e))
+                   (incf n))))
+      (setf expected (instantiate-rev expected locals (- n p) p)))
     (multiple-value-bind (arg head arity) (shared-argument e)
       (unless arg (return))
       (let* ((ft (infer head nil))
@@ -1546,7 +1551,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
                                      (is-def-eq (entry-value x) (entry-value y))))))
              ;; Nested trials share the outer budget. Exhaustion resumes delta reduction.
              (if *argument-probe-fuel* (check)
-                 (let ((*argument-probe-fuel* (if (integerp (cinfo-hints definition)) 64 16)))
+                 (let ((*argument-probe-fuel* (if (integerp (cinfo-hints definition)) 64 4)))
                    (catch 'probe-exhausted (check)))))))))
 
 (defun remember-delta-head (past n right expr decl)
