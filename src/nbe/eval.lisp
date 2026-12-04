@@ -35,7 +35,7 @@ range is BVR."
   (cond ((<= bvr +mask-bits+)
          (let ((m 0))
            (declare (fixnum m))
-           (dolist (i indices m) (setf m (logior m (ash 1 (the fixnum i)))))))
+           (dolist (i indices m) (setf m (logior m (ash 1 (the (integer 0 #.(1- +mask-bits+)) i)))))))
         ((> (length indices) +exact+) :wide)
         (t (coerce indices 'simple-vector))))
 
@@ -52,19 +52,29 @@ range is BVR."
   (let ((bvr (expr-bvr e)))
     (if (<= bvr +mask-bits+)
         ;; Fast path: every child's support below a binder may still be wide
-        ;; (range BVR + 1), so binders go through SHIFTED.
-        (flet ((mask (x) (let ((s (support x))) (if (typep s 'fixnum) s (support-from-list (support-list s) +mask-bits+))))
+        ;; (range BVR + 1), so binders go through SHIFTED.  A child's support
+        ;; is :WIDE when a term below it reads too many variables; it then
+        ;; stands for every index below the child's range.
+        (flet ((mask (x)
+                 (let ((s (support x)))
+                   (the fixnum
+                        (cond ((typep s 'fixnum) s)
+                              ((eq s :wide) (1- (ash 1 (the (integer 0 #.+mask-bits+) (expr-bvr x)))))
+                              (t (support-from-list (support-list s) +mask-bits+))))))
                (shifted (x)
                  (let ((s (support x)))
-                   (if (typep s 'fixnum)
-                       (ash s -1)
+                   (cond
+                     ((typep s 'fixnum) (ash s -1))
+                     ((eq s :wide) (1- (ash 1 (1- (the (integer 1 #.(1+ +mask-bits+)) (expr-bvr x))))))
+                     (t
                        (let ((m 0))
                          (declare (fixnum m))
                          (dolist (i (support-list s) m)
-                           (when (> (the fixnum i) 0) (setf m (logior m (ash 1 (1- (the fixnum i))))))))))))
-          (typecase e
-            (bvar (ash 1 (bvar-idx e)))
+                           (when (< 0 (the fixnum i) (1+ +mask-bits+))
+                             (setf m (logior m (ash 1 (1- (the fixnum i)))))))))))))
+          (expr-case e
             (app (logior (mask (app-fn e)) (mask (app-arg e))))
+            (bvar (ash 1 (the (integer 0 #.(1- +mask-bits+)) (bvar-idx e))))
             (binder (logior (mask (binder-dom e)) (shifted (binder-body e))))
             (let-e (logior (mask (let-e-type e)) (mask (let-e-val e)) (shifted (let-e-body e))))
             (proj (mask (proj-struct e)))
@@ -82,11 +92,25 @@ range is BVR."
              (t '()))
            bvr)))))
 
+(defun permanent-copy (v)
+  "A copy of the vector V that lives as long as the imported terms: in the
+import arena, which the collector does not trace (so a heap object that
+only a term points to would be collected), or in the heap without one."
+  (let ((imp clean::*import-arena*))
+    (if (typep imp 'sb-vm:arena)
+        ;; SBCL switches between an arena and the heap only.
+        (let ((cur (sb-vm::thread-current-arena)))
+          (sb-vm:unuse-arena)
+          (sb-vm:switch-to-arena imp)
+          (unwind-protect (copy-seq v)
+            (sb-vm:unuse-arena)
+            (when (sb-vm::arena-p cur) (sb-vm:switch-to-arena cur))))
+        (sb-vm:without-arena (copy-seq v)))))
+
 (defun store-support (e)
   (let ((s (compute-support e)))
-    ;; The term outlives a worker arena, so a wide support goes to the heap.
-    (setf (expr-checked-type e)
-          (if (simple-vector-p s) (sb-vm:without-arena (copy-seq s)) s))))
+    ;; The term outlives a worker arena, so a wide support is copied.
+    (setf (expr-checked-type e) (if (simple-vector-p s) (permanent-copy s) s))))
 
 (declaim (inline uses-arg))
 (defun uses-arg (body)
@@ -244,14 +268,13 @@ an environment that agrees with ENV on every slot E reads has the same value."
   (let ((n 0) (f e))
     (declare (fixnum n))
     (loop while (app-p f) do (incf n) (setf f (app-fn (truly-the app f))))
-    (let ((args (make-array n)))
+    ;; Arguments are evaluated last to first, as the spine is walked.
+    (let ((args (make-array n)) (x e))
       (declare (dynamic-extent args))
-      (let ((x e))
-        (loop for i of-type fixnum from (1- n) downto 0
-              do (setf (svref args i) (app-arg (truly-the app x)) x (app-fn (truly-the app x)))))
-      (let ((head (ev env sub f)))
-        (dotimes (i n) (setf (svref args i) (ev env sub (svref args i))))
-        (apply-args head args 0 n)))))
+      (loop for i of-type fixnum from (1- n) downto 0
+            do (setf (svref args i) (ev env sub (app-arg (truly-the app x)))
+                     x (app-fn (truly-the app x))))
+      (apply-args (ev env sub f) args 0 n))))
 
 (defun ev-miss (env sub e)
   (tick)

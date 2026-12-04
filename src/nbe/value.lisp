@@ -63,10 +63,18 @@ ordered by frequency is cheaper."
 ;; Table hashes fold words FxHash-style, an add and a multiply each, and
 ;; finish by folding the high half into the low bits the tables index by.
 (defconstant +hk+ #xf1357aea2e62a9c5)
+;; The multiplier is read from a constant vector: two loads, where an
+;; immediate takes four instructions to build on arm64.
+(defmacro hk ()
+  `(aref (the (simple-array (unsigned-byte 64) (1))
+              (load-time-value (make-array 1 :element-type '(unsigned-byte 64)
+                                             :initial-element +hk+)
+                               t))
+         0))
 (declaim (inline hfold hfin))
 (defun hfold (h w)
   (declare (type (unsigned-byte 64) h) (type (and fixnum unsigned-byte) w))
-  (logand (* (logand (+ h w) #xFFFFFFFFFFFFFFFF) +hk+) #xFFFFFFFFFFFFFFFF))
+  (logand (* (logand (+ h w) #xFFFFFFFFFFFFFFFF) (hk)) #xFFFFFFFFFFFFFFFF))
 (defun hfin (h)
   (declare (type (unsigned-byte 64) h))
   (logand (logxor h (ash h -32)) most-positive-fixnum))
@@ -283,7 +291,7 @@ lists of them) and T."
   (stat :grow)
   #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" (mtab-stride tab) (* 2 (1+ (mtab-mask tab))) (mtab-count tab))
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
-         (n (* 2 (1+ (mtab-mask tab)))) (mask (1- n))
+         (n (* (if (< (mtab-mask tab) (ash 1 21)) 8 2) (1+ (mtab-mask tab)))) (mask (1- n))
          (new (make-array (* stride n) :initial-element 0)))
     (declare (simple-vector old new) (fixnum stride n mask))
     (loop for b of-type fixnum from 0 below (length old) by stride
