@@ -74,7 +74,13 @@
       (unless (expr-equal (cinfo-type c) want)
         (kfail "unexpected type for quotient primitive ~A" (name-to-string (cinfo-name c)))))))
 
+(defvar *ordinary-checker* nil
+  "When set, the function that checks axioms, definitions, theorems and
+opaque constants instead of this checker (clean-nbe installs one).")
+
 (defun check-decl (c)
+  (when (and *ordinary-checker* (member (cinfo-kind c) '(:axiom :def :thm :opaque)))
+    (return-from check-decl (funcall (the function *ordinary-checker*) c)))
   (let ((*scope-tokens* (if (member (cinfo-kind c) '(:induct :quot))
                              (make-hash-table :test 'equal)
                              *scope-tokens*)))

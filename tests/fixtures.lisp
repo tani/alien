@@ -12,7 +12,11 @@
   (asdf:system-relative-pathname "clean" "reference/nano-lean/tests/fixtures/"))
 
 (defun executable ()
-  (asdf:system-relative-pathname "clean" "build/clean"))
+  "build/clean, or the executable that CLEAN_BIN names (such as build/clean-nbe)."
+  (let ((bin (uiop:getenv "CLEAN_BIN")))
+    (if (and bin (plusp (length bin)))
+        (uiop:parse-native-namestring bin)
+        (asdf:system-relative-pathname "clean" "build/clean"))))
 
 (defun expected-verdict (verdict-file)
   "The reference checker's verdict, from a line such as \"reference: rejected: ...\"."

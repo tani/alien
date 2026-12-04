@@ -121,9 +121,18 @@ declarations that take longer than this many seconds.")
     (declare (type (signed-byte 64) n))
     (if (< 0 n 65536) n 1)))
 
+(defvar *session-hook* nil
+  "When set, a function called at the start of each worker session, in the
+worker's arena (clean-nbe resets its tables).")
+(defvar *force-shared-input* nil
+  "When true, the inductive checker keeps its inferred types in tables, not
+in the terms' CHECKED-TYPE slots (which clean-nbe uses).")
+(defvar *worker-arena-bytes* nil
+  "When set, how much a worker allocates in its arena before rewinding it.")
+
 (defun call-with-worker-state (fn)
   (declare (function fn))
-  (let ((*shared-input-p* (not *log-checked-nodes*)) (*checked-nodes* nil)
+  (let ((*shared-input-p* (or *force-shared-input* (not *log-checked-nodes*))) (*checked-nodes* nil)
         (*negative-eq-cache* (make-array (* 3 16384) :initial-element nil))
         (*scope-tokens* (make-hash-table :test 'equal))
         (*prefix-cache* (make-array (* 4 8192) :initial-element nil))
@@ -159,7 +168,8 @@ declarations that take longer than this many seconds.")
         (*level-table* (make-hash-table :test 'eql))
         (*normalize-cache* (make-hash-table :test 'eq))
         (*leq-cache* (make-hash-table :test 'eql)))
-    (unwind-protect (funcall fn)
+    (unwind-protect (progn (when *session-hook* (funcall (the function *session-hook*)))
+                           (funcall fn))
       (dolist (e *checked-nodes*) (setf (expr-checked-type e) nil)))))
 
 ;;; The global tables and caches as they are before the first run.  The main
@@ -249,7 +259,7 @@ declarations that take longer than this many seconds.")
              (worker ()
                ;; With a single worker the scratch budget is shared by all work.
                ;; Rewind less often so adjacent declarations can reuse results.
-               (let* ((*worker-arena-limit* (if (= jobs 1) (ash 1 28) (ash 1 27)))
+               (let* ((*worker-arena-limit* (or *worker-arena-bytes* (if (= jobs 1) (ash 1 28) (ash 1 27))))
                       (arena (and (> n 8192) (sb-vm:new-arena (+ *worker-arena-limit* (ash 1 25)) (ash 1 26) 256 :hidable t))))
                  (when (typep arena 'sb-vm:arena)
                    (advise-huge-pages (slot-value arena 'sb-vm::first-block)
