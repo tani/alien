@@ -26,6 +26,7 @@
     (verdicts-put **verdicts** (hash2 (vid x) (vid y)) x y (if r :yes :no))))
 
 (defun def-eq (a b)
+  (stat :deq)
   (or (eq a b)
       (let ((k (verdict a b)))
         (cond ((eq k :yes) t)
@@ -36,6 +37,7 @@
 
 (defun def-eq-slow (a b)
   (tick)
+  (stat :deq-slow)
   (let ((r (or (progn (setf **fuel** +same-fuel+) (same a b))
                (def-eq-core a b))))
     (when (or r (and (/= (vkind a) +lam+) (/= (vkind b) +lam+)))
@@ -284,11 +286,13 @@ a proposition, cannot."
 within BUDGET steps."
   (cond ((fails-get **fails** (fail-key a b) a b) nil)
         (**probing** (args-eq a b))
-        (t (let* ((depth **depth**)
+        (t (stat :probe)
+           (let* ((depth **depth**)
                   (r (with-budget (budget) (args-eq a b))))
              (setf **depth** depth)
              (let ((equal (and r (not (eq r :exhausted)))))
                (unless equal
+                 (stat :probe-fail)
                  (fails-put **fails** (fail-key a b) a b t)
                  (fails-put **fails** (fail-key b a) b a t))
                equal)))))

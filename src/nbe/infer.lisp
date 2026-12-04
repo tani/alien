@@ -59,14 +59,16 @@
   (if (vpi-typed p)
       (inst-pi p x)
       (let ((h (hash2 (vid p) (vid x))) (cache **inst-cache**))
+        (stat :inst)
         (or (inst-cache-get cache h p x)
-            (inst-cache-put cache h p x (inst-pi p x))))))
+            (progn (stat :inst-miss) (inst-cache-put cache h p x (inst-pi p x)))))))
 
 (defun vtype (v)
   (or (val-ty v)
       (setf (val-ty v)
             (progn
               (tick)
+              (stat :type-miss)
               (let ((k (vkind v)))
                 (cond
                   ((= k +sort+) (mk-sort (mk-succ (vsort-level v))))
@@ -235,6 +237,7 @@ and A substituted into its type."
   (and (const-p ty) (eq (const-name ty) *n-nat*)))
 
 (defun infer (env sub e mode)
+  (stat :infer)
   (when (bvar-p e)
     (let ((v (env-get env (bvar-idx e))))
       (return-from infer
@@ -264,11 +267,25 @@ and A substituted into its type."
 
 (defun infer-slow (env sub e mode closed)
   (tick)
+  (stat :infer-miss)
   (let* ((raw env)
          (env (cond (closed **empty-env**)
                     ((or (lam-p e) (pi-p e) (let-e-p e)) (trim env e))
                     (t env)))
          (mark **scoped**))
+    (when (and (not closed) (app-p e))
+      (let* ((vec **infer-proj**)
+             (b (* 5 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +proj-bits+))))))
+        (declare (fixnum b))
+        (stat :iproj)
+        (when (and (eq (svref vec b) e) (eq (svref vec (+ b 1)) sub)
+                   (not (and (eq (svref vec (+ b 4)) :only) (eq mode :check)))
+                   (agree (svref vec (+ b 2)) env (support e)))
+          (let* ((entry (svref vec (+ b 3))) (ty (admit entry)))
+            (when ty
+              (stat :iproj-hit)
+              (store-inferred e sub raw mode nil entry)
+              (return-from infer-slow ty))))))
     (when (and (not closed) (not (eq env raw)))
       (let* ((h (hash3 (expr-hash e) (sub-id sub) (env-id env)))
              (entry (infer-open-get **infer-open** h e sub env :check))
@@ -336,4 +353,10 @@ and A substituted into its type."
       (store-inferred e sub env mode closed entry)
       (unless (or closed (eq env raw))
         (store-inferred e sub raw mode nil entry))
+      (when (and (not closed) (app-p e))
+        (let* ((vec **infer-proj**)
+               (b (* 5 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +proj-bits+))))))
+          (declare (fixnum b))
+          (setf (svref vec b) e (svref vec (+ b 1)) sub (svref vec (+ b 2)) env
+                (svref vec (+ b 3)) entry (svref vec (+ b 4)) mode)))
       ty)))

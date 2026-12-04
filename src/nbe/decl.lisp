@@ -68,6 +68,8 @@ own domain needs no check, since the type is well formed."
         clean::*session-hook* #'nbe-reset
         clean::*force-shared-input* t
         clean::*shared-input-p* t
+        clean::*worker-arena-bytes* (let ((s (uiop:getenv "CLEAN_NBE_ARENA_MB")))
+                                      (ash (if (and s (plusp (length s))) (parse-integer s) 4096) 20))
         **ready** nil))
 
 (defun main (&optional (args (uiop:command-line-arguments)))
@@ -78,7 +80,8 @@ own domain needs no check, since the type is well formed."
                (if (or (string= a "-j") (string= a "--jobs"))
                    (pop args)
                    (push a rest))))
-    (clean::main (list* "-j" "1" (nreverse rest)))))
+    (unwind-protect (clean::main (list* "-j" "1" (nreverse rest)))
+      (report-stats))))
 
 (defun toplevel ()
   (handler-case (main)

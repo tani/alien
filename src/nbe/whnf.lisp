@@ -23,6 +23,7 @@
 (defun whnf-core-miss (v h)
   (declare (type vneu v h))
   (tick)
+  (stat :whnf-core-miss)
   (let ((r (let ((k (vkind h)))
              (cond ((= k +const+)
                     (let ((r (reduce-rec (truly-the vconst h) (args-of v))))
@@ -38,6 +39,7 @@
       v
       (or (vneu-wh (truly-the vneu v))
           (let ((path '()) (x v) (r nil))
+            (stat :whnf-miss)
             (loop
               (tick)
               (let ((m (and (neutral-p x) (vneu-wh (truly-the vneu x)))))

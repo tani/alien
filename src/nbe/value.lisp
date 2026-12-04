@@ -17,6 +17,23 @@
 (defmacro symbolicate (&rest parts)
   `(intern (format nil "~{~A~}" (list ,@parts)) '#:clean-nbe))
 
+;;; Counters for profiling, compiled in when :NBE-STATS is on *FEATURES*.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter *stat-names*
+    '(:ev-closed :ev-closed-miss :ev-open :ev-open-miss :app :app-miss :push :push-miss
+      :frame :frame-miss :grow :infer :infer-miss :deq :deq-slow :whnf :whnf-miss
+      :whnf-core-miss :unfold :lam :lam-miss :trim :prune-miss :inst :inst-miss :type-miss
+      :session :probe :probe-fail :eproj :eproj-hit :iproj :iproj-hit)))
+(defglobal **stats** (make-array 64 :element-type 'fixnum :initial-element 0))
+(defmacro stat (name)
+  (if (member :nbe-stats *features*)
+      `(incf (aref (the (simple-array fixnum (64)) **stats**) ,(position name *stat-names*)))
+      nil))
+(defun report-stats ()
+  (when (member :nbe-stats *features*)
+    (loop for n in *stat-names* for i from 0
+          do (format *error-output* "~&stat ~(~A~) ~D~%" n (aref **stats** i)))))
+
 ;;; ------------------------------------------------------------------
 ;;; Identities.  Every value, environment, substitution and thunk has an
 ;;; id, which keys the tables (addresses would move under the collector).
@@ -234,6 +251,7 @@ lists of them) and T."
   (%make-mtab (make-array (* stride entries) :initial-element nil) (1- entries) stride))
 
 (defun mtab-grow (tab)
+  (stat :grow)
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
          (n (* 2 (1+ (mtab-mask tab)))) (mask (1- n))
          (new (make-array (* stride n) :initial-element nil)))
@@ -323,7 +341,6 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
 (define-mtab subs (params levels=) (levels levels=))
 (define-mtab lazies expr env sub)
 (define-mtab eval-closed expr sub)
-(define-mtab eval-open expr sub env)
 (define-mtab infer-closed expr sub mode)
 (define-mtab infer-open expr sub env mode)
 (define-mtab verdicts a b)
@@ -335,6 +352,7 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
 (define-mtab level-substs level sub)
 (define-mtab rec-inducts name)
 (define-lossy env-cache 16 val env)
+(define-lossy eval-open 16 expr sub env)
 (define-lossy inst-cache 16 pi arg)
 (define-lossy prune-cache 12 env mask)
 
@@ -356,7 +374,7 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
 (defglobal **subs** nil)
 (defglobal **lazies** nil)
 (defglobal **eval-closed** nil)
-(defglobal **eval-open** nil)
+(defglobal **eval-open** #() simple-vector)
 (defglobal **infer-closed** nil)
 (defglobal **infer-open** nil)
 (defglobal **verdicts** nil)
@@ -369,6 +387,11 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
 (defglobal **env-cache** #() simple-vector)
 (defglobal **inst-cache** #() simple-vector)
 (defglobal **prune-cache** #() simple-vector)
+;; Open applications by the environment they were last evaluated (inferred)
+;; in: [expr sub env value] ([expr sub env entry mode]), direct-mapped.
+(defglobal **eval-proj** #() simple-vector)
+(defglobal **infer-proj** #() simple-vector)
+(defconstant +proj-bits+ 14)
 (defglobal **level-subst** nil)         ; (level, sub) -> level
 
 (defglobal **uparams** nil list)        ; the universe parameters in scope
@@ -385,7 +408,7 @@ after a rejection."
         **strs** (make-strs 64) **projs** (make-projs 4096) **lams** (make-lams 16384)
         **apps** (make-vtab 65536) **frames** (make-vtab 4096) **subs** (make-subs 1024)
         **lazies** (make-lazies 4096)
-        **eval-closed** (make-eval-closed 65536) **eval-open** (make-eval-open 65536)
+        **eval-closed** (make-eval-closed 65536) **eval-open** (make-eval-open)
         **infer-closed** (make-infer-closed 16384) **infer-open** (make-infer-open 16384)
         **verdicts** (make-verdicts 16384) **fails** (make-fails 1024)
         **conv-locals** (make-conv-locals 1024) **arg-masks** (make-arg-masks 1024)
@@ -393,15 +416,17 @@ after a rejection."
         **rec-inducts** (make-rec-inducts 1024)
         **env-cache** (make-env-cache) **inst-cache** (make-inst-cache)
         **prune-cache** (make-prune-cache)
+        **eval-proj** (make-array (* 4 (ash 1 +proj-bits+)) :initial-element nil)
+        **infer-proj** (make-array (* 5 (ash 1 +proj-bits+)) :initial-element nil)
         **level-subst** (make-level-substs 1024)
         **dummy** (dummy-value)
         **scoped** 0 **depth** 0 **steps** most-positive-fixnum **probing** nil
-        **ready** t))
+        **ready** t)
+  (stat :session))
 
 (defun nbe-declaration-reset ()
   "Tables whose entries do not pay for keeping past a declaration."
   (mtab-clear **fails**)
-  (mtab-clear **lazies**)
   (mtab-clear **included**)
   (setf **depth** 0 **steps** most-positive-fixnum **probing** nil))
 
@@ -463,10 +488,12 @@ budgets share the outermost one."
 
 (defun mk-lam (dom env sub body typed)
   (declare (type lazy dom) (type env env) (type sub sub) (type expr body))
+  (stat :lam)
   (let ((h (hash4 (lazy-id dom) (env-id env) (sub-id sub) (logxor (expr-hash body) (if typed 1 0)))))
     (or (lams-get **lams** h dom env sub body typed)
         (lams-put **lams** h dom env sub body typed
-                  (%vlam (value-bits +lam+ (env-open env)) dom env sub body typed)))))
+                  (progn (stat :lam-miss)
+                         (%vlam (value-bits +lam+ (env-open env)) dom env sub body typed))))))
 
 (declaim (inline mk-pi))
 (defun mk-pi (dom env sub body typed)
@@ -485,6 +512,7 @@ budgets share the outermost one."
 ;;; ARGS[START, END).
 (defun mk-app (head sp args start end)
   (declare (type vneu head) (simple-vector sp args) (fixnum start end))
+  (stat :app)
   (let* ((m (length sp)) (n (fx+ m (- end start)))
          (h (hash2 (vid head) n)))
     (declare (fixnum m n) (type (and fixnum unsigned-byte) h))
@@ -506,6 +534,7 @@ budgets share the outermost one."
                                         always (eq (svref va j) (svref args k))))
                          (return-from mk-app v))))))
             (setf i (logand (1+ i) mask))))
+    (stat :app-miss)
     (let ((va (make-array n)) (open (vopen head)))
       (dotimes (j m) (let ((a (svref sp j))) (setf (svref va j) a) (when (vopen a) (setf open t))))
       (loop for j of-type fixnum from m below n
@@ -530,6 +559,7 @@ budgets share the outermost one."
   "The frame holding BUF[0, N)."
   (declare (simple-vector buf) (fixnum n))
   (when (= n 0) (return-from mk-frame **empty-env**))
+  (stat :frame)
   (let ((h n))
     (declare (type (and fixnum unsigned-byte) h))
     (dotimes (i n) (setf h (mix h (vid (svref buf i)))))
@@ -545,6 +575,7 @@ budgets share the outermost one."
                                         always (eq (svref fv j) (svref buf j))))
                          (return-from mk-frame f))))))
             (setf i (logand (1+ i) mask))))
+    (stat :frame-miss)
     (let ((f (%eframe (logior (ash (new-id) 1) (if open 1 0)) (subseq buf 0 n))))
       (vtab-insert **frames** h f)
       f)))
@@ -561,11 +592,13 @@ budgets share the outermost one."
 
 (defun env-push (env v)
   (declare (type env env) (type val v))
+  (stat :push)
   (let ((h (hash2 (vid v) (env-id env))) (cache **env-cache**))
     (or (env-cache-get cache h v env)
         (env-cache-put
          cache h v env
          (let ((open (or (vopen v) (env-open env))))
+           (stat :push-miss)
            (if (enode-p env)
                (if (>= (enode-depth env) +run+)
                    (env-collapse env v)
