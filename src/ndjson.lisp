@@ -669,6 +669,16 @@ unchanged, for any other kind of line."
          (quads (logand (+ (* pairs 100) (ash pairs -16)) #x0000ffff0000ffff)))
     (+ (* (ldb (byte 16 0) quads) 10000) (ash quads -32))))
 
+(declaim (inline word-digits))
+(defun word-digits (word)
+  "EIGHT-DIGIT-VALUE by three multiplications, each folding adjacent groups
+(digits, pairs, quads) in modular word arithmetic."
+  (declare (type (unsigned-byte 64) word))
+  (let* ((d (ash (logand (* (logand word #x0f0f0f0f0f0f0f0f) 2561) #xffffffffffffffff) -8))
+         (d (ash (logand (* (logand d #x00ff00ff00ff00ff) 6553601) #xffffffffffffffff) -16)))
+    (ash (logand (* (logand d #x0000ffff0000ffff) 42949672960001) #xffffffffffffffff) -32)))
+
+(declaim (inline fast-line))
 (defun fast-line (imp buf start)
   "Import the line at START if it has a canonical shape; return the position
 of its terminating newline, or NIL.  Reads stop at the line's newline (every
@@ -724,14 +734,74 @@ literal and scanned character differs from it) or within the padding."
                     (115 (lit "strictImplicit\"") :strict-implicit)
                     (t (fail))))
                (eol () `(if (= (aref buf i) 10) i (fail)))
+               ;; The same on a pointer Q, at constant offsets from it.
+               (slit (str)
+                 (let ((parts '()) (offset 0))
+                   (dolist (width '(8 4 2 1))
+                     (loop while (<= (+ offset width) (length str))
+                           do (let* ((reader (ecase width (8 'sb-sys:sap-ref-64) (4 'sb-sys:sap-ref-32)
+                                                         (2 'sb-sys:sap-ref-16) (1 'sb-sys:sap-ref-8)))
+                                     (bits (loop for j below width sum
+                                                 (ash (char-code (char str (+ offset j)))
+                                                      (* 8 #+little-endian j #-little-endian (- width j 1))))))
+                                (push `(= (,reader q ,offset) ,bits) parts)
+                                (incf offset width))))
+                   `(if (and ,@(nreverse parts)) (setf q (sb-sys:sap+ q ,(length str))) (fail))))
+               (snum ()
+                 #+little-endian
+                 `(let* ((w (sb-sys:sap-ref-64 q 0))
+                         (bad (logand #x8080808080808080
+                                      (logior (logand (- w #x3030303030303030) #xffffffffffffffff)
+                                              (logand (+ w #x4646464646464646) #xffffffffffffffff)))))
+                    (declare (type (unsigned-byte 64) w bad))
+                    (if (zerop bad)
+                        (let ((v (word-digits w)) (c (sb-sys:sap-ref-8 q 8)))
+                          (if (<= 48 c 57)
+                              (progn (when (<= 48 (sb-sys:sap-ref-8 q 9) 57) (fail))
+                                     (setf q (sb-sys:sap+ q 9))
+                                     (+ (* v 10) (- c 48)))
+                              (progn (setf q (sb-sys:sap+ q 8)) v)))
+                        (let ((n (ash (1- (integer-length (logand bad (logand (- bad) #xffffffffffffffff)))) -3)))
+                          (declare (type (integer 0 7) n))
+                          (when (zerop n) (fail))
+                          (setf q (sb-sys:sap+ q n))
+                          (word-digits (logand (ash w (* 8 (- 8 n))) #xffffffffffffffff)))))
+                 #-little-endian
+                 `(let ((v 0) (n 0))
+                    (declare (type (unsigned-byte 40) v) (fixnum n))
+                    (loop while (<= 48 (sb-sys:sap-ref-8 q n) 57)
+                          do (when (= n 9) (fail))
+                             (setf v (+ (* v 10) (- (sb-sys:sap-ref-8 q n) 48)))
+                             (incf n))
+                    (when (= n 0) (fail))
+                    (setf q (sb-sys:sap+ q n))
+                    v))
                (set-expr (id val) `(expr-set imp ,id ,val)))
       (case (aref buf (+ i 2))
         (97                                ; {"app":{"arg":A,"fn":F},"ie":I}
-         (lit "{\"app\":{\"arg\":")
-         (let ((a (num))) (lit ",\"fn\":")
-           (let ((f (num))) (lit "},\"ie\":")
-             (let ((id (num))) (lit "}") (eol)
-               (with-exprs imp ((f* fi f) (a* ai a)) (set-expr id (raw-app f* fi a* ai)))))))
+         ;; Most lines: read through a pointer, and store a node whose id
+         ;; is the next one without the general checks.
+         (let ((q (sb-sys:sap+ ptr i)))
+           (declare (type sb-sys:system-area-pointer q))
+           (slit "{\"app\":{\"arg\":")
+           (let ((a (snum))) (slit ",\"fn\":")
+             (let ((f (snum))) (slit "},\"ie\":")
+               (let ((id (snum)))
+                 (declare (type (unsigned-byte 40) a f id))
+                 (unless (= (sb-sys:sap-ref-16 q 0) #.(+ 125 (* 10 256))) (fail)) ; "}\n"
+                 (setf i (1+ (the fixnum (sb-sys:sap- q ptr))))
+                 (let* ((tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
+                   (declare (fixnum count))
+                   (if (and (= id count) (< (1+ (* 2 id)) (length vec)) (< a count) (< f count))
+                       (let ((f* (svref vec (* 2 f))) (a* (svref vec (* 2 a))))
+                         (unless (and f* a*) (kfail "undefined expr id ~D" (if f* a f)))
+                         (let ((e (raw-app f* (the (unsigned-byte 62) (svref vec (1+ (* 2 f))))
+                                           a* (the (unsigned-byte 62) (svref vec (1+ (* 2 a)))))))
+                           (setf (svref vec (* 2 id)) e
+                                 (svref vec (1+ (* 2 id))) (expr-info e)
+                                 (itab-count tab) (1+ id))))
+                       (with-exprs imp ((f* fi f) (a* ai a)) (set-expr id (raw-app f* fi a* ai)))))
+                 i)))))
         (102                               ; {"forallE":{"binderInfo":"..","body":B,"name":N,"type":T},"ie":I}
          (lit "{\"forallE\":{\"binderInfo\":\"")
          (let ((b (bi))) (lit ",\"body\":")
@@ -855,31 +925,45 @@ literal and scanned character differs from it) or within the padding."
   (loop for i of-type fixnum from (1- end) downto start
         when (= (aref buf i) 10) return (1+ i)))
 
+(defun fast-lines (imp buf pos lim lines)
+  "Import the lines from POS while FAST-LINE reads them; return the position
+of the first line it does not (or LIM).  LINES (a cons) counts the lines,
+also when an error leaves."
+  (declare (type octets buf) (fixnum pos lim) (cons lines)
+           (optimize (speed 3) (safety 0) (debug 0)))
+  (let ((n 0))
+    (declare (fixnum n))
+    (unwind-protect
+         (loop (cond ((>= pos lim) (return pos))
+                     ((= (aref buf pos) 10) (incf pos))
+                     (t (incf n)
+                        (let ((end (fast-line imp buf pos)))
+                          (if end
+                              (setf pos (1+ (the fixnum end)))
+                              (progn (decf n) (return pos)))))))
+      (setf (car lines) (+ (the fixnum (car lines)) n)))))
+
 (defun import-chunk (imp sc p lim line)
   "Import the complete lines in the buffer of P up to LIM.  LINE counts the
 lines before this chunk; return the count after it."
   (declare (fixnum lim line))
-  (let ((buf (jparser-buf p)))
+  (let ((buf (jparser-buf p)) (lines (list line)))
     (setf (jparser-pos p) 0 (jparser-end p) lim)
     (sb-sys:with-pinned-objects (buf)
       (handler-case
           (loop while (< (jparser-pos p) lim)
-                do (let ((pos (jparser-pos p)))
+                do (let ((pos (fast-lines imp buf (jparser-pos p) lim lines)))
                      (declare (fixnum pos))
-                     (if (= (aref buf pos) 10)
-                         (setf (jparser-pos p) (1+ pos))
-                         (progn
-                           (incf line)
-                           (let ((end (fast-line imp buf pos)))
-                             (if end
-                                 (setf (jparser-pos p) (1+ end))
-                                 (progn (jp-skip-ws p)
-                                        (unless (= (jp-peek p) 10)
-                                          (or (scan-line imp p sc)
-                                              (import-line imp (jp-object p)))))))))))
+                     (setf (jparser-pos p) pos)
+                     (when (< pos lim)
+                       (incf (the fixnum (car lines)))
+                       (jp-skip-ws p)
+                       (unless (= (jp-peek p) 10)
+                         (or (scan-line imp p sc)
+                             (import-line imp (jp-object p)))))))
         (kernel-error (e)
-          (error (type-of e) :message (format nil "line ~D: ~A" line (kernel-error-message e))))))
-    line))
+          (error (type-of e) :message (format nil "line ~D: ~A" (car lines) (kernel-error-message e))))))
+    (car lines)))
 
 (defun load-ndjson (path)
   "Parse PATH, intern everything into the permanent tables, return the
