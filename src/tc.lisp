@@ -979,18 +979,22 @@ materialising its constructor arguments."
           (with-memo (lookup store)
             (labels ((go1 (e d)
                        (declare (fixnum d))
-                       (if (<= (expr-bvr e) d)
-                           e
-                           (or (lookup e d)
+                       (cond ((<= (expr-bvr e) d) e)
+                             ((bvar-p e)
+                              (let ((j (- (bvar-idx e) d)))
+                                (declare (fixnum j))
+                                (if (< j n)
+                                    (let ((v (entry-value (svref vec j))))
+                                      (if (or (= d 0) (not (has-loose-bvars-p v)))
+                                          v
+                                          (lift-loose v d)))
+                                    (mk-bvar (the fixnum (- (bvar-idx e) n))))))
+                             (t (walk e d))))
+                     (walk (e d)
+                       (declare (fixnum d) (inline go1))
+                       (or (lookup e d)
                                (store e d
                                       (etypecase e
-                                        (bvar (let ((j (- (bvar-idx e) d)))
-                                                (if (< j n)
-                                                    (let ((v (entry-value (svref vec j))))
-                                                      (if (or (= d 0) (not (has-loose-bvars-p v)))
-                                                          v
-                                                          (lift-loose v d)))
-                                                    (mk-bvar (the fixnum (- (bvar-idx e) n))))))
                                         (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
                                         (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
                                                      (binder-bname e) (binder-bi e)))
@@ -999,7 +1003,7 @@ materialising its constructor arguments."
                                         (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
                                                        (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
                                         (proj (mk-proj (proj-sname e) (proj-idx e)
-                                                       (go1 (proj-struct e) d)))))))))
+                                                       (go1 (proj-struct e) d))))))))
               (go1 e 0)))))))
 
 (defun run-head (e env stack cheap-rec cheap-proj &optional mode)
