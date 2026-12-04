@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Soundness smoke test: corrupt one declaration of a valid NDJSON prefix
-and require klean to reject exactly that declaration.
+and require the checker to reject exactly that declaration.
 
-usage: mutate.py KLEAN INPUT.ndjson WORKDIR [N]
+usage: mutate.py CHECKER INPUT.ndjson WORKDIR [N]
 """
 import json, random, subprocess, sys, os
 
-klean, src, work = sys.argv[1], sys.argv[2], sys.argv[3]
+checker, src, work = sys.argv[1], sys.argv[2], sys.argv[3]
 n = int(sys.argv[4]) if len(sys.argv) > 4 else 20
 random.seed(1)
 lines = open(src, encoding="utf-8").read().splitlines()
@@ -56,7 +56,7 @@ for t in range(n):
     out = list(lines); out[i] = json.dumps(o, ensure_ascii=False, separators=(",", ":"))
     path = os.path.join(work, "mut.ndjson")
     open(path, "w", encoding="utf-8").write("\n".join(out[: i + 1]) + "\n")
-    p = subprocess.run([klean, path], capture_output=True, text=True)
+    p = subprocess.run([checker, path], capture_output=True, text=True)
     errs = [l for l in p.stderr.splitlines() if l.startswith("error:")]
     ok = p.returncode == 1 and len(errs) == 1 and errs[0].startswith("error: " + who + ":")
     if not ok:

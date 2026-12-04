@@ -41,7 +41,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="published results.json")
     parser.add_argument("inputs", type=Path, help="Arena's _build/tests directory")
-    parser.add_argument("--checker", type=Path, default=Path("build/klean"))
+    parser.add_argument("--checker", type=Path, default=Path("build/clean"))
     args = parser.parse_args()
     checker = args.checker.resolve(strict=True)
     tests = json.loads(args.manifest.read_text())["tests"]

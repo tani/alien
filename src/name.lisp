@@ -1,4 +1,4 @@
-(in-package #:klean)
+(in-package #:clean)
 (declaim (optimize (speed 3)
                    (safety 0)
                    (debug 0)

@@ -1,16 +1,16 @@
-;;;; klean — a Lean 4 kernel checker for olean-export NDJSON.
+;;;; clean (CL-Lean) — a Lean 4 kernel checker for olean-export NDJSON.
 ;;;;
-;;;; Build the standalone executable (build/klean) with `make build`, which
+;;;; Build the standalone executable (build/clean) with `make build`, which
 ;;;; compiles the system in one SBCL process and then runs
 ;;;;   sbcl --dynamic-space-size 16GB --control-stack-size 64MB \
 ;;;;        --non-interactive --eval '(require :asdf)' \
-;;;;        --eval '(asdf:load-asd (truename "klean.asd"))' \
-;;;;        --eval '(asdf:make :klean)'
+;;;;        --eval '(asdf:load-asd (truename "clean.asd"))' \
+;;;;        --eval '(asdf:make :clean)'
 ;;;; in a fresh one.  The runtime options of the building SBCL are saved into
 ;;;; the executable.
-;;;; Then (asdf:test-system :klean) runs the golden-verdict fixtures.
+;;;; Then (asdf:test-system :clean) runs the golden-verdict fixtures.
 
-(defsystem "klean"
+(defsystem "clean"
   :description "Lean 4 kernel type checker for olean-export NDJSON"
   :version "0.1.0"
   :depends-on ("sb-sprof")
@@ -28,14 +28,14 @@
                (:file "profile")
                (:file "main"))
   :build-operation "program-op"
-  :build-pathname "../build/klean"
-  :entry-point "klean:toplevel"
-  :in-order-to ((test-op (test-op "klean/tests"))))
+  :build-pathname "../build/clean"
+  :entry-point "clean:toplevel"
+  :in-order-to ((test-op (test-op "clean/tests"))))
 
-(defsystem "klean/tests"
-  :description "Golden-verdict tests for the klean executable"
+(defsystem "clean/tests"
+  :description "Golden-verdict tests for the clean executable"
   :pathname "tests"
   :components ((:file "fixtures"))
   :perform (test-op (o c)
-             (unless (uiop:symbol-call '#:klean/tests '#:run-fixtures)
-               (error "klean fixture tests failed"))))
+             (unless (uiop:symbol-call '#:clean/tests '#:run-fixtures)
+               (error "clean fixture tests failed"))))

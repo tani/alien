@@ -1,7 +1,7 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SBCL ?= sbcl
 SBCL_RUNTIME := --dynamic-space-size 16GB --control-stack-size 64MB
-KLEAN := $(ROOT)/build/klean
+BIN := $(ROOT)/build/clean
 STD ?= $(ROOT)/reference/nano-lean/.local/std-v4.34.1.ndjson
 NANO_LEAN ?= $(ROOT)/reference/nano-lean/target/release/nl-fast
 OUT ?= $(ROOT)/out
@@ -10,44 +10,44 @@ OUT ?= $(ROOT)/out
 
 all: build
 
-# asdf:make dumps build/klean (program-op). The system is compiled in a
+# asdf:make dumps build/clean (program-op). The system is compiled in a
 # separate process first: compiling leaves garbage scattered over the heap,
 # which would otherwise be saved into the executable as zero pages.
-build: $(KLEAN)
+build: $(BIN)
 
-$(KLEAN): $(wildcard $(ROOT)/src/*.lisp) $(ROOT)/klean.asd
+$(BIN): $(wildcard $(ROOT)/src/*.lisp) $(ROOT)/clean.asd
 	@mkdir -p $(ROOT)/build
 	$(SBCL) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/klean.asd")' \
-	  --eval '(asdf:compile-system :klean)'
+	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
+	  --eval '(asdf:compile-system :clean)'
 	$(SBCL) $(SBCL_RUNTIME) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/klean.asd")' \
-	  --eval '(asdf:make :klean)'
-	@test -x $(KLEAN)
+	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
+	  --eval '(asdf:make :clean)'
+	@test -x $(BIN)
 
 test: fixtures mutate
 
 # Golden verdicts from nano-lean's test fixtures.
 fixtures: build
 	$(SBCL) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/klean.asd")' \
-	  --eval '(asdf:test-system :klean)'
+	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
+	  --eval '(asdf:test-system :clean)'
 
 # Soundness smoke test: corrupted declarations must be rejected.
 mutate: build
 	@mkdir -p $(OUT)
 	head -200000 $(STD) > $(OUT)/head200k.ndjson
-	python3 $(ROOT)/tests/mutate.py $(KLEAN) $(OUT)/head200k.ndjson $(OUT) 40
+	python3 $(ROOT)/tests/mutate.py $(BIN) $(OUT)/head200k.ndjson $(OUT) 40
 
 # Check the whole Std export.
 check-std: build
 	@mkdir -p $(OUT)
-	/usr/bin/time -v -o $(OUT)/klean-std.time.txt $(KLEAN) $(STD) 2>&1 | tee $(OUT)/klean-std.log
+	/usr/bin/time -v -o $(OUT)/clean-std.time.txt $(BIN) $(STD) 2>&1 | tee $(OUT)/clean-std.log
 
-# Statistical profile of klean with sb-sprof (cpu mode).
+# Statistical profile of clean with sb-sprof (cpu mode).
 profile-std: build
 	@mkdir -p $(OUT)
-	$(KLEAN) --profile $(OUT)/klean-std.sprof.txt $(STD) 2>&1 | tee $(OUT)/klean-std.sprof.log
+	$(BIN) --profile $(OUT)/clean-std.sprof.txt $(STD) 2>&1 | tee $(OUT)/clean-std.sprof.log
 
 # perf profile of nano-lean on the same input, single worker.
 perf-nano-lean:

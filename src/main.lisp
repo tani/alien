@@ -1,4 +1,4 @@
-(in-package #:klean)
+(in-package #:clean)
 (declaim (optimize (speed 3)
                    (safety 0)
                    (debug 0)
@@ -53,13 +53,13 @@
   (format *error-output* "~&error: ~A: ~A~%" (name-to-string (cinfo-name c)) msg))
 
 (defvar *slow-threshold* nil
-  "When set (KLEAN_SLOW, in milliseconds), report sequentially checked
+  "When set (CLEAN_SLOW, in milliseconds), report sequentially checked
 declarations that take longer than this many seconds.")
 (declaim (type (or null double-float) *slow-threshold*))
 
 (defun progress-stats ()
-  "Allocation and GC totals for the progress line, when KLEAN_STATS is set."
-  (when (uiop:getenv "KLEAN_STATS")
+  "Allocation and GC totals for the progress line, when CLEAN_STATS is set."
+  (when (uiop:getenv "CLEAN_STATS")
     (generic-arithmetic                 ; boxes the float for FORMAT
      (format nil "consed ~DM gc ~,2Fs heap ~DM"
             (floor (sb-ext:get-bytes-consed) 1048576)
@@ -234,7 +234,7 @@ declarations that take longer than this many seconds.")
       (if (= jobs 1)
           (let ((*log-checked-nodes* t)) (worker))
           (let ((threads (loop repeat (min jobs n)
-                               collect (sb-thread:make-thread #'worker :name "klean worker"))))
+                               collect (sb-thread:make-thread #'worker :name "clean worker"))))
             (mapc #'sb-thread:join-thread threads))))
     results))
 
@@ -351,7 +351,7 @@ declarations that take longer than this many seconds.")
 ;;; Transparent huge pages are only given to advised ranges by default.
 (defun advise-huge-pages (start length)
   (declare (sb-ext:word start length))
-  (unless (uiop:getenv "KLEAN_NO_THP")
+  (unless (uiop:getenv "CLEAN_NO_THP")
     (let* ((huge (ash 1 21))
            (a (logandc2 (+ start huge -1) (1- huge)))
            (b (logandc2 (+ start length) (1- huge))))
@@ -383,7 +383,7 @@ declarations that take longer than this many seconds.")
 
 (declaim (ftype (function () nil) usage)) ; exits
 (defun usage ()
-  (format *error-output* "usage: klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
+  (format *error-output* "usage: clean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson~%")
   (sb-ext:exit :code 2))
 
 (defun parse-count (s)
@@ -408,15 +408,15 @@ declarations that take longer than this many seconds.")
                      ((and (> (length a) 0) (char= (char a 0) #\-)) (usage))
                      (t (setf file a)))))
     (unless file (usage))
-    (when (uiop:getenv "KLEAN_PERFMAP") (write-perf-map))
-    (let ((s (uiop:getenv "KLEAN_SLOW")))
+    (when (uiop:getenv "CLEAN_PERFMAP") (write-perf-map))
+    (let ((s (uiop:getenv "CLEAN_SLOW")))
       (when (and s (> (length (the string s)) 0))
         (generic-arithmetic             ; boxes the threshold
          (setf *slow-threshold* (/ (float (the fixnum (parse-count s)) 1d0) 1000d0)))))
-    (let ((f (uiop:getenv "KLEAN_GCFILE")))
+    (let ((f (uiop:getenv "CLEAN_GCFILE")))
       (when (and f (> (length (the string f)) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
-    (unless (uiop:getenv "KLEAN_HEAP_EXEC") (heap-noexec))
+    (unless (uiop:getenv "CLEAN_HEAP_EXEC") (heap-noexec))
     (advise-huge-pages sb-vm:dynamic-space-start (sb-ext:dynamic-space-size))
     (let* ((*cli-import-arena* (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
            (bad

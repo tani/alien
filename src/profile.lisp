@@ -1,4 +1,4 @@
-(in-package #:klean)
+(in-package #:clean)
 (declaim (optimize (speed 3)
                    (safety 0)
                    (debug 0)
@@ -22,7 +22,7 @@
   (format *error-output* "~&profile written to ~A~%" out))
 
 ;;; A perf map (/tmp/perf-PID.map) of compiled code, so that `perf record`
-;;; and `perf annotate` can name Lisp functions.  Written when KLEAN_PERFMAP
+;;; and `perf annotate` can name Lisp functions.  Written when CLEAN_PERFMAP
 ;;; is set; code in the saved core does not move.
 
 (defun write-perf-map ()

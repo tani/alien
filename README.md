@@ -1,17 +1,17 @@
-# klean
+# clean
 
-Lean 4 のカーネル型検査を Common Lisp (SBCL) で実装したチェッカー。`lean4export` 形式の NDJSON を読み、全宣言を検査し直す。
+clean (CL-Lean) は、Lean 4 のカーネル型検査を Common Lisp (SBCL) で実装したチェッカー。`lean4export` 形式の NDJSON を読み、全宣言を検査し直す。
 
 ## ビルドとテスト
 
-ASDF でビルドする。`asdf:make` が `program-op` で実行ファイル `build/klean` を書き出す。
+ASDF でビルドする。`asdf:make` が `program-op` で実行ファイル `build/clean` を書き出す。
 
 ```sh
-sbcl --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "klean.asd"))' \
-     --eval '(asdf:compile-system :klean)'
+sbcl --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "clean.asd"))' \
+     --eval '(asdf:compile-system :clean)'
 sbcl --dynamic-space-size 16GB --control-stack-size 64MB --non-interactive \
-     --eval '(require :asdf)' --eval '(asdf:load-asd (truename "klean.asd"))' \
-     --eval '(asdf:make :klean)'
+     --eval '(require :asdf)' --eval '(asdf:load-asd (truename "clean.asd"))' \
+     --eval '(asdf:make :clean)'
 ```
 
 コンパイルは別プロセスで先に済ませる。同じプロセスでコンパイルすると、ヒープに散らばったごみの跡がゼロページとして実行ファイルに保存され、実行ファイルが 120 MB から 800 MB 以上に膨らむ。さらに、読み込みで確保するメモリがそのページに重なって遅くなる。
@@ -22,17 +22,17 @@ sbcl --dynamic-space-size 16GB --control-stack-size 64MB --non-interactive \
 
 | コマンド | 内容 |
 |---|---|
-| `(asdf:test-system :klean)` / `make fixtures` | nano-lean の判定付きフィクスチャ 34 件で、受理・拒否が参照チェッカーと一致するか確かめる |
+| `(asdf:test-system :clean)` / `make fixtures` | nano-lean の判定付きフィクスチャ 34 件で、受理・拒否が参照チェッカーと一致するか確かめる |
 | `make mutate` | Std の先頭から宣言を 1 つずつ壊し、ちょうどその宣言だけが拒否されるか確かめる |
 | `python3 tests/arena.py results.json /path/to/lean-kernel-arena/_build/tests` | 公開結果の SHA-256 と各入力を照合し、1 ワーカーで全件の判定と制限時間を検証する（Python 3.11 以降） |
-| `make check-std` | Std 全体を検査する (結果は `out/klean-std.log`) |
-| `make profile-std` | sb-sprof で CPU プロファイルを取る (結果は `out/klean-std.sprof.txt`) |
+| `make check-std` | Std 全体を検査する (結果は `out/clean-std.log`) |
+| `make profile-std` | sb-sprof で CPU プロファイルを取る (結果は `out/clean-std.sprof.txt`) |
 | `make perf-nano-lean` | 比較のため、nano-lean を perf で計測する |
 
 ## 使い方
 
 ```sh
-build/klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
+build/clean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
             [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson
 ```
 
@@ -64,7 +64,7 @@ build/klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
 ## そのほかのディレクトリ
 
 - `tests/`
-  - `fixtures.lisp`: ASDF のテストシステム `klean/tests`
+  - `fixtures.lisp`: ASDF のテストシステム `clean/tests`
   - `mutate.py`: 宣言を壊して拒否されるか確かめるテスト
 - `reference/`: git 管理外。nano-lean のソース、そのフィクスチャ、Std の NDJSON (`reference/nano-lean/.local/std-v4.34.1.ndjson`) を置く
 - `build/`、`out/`: 生成物 (git 管理外)
@@ -82,7 +82,7 @@ build/klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
 - GC とメモリの設定
   - 検査では約 10 GB を割り当て、ほぼすべてがすぐにごみになる。そのためナーサリーを 512 MB にしている。
   - ナーサリーを生き残ったもの (読み込んだ項、常駐表、キャッシュ) は世代 1 に入る。既定の閾値では GC の 2 回に 1 回が世代 1 を回収し、600〜800 MB をたどり直していた。世代 1 の閾値を 8 GB にして、GC の壁時計時間を 0.91 秒から 0.68 秒にした。
-  - SBCL はコードを置くためにヒープ全体を実行可能 (`rwx`) で確保する。aarch64 の Linux では、実行可能なページに初めて触れると命令キャッシュの同期も行うので、ページフォルトが約 4 倍高くつく (1 GB あたり 0.93 秒、実行不可なら 0.22 秒)。起動時にヒープの未使用部分を `mprotect` で読み書きのみにし、1 スレッドの全体を約 1.9 秒、sys 時間を 1.7 秒から 0.8 秒に減らした。検査中にコードは作られない。保存したコアのコードは pseudo-static で動かない。万一コードが作られる場合に備え、コードの割り当てがすべて通る `sb-c:allocate-code-object` を包み、先にヒープ全体の実行権限を戻す。`KLEAN_HEAP_EXEC=1` でこの処理を止められる。
+  - SBCL はコードを置くためにヒープ全体を実行可能 (`rwx`) で確保する。aarch64 の Linux では、実行可能なページに初めて触れると命令キャッシュの同期も行うので、ページフォルトが約 4 倍高くつく (1 GB あたり 0.93 秒、実行不可なら 0.22 秒)。起動時にヒープの未使用部分を `mprotect` で読み書きのみにし、1 スレッドの全体を約 1.9 秒、sys 時間を 1.7 秒から 0.8 秒に減らした。検査中にコードは作られない。保存したコアのコードは pseudo-static で動かない。万一コードが作られる場合に備え、コードの割り当てがすべて通る `sb-c:allocate-code-object` を包み、先にヒープ全体の実行権限を戻す。`CLEAN_HEAP_EXEC=1` でこの処理を止められる。
   - SBCL は世代 1 以上を回収するたびに空きページを OS に返す (`MADV_DONTNEED`)。返したページに再び触れるとページフォルトが起き、複数スレッドが同時にフォルトするとそれぞれが遅くなる。ランタイムの `small_generation_limit` を上げて、ページを返さないようにしている。
 - 読み込みの工夫
   - ファイルは 8 MB ずつ読む。
@@ -108,7 +108,7 @@ build/klean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
   - ノードの構造体は生成箇所でインライン展開する。
   - Std を 1 スレッドで検査したときの命令数は 13%、サイクル数は 9% 減った。
 - 診断用の環境変数
-  - `KLEAN_SLOW=MS`: 1 スレッドで検査するとき、MS ミリ秒を超えた宣言を `slow 秒数 名前` の形で表示する。
-  - `KLEAN_STATS=1`: 1 スレッドの進捗行に、累計の割り当て量、GC 時間、ヒープ使用量を加える。GC 時間は並列 GC の全スレッドの CPU 時間で、壁時計での GC 時間 (Std 全体で約 0.8 秒) より大きい。
-  - `KLEAN_GCFILE=PATH`: SBCL の GC ログ (`sb-ext:gc-logfile`) を PATH に書く。
-  - `KLEAN_PERFMAP=1`: 起動時に `/tmp/perf-PID.map` を書き、`perf record` / `perf report` が Lisp の関数名を表示できるようにする。保存されたコアのコードは動かないので、この対応は実行中ずっと有効である。
+  - `CLEAN_SLOW=MS`: 1 スレッドで検査するとき、MS ミリ秒を超えた宣言を `slow 秒数 名前` の形で表示する。
+  - `CLEAN_STATS=1`: 1 スレッドの進捗行に、累計の割り当て量、GC 時間、ヒープ使用量を加える。GC 時間は並列 GC の全スレッドの CPU 時間で、壁時計での GC 時間 (Std 全体で約 0.8 秒) より大きい。
+  - `CLEAN_GCFILE=PATH`: SBCL の GC ログ (`sb-ext:gc-logfile`) を PATH に書く。
+  - `CLEAN_PERFMAP=1`: 起動時に `/tmp/perf-PID.map` を書き、`perf record` / `perf report` が Lisp の関数名を表示できるようにする。保存されたコアのコードは動かないので、この対応は実行中ずっと有効である。

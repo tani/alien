@@ -1,18 +1,18 @@
-;;;; Golden-verdict tests: run build/klean on nano-lean's top-level fixtures and
+;;;; Golden-verdict tests: run build/clean on nano-lean's top-level fixtures and
 ;;;; compare the exit status with the "reference:" line of each .verdict file.
-;;;; Run with (asdf:test-system :klean) after (asdf:make :klean).
+;;;; Run with (asdf:test-system :clean) after (asdf:make :clean).
 
-(defpackage #:klean/tests
+(defpackage #:clean/tests
   (:use #:common-lisp)
   (:export #:run-fixtures))
 
-(in-package #:klean/tests)
+(in-package #:clean/tests)
 
 (defun fixture-dir ()
-  (asdf:system-relative-pathname "klean" "reference/nano-lean/tests/fixtures/"))
+  (asdf:system-relative-pathname "clean" "reference/nano-lean/tests/fixtures/"))
 
 (defun executable ()
-  (asdf:system-relative-pathname "klean" "build/klean"))
+  (asdf:system-relative-pathname "clean" "build/clean"))
 
 (defun expected-verdict (verdict-file)
   "The reference checker's verdict, from a line such as \"reference: rejected: ...\"."
@@ -33,12 +33,12 @@
 (defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
-    (error "~A not found; build it first with (asdf:make :klean)" (executable)))
+    (error "~A not found; build it first with (asdf:make :clean)" (executable)))
   (let ((pass 0) (fail 0))
     (dolist (verdict (append (directory (merge-pathnames "*.verdict" dir))
                              (unless supplied-dir-p
                                (directory (merge-pathnames "*.verdict"
-                                                           (asdf:system-relative-pathname "klean" "tests/fixtures/"))))))
+                                                           (asdf:system-relative-pathname "clean" "tests/fixtures/"))))))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))
         (when (probe-file input)
           (let ((expected (expected-verdict verdict)))

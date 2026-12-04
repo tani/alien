@@ -1,11 +1,11 @@
-;;;; klean — a Lean 4 kernel checker for olean-export NDJSON, in Common Lisp.
+;;;; clean (CL-Lean) — a Lean 4 kernel checker for olean-export NDJSON, in Common Lisp.
 
-(defpackage #:klean
+(defpackage #:clean
   (:use #:common-lisp)
   (:shadow #:sort #:pi)
   (:export #:main #:toplevel #:check-file #:load-ndjson #:*env*))
 
-(in-package #:klean)
+(in-package #:clean)
 
 ;;; Compilation policy.  COMPILE-FILE and LOAD bind the policy for each file,
 ;;; so a DECLAIM here would not reach the other files: each file starts with
