@@ -1,114 +1,85 @@
 # clean
 
-clean (CL-Lean) は、Lean 4 のカーネル型検査を Common Lisp (SBCL) で実装したチェッカー。`lean4export` 形式の NDJSON を読み、全宣言を検査し直す。
+clean (CL-Lean) is a Lean kernel checker written in Common Lisp. It checks
+declarations from `leanexport` NDJSON using hash-consed terms and a
+Krivine-style machine for weak head normalization.
 
-## ビルドとテスト
+It has checked the complete Lean 4.35.0 Init, Std, and Mathlib exports. In one
+single-core run, it checked Mathlib's 729,263 constants in 1 minute and 8 seconds,
+including SBCL startup. [Benchmark revision](https://github.com/tani/clean/commit/b172e1c).
 
-ASDF でビルドする。`asdf:make` が `program-op` で実行ファイル `build/clean` を書き出す。
+## Quick start
 
-```sh
-sbcl --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "clean.asd"))' \
-     --eval '(asdf:compile-system :clean)'
-sbcl --dynamic-space-size 16GB --control-stack-size 64MB --non-interactive \
-     --eval '(require :asdf)' --eval '(asdf:load-asd (truename "clean.asd"))' \
-     --eval '(asdf:make :clean)'
-```
-
-コンパイルは別プロセスで先に済ませる。同じプロセスでコンパイルすると、ヒープに散らばったごみの跡がゼロページとして実行ファイルに保存され、実行ファイルが 120 MB から 800 MB 以上に膨らむ。さらに、読み込みで確保するメモリがそのページに重なって遅くなる。
-
-ビルドした SBCL の実行時オプション (ヒープ 16 GB、制御スタック 64 MB) は実行ファイルに保存される。`make build` は上の 2 段階を実行する。別の SBCL でビルドするには `make build SBCL=$HOME/opt/sbcl-2.6.11/bin/sbcl` のように指定する。SBCL 2.6.11 (mark-region GC) では 2.6.4 より命令数が約 2% 少ない。
-
-制御スタックの大きさは起動時間に直結する (SBCL は起動時にスタック全体に触れる)。1 GB だと起動だけで約 1 秒かかる。Std の検査に必要なのは 8 MB 以下である。スタックが溢れた宣言は「resource exhausted」として拒否されるので、健全性は保たれる。
-
-| コマンド | 内容 |
-|---|---|
-| `(asdf:test-system :clean)` / `make fixtures` | nano-lean の判定付きフィクスチャ 34 件で、受理・拒否が参照チェッカーと一致するか確かめる |
-| `make mutate` | Std の先頭から宣言を 1 つずつ壊し、ちょうどその宣言だけが拒否されるか確かめる |
-| `python3 tests/arena.py results.json /path/to/lean-kernel-arena/_build/tests` | 公開結果の SHA-256 と各入力を照合し、1 ワーカーで全件の判定と制限時間を検証する（Python 3.11 以降） |
-| `make check-std` | Std 全体を検査する (結果は `out/clean-std.log`) |
-| `make profile-std` | sb-sprof で CPU プロファイルを取る (結果は `out/clean-std.sprof.txt`) |
-| `make perf-nano-lean` | 比較のため、nano-lean を perf で計測する |
-
-## 使い方
+Use SBCL (developed with 2.6.4) and the Lean 4.35.0 toolchain with `leanexport`
+(NDJSON format 3.1.0). Checking Mathlib takes about 10 GB of memory.
 
 ```sh
-build/clean [-j N] [--only NAME]... [--limit N] [--skip N] [--verbose] \
-            [--profile OUT] [--profile-mode cpu|alloc] FILE.ndjson
+elan run leanprover/lean4:v4.35.0 leanexport Init > Init.ndjson
+sbcl --dynamic-space-size 16GB --control-stack-size 64MB
 ```
 
-`-j N` (`--jobs N`) は検査に使うスレッド数で、既定は CPU 数と 8 の小さいほう。`--verbose` と `--profile` は 1 スレッドで検査する。
+```lisp
+(require :asdf)
+(asdf:load-asd (truename "clean.asd"))
+(asdf:load-system :clean)
+(lean:check "Init.ndjson")
+```
 
-終了コードの意味は次のとおり。
+`lean:check` returns `T` when it accepts every declaration and `NIL` when it
+rejects any, and prints the reasons, progress, and a summary to
+`*error-output*`. `lean` is a nickname of the `clean` package. Use
+`(describe 'lean:check)` for details. ASDF compiles the system on first load
+and reuses the compiled files afterwards.
 
-- 0: 全宣言を受理した
-- 1: 拒否した宣言がある
-- 2: 使い方の誤り
-- 3: 入力そのものが不正
+```sh
+make build
+build/clean Init.ndjson
+```
 
-## ソース構成 (`src/`、読み込み順)
+Exit codes `0`, `1`, `2`, and `3` indicate acceptance, rejection, a usage
+error, and a malformed export, respectively.
 
-| ファイル | 内容 |
-|---|---|
-| `package.lisp` | パッケージ、`kernel-error`、ハッシュ関数 |
-| `name.lisp` | 名前のインターン。組み込み名 (Nat、String、Eq、Quot など) |
-| `level.lisp` | 宇宙レベルの正規化と、完全な `≤` 判定 |
-| `expr.lisp` | 式のハッシュコンシング (常駐表と宣言ごとの一時表)、代入、抽象化 |
-| `env.lisp` | 定数情報 `cinfo` と環境の参照 |
-| `ndjson.lisp` | NDJSON の読み込み。正準形の行は専用の照合器 (`fast-line`) で、それ以外の名前・レベル・式の行は割り当てなしのスキャナで、宣言の行は汎用 JSON パーサで読む |
-| `tc.lisp` | 型推論、whnf、定義的等価性 (遅延 δ、η、構造体 η、証明無関係性、Nat と文字列リテラル) |
-| `inductive.lisp` | 帰納型の検査 (正値性、宇宙、除去先レベル)、recursor の再生成と照合、入れ子帰納型 |
-| `check.lisp` | 宣言ごとの検査と商型 |
-| `profile.lisp` | sb-sprof による計測 |
-| `main.lisp` | コマンドラインの処理 |
+## Single-thread benchmarks
 
-## そのほかのディレクトリ
+At the benchmark revision, both checkers verified the same Lean 4.35.0 NDJSON files on one ARM64 core.
+Times are medians of three fresh processes and include startup, NDJSON parsing,
+and kernel verification. clean ran as `build/clean -j 1`.
+The official kernel ran via [`leanchecker --from-export`](https://github.com/leanprover/lean4/blob/v4.35.0/src/LeanChecker.lean).
 
-- `tests/`
-  - `fixtures.lisp`: ASDF のテストシステム `clean/tests`
-  - `mutate.py`: 宣言を壊して拒否されるか確かめるテスト
-- `reference/`: git 管理外。nano-lean のソース、そのフィクスチャ、Std の NDJSON (`reference/nano-lean/.local/std-v4.34.1.ndjson`) を置く
-- `build/`、`out/`: 生成物 (git 管理外)
+```mermaid
+---
+config:
+  xyChart:
+    height: 400
+    showDataLabel: true
+    showDataLabelOutsideBar: true
+---
+xychart-beta horizontal
+    x-axis ["Init / Lean kernel", "Init / clean", "Std / Lean kernel", "Std / clean", "Mathlib / Lean kernel", "Mathlib / clean"]
+    y-axis "Elapsed time (s)" 0 --> 1700
+    bar [33.30, 3.32, 55.38, 5.43, 1485.47, 67.81]
+```
 
-## 現状
+| Export | Lean kernel CPU time | clean CPU time |
+| --- | ---: | ---: |
+| Init | 33.28 s | 3.32 s |
+| Std | 55.34 s | 5.42 s |
+| Mathlib | 1463.12 s | 67.75 s |
 
-- Std v4.34.1: 100,829 定数を検査し、拒否は 0 件。SBCL 2.6.11 でビルドした場合、8 スレッドで読み込み約 0.95 秒、検査約 2.5 秒、全体約 3.7 秒。1 スレッドでは検査 7.5〜8.1 秒、全体 8.6〜9.3 秒、最大メモリ約 2.0 GB。全体の内訳は、起動約 0.11 秒、読み込み、検査、終了約 0.13 秒 (カーネルがページを解放する時間)。
-- 比較: nano-lean は 1 スレッドで 6.7 秒 (うち読み込み 0.34〜0.39 秒)。
-- Mathlib (v4.35.0 の export): 729,263 定数を 1 スレッドで検査し、拒否は 0 件。Cortex-X925 で負荷の軽いとき、読み込み約 7.5 秒、検査約 58〜59 秒、最大メモリ約 10 GB。同じ条件で nano-lean は読み込み約 9〜12 秒、検査約 53 秒、最大メモリ約 5.2 GB。
-- 並列検査
-  - 帰納型と商型は環境を広げるので、主スレッドで順に検査する。それ以外の宣言は環境に加えるだけにして、後でワーカースレッドがまとめて検査する。
-  - ワーカーには、ファイル上で自分より前にある宣言だけが見える (`*visible-limit*`)。そのため、検査順を変えても結果は 1 スレッドのときと同じになる。
-  - ハッシュコンシングの表、キャッシュ、レベルの表はワーカーごとに持つ。読み込んだ式、名前、環境は共有し、読むだけにする。
-  - エラーはファイルの順に報告する。
-- GC とメモリの設定
-  - 検査では約 10 GB を割り当て、ほぼすべてがすぐにごみになる。そのためナーサリーを 512 MB にしている。
-  - ナーサリーを生き残ったもの (読み込んだ項、常駐表、キャッシュ) は世代 1 に入る。既定の閾値では GC の 2 回に 1 回が世代 1 を回収し、600〜800 MB をたどり直していた。世代 1 の閾値を 8 GB にして、GC の壁時計時間を 0.91 秒から 0.68 秒にした。
-  - SBCL はコードを置くためにヒープ全体を実行可能 (`rwx`) で確保する。aarch64 の Linux では、実行可能なページに初めて触れると命令キャッシュの同期も行うので、ページフォルトが約 4 倍高くつく (1 GB あたり 0.93 秒、実行不可なら 0.22 秒)。起動時にヒープの未使用部分を `mprotect` で読み書きのみにし、1 スレッドの全体を約 1.9 秒、sys 時間を 1.7 秒から 0.8 秒に減らした。検査中にコードは作られない。保存したコアのコードは pseudo-static で動かない。万一コードが作られる場合に備え、コードの割り当てがすべて通る `sb-c:allocate-code-object` を包み、先にヒープ全体の実行権限を戻す。`CLEAN_HEAP_EXEC=1` でこの処理を止められる。
-  - SBCL は世代 1 以上を回収するたびに空きページを OS に返す (`MADV_DONTNEED`)。返したページに再び触れるとページフォルトが起き、複数スレッドが同時にフォルトするとそれぞれが遅くなる。ランタイムの `small_generation_limit` を上げて、ページを返さないようにしている。
-- 読み込みの工夫
-  - ファイルは 8 MB ずつ読む。
-  - 正準形の行は 1 回の走査で照合する。
-  - 複合ノード (適用、束縛子、let、射影) は export の id で既に共有されているので、索引に登録せずに作る。
-  - 式の表は各ノードの info 語 (ハッシュ、束縛変数の範囲、フラグ) をノードの隣に持つ。そのため子ノードに触れずに親を作れる。
-  - 透過的ヒュージページは使わない。メモリが断片化した環境では直接コンパクションで止まり、読み込みが 1.2 秒から 4.5 秒に延びたため。
-- 簡約と再利用
-  - whnf-core と定義の展開は、項・環境・引数スタックを持つ機械で頭部だけを簡約する。β と ζ は引数を閉包として環境に積み、本体全体には代入しない。止まった時点で残りの項だけを具体化する。結果は代入による簡約と同じ項になる (Std 全件で照合済み)。
-  - ι 簡約は主前提だけを具体化する。パラメータ、動機、小前提は閉包のままスタックに残し、構築子のフィールドも閉包のまま積む。主前提の whnf (`whnf-lazy`) と射影の構造体の whnf は、構築子の適用で止まった状態 (`susp`) を返し、使うフィールドだけを具体化する。
-  - 遅延 δ 簡約は、展開結果が定義の適用で止まると、具体化せずに `susp` のまま次の展開に渡す。展開の 7 割は直前の展開結果をすぐまた展開するもので、その中間項を作らずに済む。引数の比較や Nat の演算が必要になったときだけ具体化する。
-  - 束縛子を開くときの自由変数は、深さ・型・値で決まる正準な変数 (`mk-local`) にする。同じ束縛子を開き直すと同じ変数になるので、その下で作る項はハッシュコンシングで共有され、宣言をまたいでキャッシュにも載る。同時に見えている変数どうしは深さが異なる。帰納型の検査で使う変数は従来どおり一意な一時ノードで、それを含む結果は宣言をまたいで保持しない。
-  - 型推論、whnf、定義等価の結果は、キーと結果がともに常駐表のノードなら、宣言をまたいで保持する。一時表の結果は常駐表へ写してから保持する。検査モードの型推論は宇宙パラメータの宣言を確かめるので、レベルパラメータを含まない項に限る。
-  - 定義の値と適用の引数は、期待される型に対して検査する (`check-has-type`)。λ は期待される Π と束縛子ごとに定義域を比べ、本体を期待される型の本体に対して検査する。推論した Π 型を作って比べる場合と判定は同じだが、推論した型を抽象化して再び代入する手間が省ける。Std を 1 スレッドで検査したときの命令数は 3.7%、サイクル数は約 5% 減った。
-  - ハッシュコンシングは、子がすべて常駐ノードなら常駐表を先に引く。一時表に先にできた同じ項が常駐側を隠して、`eq` のキャッシュが外れるのを防ぐ。見つからなければ、探索が止まった空きスロットにそのまま入れる。
-  - 代入の走査は、128 ノードを訪れてからメモを使い始める。小さな走査ではメモの読み書きのほうが高くつく。
-- 起動には約 0.12 秒かかる。大半はヒープの GC 管理領域に触れる時間で、ヒープ 64 GB では 0.23 秒だった。
-- プロファイル: 検査時間の大半は、代入 (`instantiate-rev`、`instantiate-lparams`) と、それに伴うハッシュコンシング (`mk-app`) に使われている。`mk-app` と `stab-get` の時間は、主に表を引くときのキャッシュミスである (perf で命令ごとに見ると、`mk-app` のサイクルの約 6 割が一時表と常駐表のスロットの読み込みで止まっている)。表を詰め直したり、ハッシュ値とノードを隣り合わせに置いたりしても速くならなかった。
-- 最適化宣言
-  - 各ファイルの先頭で `(speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)` を宣言する。`compile-file` と `load` は最適化方針をファイルごとに束縛し直すので、`package.lisp` の `declaim` だけでは他のファイルに効かない。入力は `kfail` で明示的に検査している。暗黙の型検査と範囲検査を省くと、命令数は 8.5%、サイクル数は 4% 減った。
-  - ハッシュコンシングの表とキャッシュを指すスペシャル変数は `sb-ext:always-bound` と型を宣言し、読むたびの未束縛検査と型検査を省く。
-  - 表の探索と、式をたどる内側の関数は `(safety 0)` でコンパイルする。
-  - ノードの構造体は生成箇所でインライン展開する。
-  - Std を 1 スレッドで検査したときの命令数は 13%、サイクル数は 9% 減った。
-- 診断用の環境変数
-  - `CLEAN_SLOW=MS`: 1 スレッドで検査するとき、MS ミリ秒を超えた宣言を `slow 秒数 名前` の形で表示する。
-  - `CLEAN_STATS=1`: 1 スレッドの進捗行に、累計の割り当て量、GC 時間、ヒープ使用量を加える。GC 時間は並列 GC の全スレッドの CPU 時間で、壁時計での GC 時間 (Std 全体で約 0.8 秒) より大きい。
-  - `CLEAN_GCFILE=PATH`: SBCL の GC ログ (`sb-ext:gc-logfile`) を PATH に書く。
-  - `CLEAN_PERFMAP=1`: 起動時に `/tmp/perf-PID.map` を書き、`perf record` / `perf report` が Lisp の関数名を表示できるようにする。保存されたコアのコードは動かないので、この対応は実行中ずっと有効である。
+## Development
+
+```sh
+make fixtures
+make mutate
+```
+
+`make fixtures` compares verdicts with golden fixtures, including those of
+[nano-lean](https://github.com/sdiehl/nano-lean) when it is cloned into
+`reference/nano-lean`. `make mutate` corrupts Std declarations one at a time
+and expects each to be rejected; set `STD` to a Std export.
+
+`lean:check` and `build/clean` check declarations on up to 8 threads by
+default. Use `:jobs 1` or `-j 1` for performance measurements.
+
+`tests/arena.py` replays the published results of the
+[Lean Kernel Arena](https://arena.lean-lang.org/) against local exports.
