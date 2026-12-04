@@ -69,7 +69,7 @@ declarations that take longer than this many seconds.")
       (let* ((t0 (now)) (msg (check-decl-result c)) (dt (- (now) t0)))
         (when (> dt (the double-float *slow-threshold*))
           (generic-arithmetic
-           (format *error-output* "~&slow ~,3F ~A~%" dt (name-to-string (cinfo-name c)))))
+           (format *error-output* "~&slow ~,6F ~A~%" dt (name-to-string (cinfo-name c)))))
         msg)
       (check-decl-result c)))
 

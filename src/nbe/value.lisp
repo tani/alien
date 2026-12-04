@@ -282,7 +282,14 @@ lists of them) and T."
   (vec #() :type simple-vector)
   (mask 0 :type fixnum)                 ; entries - 1
   (stride 0 :type fixnum)
-  (count 0 :type fixnum))
+  (count 0 :type fixnum)
+  (hint -1 :type fixnum))               ; index in **SIZE-HINTS**, or -1
+
+;;; The size each session table last grew to, so the next session starts
+;;; there instead of regrowing.  On the heap: the tables themselves go with
+;;; their worker arena.
+(defglobal **size-hints** (make-array 32 :element-type 'fixnum :initial-element 0))
+(declaim (type (simple-array fixnum (32)) **size-hints**))
 
 (defun make-mtab (stride &optional (entries 1024))
   (%make-mtab (make-array (* stride entries) :initial-element 0) (1- entries) stride))
@@ -294,6 +301,7 @@ lists of them) and T."
          (n (* (if (< (mtab-mask tab) (ash 1 21)) 8 2) (1+ (mtab-mask tab)))) (mask (1- n))
          (new (make-array (* stride n) :initial-element 0)))
     (declare (simple-vector old new) (fixnum stride n mask))
+    (when (>= (mtab-hint tab) 0) (setf (aref **size-hints** (mtab-hint tab)) n))
     (loop for b of-type fixnum from 0 below (length old) by stride
           for h = (svref old b)
           unless (eql h 0) do (let ((i (logand (the fixnum h) mask)))
@@ -445,24 +453,34 @@ Each key is a variable or (VARIABLE TEST); the default test is EQ."
 (defglobal **table-scale** 1 fixnum)
 (defun scaled (n) (declare (fixnum n)) (* n **table-scale**))
 
+(defmacro sized (hint make n)
+  "A fresh table from MAKE with at least N entries, as large as the table
+with the same HINT grew to in the last session."
+  (let ((tab (gensym)))
+    `(let ((,tab (,make (max ,n (aref **size-hints** ,hint)))))
+       (setf (mtab-hint ,tab) ,hint)
+       ,tab)))
+
 (defun nbe-reset ()
   "Fresh tables: before the first declaration, in a new worker arena, and
 after a rejection."
-  (setf **sorts** (make-sorts 256) **consts** (make-consts (scaled 16384)) **nats** (make-nats 256)
-        **strs** (make-strs 64) **projs** (make-projs (scaled 4096)) **lams** (make-lams (scaled 16384))
-        **apps** (make-vtab (scaled 65536)) **frames** (make-vtab (scaled 4096)) **subs** (make-subs 1024)
-        **lazies** (make-lazies (scaled 4096))
-        **eval-closed** (make-eval-closed (scaled 65536)) **eval-open** (make-eval-open)
-        **infer-closed** (make-infer-closed (scaled 16384)) **infer-open** (make-infer-open (scaled 16384))
-        **verdicts** (make-verdicts (scaled 16384)) **fails** (make-fails 1024)
-        **conv-locals** (make-conv-locals 1024) **arg-masks** (make-arg-masks 1024)
-        **rec-rules** (make-rec-rules 1024) **included** (make-included 64)
-        **rec-inducts** (make-rec-inducts 1024)
+  (setf **sorts** (sized 10 make-sorts 256) **consts** (sized 0 make-consts (scaled 16384))
+        **nats** (sized 17 make-nats 256) **strs** (sized 18 make-strs 64)
+        **projs** (sized 1 make-projs (scaled 4096)) **lams** (sized 2 make-lams (scaled 16384))
+        **apps** (sized 3 make-vtab (scaled 65536)) **frames** (sized 4 make-vtab (scaled 4096))
+        **subs** (sized 11 make-subs 1024) **lazies** (sized 5 make-lazies (scaled 4096))
+        **eval-closed** (sized 6 make-eval-closed (scaled 65536)) **eval-open** (make-eval-open)
+        **infer-closed** (sized 7 make-infer-closed (scaled 16384))
+        **infer-open** (sized 8 make-infer-open (scaled 16384))
+        **verdicts** (sized 9 make-verdicts (scaled 16384)) **fails** (make-fails 1024)
+        **conv-locals** (sized 12 make-conv-locals 1024) **arg-masks** (sized 13 make-arg-masks 1024)
+        **rec-rules** (sized 14 make-rec-rules 1024) **included** (make-included 64)
+        **rec-inducts** (sized 15 make-rec-inducts 1024)
         **env-cache** (make-env-cache) **inst-cache** (make-inst-cache)
         **prune-cache** (make-prune-cache)
         **eval-proj** (make-array (* 4 (ash 1 +proj-bits+)) :initial-element nil)
         **infer-proj** (make-array (* 5 (ash 1 +proj-bits+)) :initial-element nil)
-        **level-subst** (make-level-substs 1024)
+        **level-subst** (sized 16 make-level-substs 1024)
         **dummy** (dummy-value)
         **scoped** 0 **depth** 0 **steps** most-positive-fixnum **probing** nil
         **ready** t)

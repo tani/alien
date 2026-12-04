@@ -256,24 +256,64 @@ the shared input table rarely holds one and probing it only misses."
   `(locally (declare (optimize (speed 3) (safety 0)))
      (,make (pack-info ,hash ,bvr ,flags ,bi))))
 
+;;; Supports.  When **IMPORT-SUPPORTS** is set (by clean-nbe, whose
+;;; inductive checker then keeps its types in tables), the importer stores
+;;; in CHECKED-TYPE the mask of the loose bound variables of each term whose
+;;; range is at most +SUPPORT-BITS+ (bit I for variable I), when its
+;;; children's masks are known.  Other terms are left for clean-nbe to
+;;; compute when it first needs them.
+
+(sb-ext:defglobal **import-supports** nil)
+(defconstant +support-bits+ 60)
+
+(defmacro child-support (child info &optional (shift 0))
+  "The mask of CHILD shifted right by SHIFT (under a binder), or NIL."
+  `(if (= 0 (info-bvr ,info))
+       0
+       (let ((s (expr-checked-type ,child)))
+         (and (typep s 'fixnum) (ash (the (and fixnum unsigned-byte) s) ,(- shift))))))
+
+(defmacro with-support ((node bvr) &rest children)
+  "NODE, with its support stored when each child's mask (CHILD INFO [SHIFT])
+is known."
+  (let ((e (gensym)) (b (gensym)) (ms (loop repeat (length children) collect (gensym))))
+    `(let ((,e ,node))
+       (when **import-supports**
+         (let ((,b ,bvr))
+           (when (<= 1 ,b +support-bits+)
+             (let ,(loop for m in ms for c in children collect `(,m (child-support ,@c)))
+               (when (and ,@ms)
+                 (setf (expr-checked-type ,e)
+                       (logior ,@(loop for m in ms collect `(the (and fixnum unsigned-byte) ,m)))))))))
+       ,e)))
+
 (declaim (inline raw-app raw-lam raw-pi))
 (defun raw-app (f fi a ai)
   (declare (type expr f a) (type (unsigned-byte 62) fi ai) (inline %mk-app))
-  (raw-node (lambda (info) (%mk-app info f a))
-            (app-hash (info-hash fi) (info-hash ai)) (max (info-bvr fi) (info-bvr ai))
-            (logior (info-flags fi) (info-flags ai))))
+  (let ((bvr (max (info-bvr fi) (info-bvr ai))))
+    (with-support ((raw-node (lambda (info) (%mk-app info f a))
+                             (app-hash (info-hash fi) (info-hash ai)) bvr
+                             (logior (info-flags fi) (info-flags ai)))
+                   bvr)
+      (f fi) (a ai))))
 
 (defun raw-lam (dom di body bi* bname bi)
   (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-lam))
-  (raw-node (lambda (info) (%mk-lam info dom body bname))
-            (lam-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
-            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
+  (let ((bvr (binder-bvr (info-bvr di) (info-bvr bi*))))
+    (with-support ((raw-node (lambda (info) (%mk-lam info dom body bname))
+                             (lam-hash (info-hash di) (info-hash bi*)) bvr
+                             (logior (info-flags di) (info-flags bi*)) (bi-code bi))
+                   bvr)
+      (dom di) (body bi* 1))))
 
 (defun raw-pi (dom di body bi* bname bi)
   (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-pi))
-  (raw-node (lambda (info) (%mk-pi info dom body bname))
-            (pi-hash (info-hash di) (info-hash bi*)) (binder-bvr (info-bvr di) (info-bvr bi*))
-            (logior (info-flags di) (info-flags bi*)) (bi-code bi)))
+  (let ((bvr (binder-bvr (info-bvr di) (info-bvr bi*))))
+    (with-support ((raw-node (lambda (info) (%mk-pi info dom body bname))
+                             (pi-hash (info-hash di) (info-hash bi*)) bvr
+                             (logior (info-flags di) (info-flags bi*)) (bi-code bi))
+                   bvr)
+      (dom di) (body bi* 1))))
 
 (defun mk-bvar (i)
   (declare (fixnum i))
@@ -281,7 +321,10 @@ the shared input table rarely holds one and probing it only misses."
   (let ((i i))
     (declare (type (integer 0 (#.(1- +bvr-limit+))) i))
    (hashcons (mix 3 i) bvar (x) (= (bvar-idx x) i)
-            (%mk-bvar (pack-info x (1+ i) fl) i))))
+            (let ((v (%mk-bvar (pack-info x (1+ i) fl) i)))
+              (when (and **import-supports** (< i +support-bits+))
+                (setf (expr-checked-type v) (ash 1 i)))
+              v))))
 
 (defun levels-hash (ls)
   (let ((h 29))

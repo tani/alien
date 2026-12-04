@@ -68,6 +68,7 @@ own domain needs no check, since the type is well formed."
         clean::*session-hook* #'nbe-reset
         clean::*force-shared-input* t
         clean::*shared-input-p* t
+        clean::**import-supports** t
         clean::*worker-arena-bytes* (let ((s (uiop:getenv "CLEAN_NBE_ARENA_MB")))
                                       (ash (if (and s (plusp (length s))) (parse-integer s) 4096) 20))
         **table-scale** (let ((s (uiop:getenv "CLEAN_NBE_SCALE")))
