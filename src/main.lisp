@@ -215,7 +215,7 @@ declarations that take longer than this many seconds.")
              (worker ()
                ;; With a single worker the scratch budget is shared by all work.
                ;; Rewind less often so adjacent declarations can reuse results.
-               (let* ((*worker-arena-limit* (if (= jobs 1) (ash 1 30) (ash 1 27)))
+               (let* ((*worker-arena-limit* (if (= jobs 1) (ash 1 28) (ash 1 27)))
                       (arena (and (> n 8192) (sb-vm:new-arena (+ *worker-arena-limit* (ash 1 25)) (ash 1 26) 256 :hidable t))))
                  (when (typep arena 'sb-vm:arena)
                    (advise-huge-pages (slot-value arena 'sb-vm::first-block)
