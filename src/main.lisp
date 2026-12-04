@@ -217,6 +217,9 @@ declarations that take longer than this many seconds.")
                ;; Rewind less often so adjacent declarations can reuse results.
                (let* ((*worker-arena-limit* (if (= jobs 1) (ash 1 30) (ash 1 27)))
                       (arena (and (> n 8192) (sb-vm:new-arena (+ *worker-arena-limit* (ash 1 25)) (ash 1 26) 256 :hidable t))))
+                 (when (typep arena 'sb-vm:arena)
+                   (advise-huge-pages (slot-value arena 'sb-vm::first-block)
+                                      (slot-value arena 'sb-vm::original-size)))
                  (if (typep arena 'sb-vm:arena)
                      (unwind-protect
                           (loop for result = (sb-vm:with-arena (arena) (batch arena))
@@ -336,6 +339,22 @@ declarations that take longer than this many seconds.")
                                                sb-alien:unsigned-long sb-alien:int))
    start (the sb-ext:word (- end start)) prot))
 
+;;; The heap and the worker arenas are touched at random over many gigabytes;
+;;; with 4 KiB pages about a tenth of the cycles go to page walks and faults.
+;;; Transparent huge pages are only given to advised ranges by default.
+(defun advise-huge-pages (start length)
+  (declare (sb-ext:word start length))
+  (unless (uiop:getenv "KLEAN_NO_THP")
+    (let* ((huge (ash 1 21))
+           (a (logandc2 (+ start huge -1) (1- huge)))
+           (b (logandc2 (+ start length) (1- huge))))
+      (declare (sb-ext:word a b))
+      (when (< a b)
+        (sb-alien:alien-funcall
+         (sb-alien:extern-alien "madvise" (function sb-alien:int sb-alien:unsigned-long
+                                                    sb-alien:unsigned-long sb-alien:int))
+         a (- b a) 14)))))                ; MADV_HUGEPAGE
+
 (defun heap-noexec ()
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note)) ; *HEAP-NOEXEC* boxes the addresses
   (let* ((pb sb-vm:gencgc-page-bytes)
@@ -391,6 +410,7 @@ declarations that take longer than this many seconds.")
       (when (and f (> (length (the string f)) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
     (unless (uiop:getenv "KLEAN_HEAP_EXEC") (heap-noexec))
+    (advise-huge-pages sb-vm:dynamic-space-start (sb-ext:dynamic-space-size))
     (let* ((*cli-import-arena* (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
            (bad
             (if profile
