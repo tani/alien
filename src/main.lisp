@@ -257,7 +257,12 @@ declarations that take longer than this many seconds.")
          (*previous-decl* nil)
          (*rec-rhs-cache* (make-stab))
          (t0 (now))
-         (decls (load-check-input path))
+         (decls (prog1 (load-check-input path)
+                  ;; The index was built in the import arena (small pages);
+                  ;; checking probes it at random, so move it to the heap.
+                  (let ((tab *perm-tab*))
+                    (setf (htab-vec tab) (copy-seq (htab-vec tab))
+                          (htab-hashes tab) (copy-seq (htab-hashes tab))))))
          (t1 (now))
          (ok 0) (bad 0) (constants 0)
          (only-names (when only
