@@ -3,9 +3,9 @@
 clean is a Lean 4 kernel checker written in Common Lisp. It checks declarations
 from `leanexport` NDJSON using normalization by evaluation.
 
-It has checked the complete Lean 4.35.0 Init, Std, and Mathlib exports. In one
-single-core run, it checked all 712,205 Mathlib declarations without failures
-in about 2 minutes, including NDJSON import.
+It has checked the complete Lean 4.35.0 Init, Std, and Mathlib exports,
+including all 712,205 Mathlib declaration groups (729,263 constants) without
+failures.
 
 ## Quick start
 
@@ -41,8 +41,8 @@ respectively.
 ## Checking Mathlib
 
 From the `clean` checkout, download the matching Mathlib release and its
-compiled modules, then export and check it. Checking Mathlib requires about
-23 GiB of memory.
+compiled modules, then export and check it. In the run below, `clean` peaked
+at about 22 GiB of resident memory.
 
 ```sh
 git clone --depth 1 --branch v4.35.0 https://github.com/leanprover-community/mathlib4.git
@@ -53,11 +53,12 @@ build/clean Mathlib.ndjson
 
 ## Single-core benchmark
 
-Both checkers verified the same complete Lean 4.35.0 Mathlib NDJSON export on
-one ARM64 core. Counts are retired user-space CPU instructions, including
-startup, NDJSON import, and kernel verification. [nano-lean](https://github.com/sdiehl/nano-lean)
-used one worker with its cache disabled.
-[Benchmark revision](https://github.com/tani/clean/commit/ec3a532129e157a6326b9c8c48ee104836a55071).
+Both checkers verified the same complete Lean 4.35.0 Mathlib NDJSON export,
+each in one run pinned to the same ARM64 core. Wall time and retired user-space
+instructions include startup, NDJSON import, and kernel verification.
+[nano-lean](https://github.com/sdiehl/nano-lean) used one worker with its cache
+disabled (`--no-cache -j 1`).
+[Benchmark revision](https://github.com/tani/clean/commit/5720fa3a574cbb4ace2daba92ffb8d2a03d05bb6).
 
 ```mermaid
 ---
@@ -70,8 +71,16 @@ config:
 xychart-beta horizontal
     x-axis ["clean", "nano-lean"]
     y-axis "Mathlib instructions (billions; lower is better)" 0 --> 500
-    bar [348.454, 382.930]
+    bar [343.361, 382.983]
 ```
+
+| Checker | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| clean | 82.46 s | 21.7 GiB |
+| nano-lean | 57.05 s | 5.0 GiB |
+
+`clean` retired fewer instructions, but nano-lean finished sooner and used
+less memory.
 
 ## Development
 
