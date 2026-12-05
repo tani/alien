@@ -58,7 +58,7 @@ build/alien Mathlib.ndjson
 Both checkers verified the same [Lean Kernel Arena Mathlib export][arena-mathlib]
 in one run each on the same ARM64 Linux core. Wall time and retired user-space
 instructions include startup, NDJSON import, and kernel verification.
-[nano-lean v0.4.5][nano-release] was built with the Arena's [PGO script][nano-pgo]
+[nano-lean v0.4.6][nano-release] was built with the Arena's [PGO script][nano-pgo]
 and ran with `--no-cache --import-threads 1 -j 1`. Alien reuses checks in
 equivalent environments and learns which dependent function applications
 to reuse from its memo or process without allocating intermediate types.
@@ -66,8 +66,8 @@ Both checkers ran under a 16,000,000,000-byte memory limit with no swap.
 These are local measurements, not results from the Arena's x86-64 runner.
 
 [arena-mathlib]: https://github.com/leanprover/lean-kernel-arena/blob/215fcdc44eb1cbb871a580e2221575608044eb18/tests/mathlib.yaml
-[nano-release]: https://github.com/sdiehl/nano-lean/releases/tag/v0.4.5
-[nano-pgo]: https://github.com/sdiehl/nano-lean/blob/50f0a0a8e1027ccd2447b54ffb0f82435f8c5ed6/scripts/pgo.sh
+[nano-release]: https://github.com/sdiehl/nano-lean/releases/tag/v0.4.6
+[nano-pgo]: https://github.com/sdiehl/nano-lean/blob/c0b4239d0ab38f9e2bbaad3ef1cd75a782c98c03/scripts/pgo.sh
 
 ```mermaid
 ---
@@ -80,15 +80,15 @@ config:
 xychart-beta horizontal
     x-axis ["Alien", "nano-lean"]
     y-axis "Mathlib instructions (billions; lower is better)" 0 --> 500
-    bar [341.481, 344.250]
+    bar [337.623, 338.512]
 ```
 
 | Checker | Wall time | Peak RSS |
 | --- | ---: | ---: |
-| Alien | 95.93 s | 13.09 GiB |
-| nano-lean | 70.39 s | 5.01 GiB |
+| Alien | 94.52 s | 13.01 GiB |
+| nano-lean | 65.04 s | 5.02 GiB |
 
-Alien retired 0.80% fewer instructions than nano-lean. Nano-lean finished sooner.
+Alien retired 0.26% fewer instructions than nano-lean in this run. Nano-lean finished sooner.
 
 ## Development
 

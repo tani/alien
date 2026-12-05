@@ -4,7 +4,8 @@
   (:export #:*anonymous* #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat* #:*n-eq* #:*n-eq-refl*
     #:*n-list-cons* #:*n-list-nil* #:*n-nat* #:*n-nat-succ* #:*n-nat-zero* #:*n-quot* #:*n-quot-ind*
     #:*n-quot-lift* #:*n-quot-mk* #:*n-string* #:*n-string-oflist* #:*name-count* #:*name-counter* #:*name-table*
-    #:init-builtin-names #:mk-name #:name #:name-append-index #:name-decl #:name-hash #:name-id #:name-nat-op
+    #:init-builtin-names #:mk-name #:mk-name-with-hash #:part-hash #:name #:name-append-index #:name-decl
+    #:name-hash #:name-id #:name-nat-op
     #:name-prefix #:name-replace-prefix #:name-table-reserve #:name-to-string))
 
 (in-package #:alien/src/shared/name)
@@ -125,7 +126,12 @@
   (declare (type name prefix))
   (when (and (stringp part) (not (typep part 'part-string)))
     (setf part (to-part-string part)))
-  (let* ((hash (mix (name-hash prefix) (part-hash part)))
+  (mk-name-with-hash prefix part (part-hash part)))
+
+(defun mk-name-with-hash (prefix part raw-hash)
+  "Intern canonical PREFIX.PART using its precomputed component RAW-HASH."
+  (declare (type name prefix) (type (and fixnum unsigned-byte) raw-hash))
+  (let* ((hash (mix (name-hash prefix) raw-hash))
          (vec *name-table*) (mask (1- (length vec))) (i (logand hash mask)))
     (declare (fixnum hash mask i))
     (loop

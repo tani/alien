@@ -2,8 +2,8 @@
   (:use #:common-lisp)
   (:import-from #:alien/src/shared/package #:generic-arithmetic #:kernel-error #:kernel-error-message #:kfail
     #:reject-declaration #:unsupported-export)
-  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name #:name-decl #:name-table-reserve
-    #:name-to-string)
+  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:mk-name-with-hash #:part-hash #:name
+    #:name-decl #:name-table-reserve #:name-to-string)
   (:import-from #:alien/src/shared/level #:*level-zero* #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ)
   (:import-from #:alien/src/shared/expr #:%mk-let #:%mk-proj #:*intern-perm* #:binder-bvr #:expr #:expr-info
     #:info-bvr #:info-flags #:info-hash #:let-hash #:mk-bvar #:mk-const #:mk-natlit #:mk-sort #:mk-strlit
@@ -936,7 +936,9 @@ universe parameters and type."
 
 (defstruct (fast-state (:constructor make-fast-state ()) (:copier nil))
   ;; Byte offset of the current line, or -1 outside FAST-LINES.
-  (line -1 :type fixnum))
+  (line -1 :type fixnum)
+  ;; Direct-mapped components use four words per bucket for shift indexing.
+  (names (make-array (* 4 4096) :initial-element nil) :type simple-vector))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun literal-word (str start width)
@@ -1031,6 +1033,12 @@ every step stays in word arithmetic."
           (the (unsigned-byte 30) (+ (* v 10) c)))
         (progn (setf q (sb-sys:sap+ q 8)) v))))
 
+(defmacro fast-seven-digit-value (x)
+  "Finish FAST-NUMBER when its first seven bytes are digits and its eighth is not."
+  `(progn
+    (setf q (sb-sys:sap+ q 7))
+    (digits8 (logand (ash ,x 8) #xffffffffffffffff))))
+
 (defmacro fast-short-number (x bad)
   "Finish FAST-NUMBER when BAD locates its first nondigit after word X."
   `(let ((k (ash (sb-kernel:count-trailing-zeros ,bad) -3)))
@@ -1042,10 +1050,12 @@ every step stays in word arithmetic."
         #xffffffffffffffff))))
 
 (defmacro fast-number-branches (x bad)
-  "Select the eight-digit or shorter branch of FAST-NUMBER."
+  "Select the eight-digit, seven-digit or general shorter branch of FAST-NUMBER."
   `(if (zerop ,bad)
        (fast-eight-digit-value ,x)
-       (fast-short-number ,x ,bad)))
+       (if (zerop (logand ,bad #x00ffffffffffffff))
+           (fast-seven-digit-value ,x)
+           (fast-short-number ,x ,bad))))
 
 (defmacro fast-number ()
   "Read a decimal of one to nine digits at Q, which moves past it."
@@ -1255,15 +1265,56 @@ every step stays in word arithmetic."
     (fast-store id ()
       (mk-const (imp-name imp ,nm) (fast-constant-levels ,us)))))
 
-(defmacro fast-name-string (s0 len ascii)
-  "Decode a scanned canonical name body as ASCII or UTF-8."
+(declaim (inline import-ascii-part))
+(defun import-ascii-part (ptr len)
+  "Decode LEN validated ASCII bytes at PTR into a canonical name component."
+  (declare (type sb-sys:system-area-pointer ptr) (fixnum len))
+  (let ((s (make-string len :element-type 'character)))
+    (dotimes (i len s) (setf (schar s i) (code-char (sb-sys:sap-ref-8 ptr i))))))
+
+(declaim (inline ascii-tail=))
+(defun ascii-tail= (part ptr len)
+  "Whether PART's characters from seven onward match PTR's LEN ASCII bytes."
+  (declare (simple-string part) (type sb-sys:system-area-pointer ptr) (fixnum len))
+  (loop for i of-type fixnum from 7 below len
+    always (= (char-code (schar part i)) (sb-sys:sap-ref-8 ptr i))))
+
+(declaim (inline ascii-part-mask)
+  (ftype (function ((integer 0 7)) (values (unsigned-byte 56) &optional)) ascii-part-mask))
+(defun ascii-part-mask (len)
+  "Return a mask retaining LEN bytes of a packed short name component."
+  (declare (type (integer 0 7) len))
+  (aref (load-time-value
+          (make-array 8 :element-type '(unsigned-byte 56)
+            :initial-contents (loop for i below 8 collect (1- (ash 1 (* 8 i))))) t) len))
+
+(declaim (inline fast-intern-ascii))
+(defun fast-intern-ascii (st pre ptr len)
+  "Intern an ASCII name, reusing exact short components after observation."
+  (declare (fast-state st) (type sb-sys:system-area-pointer ptr) (fixnum len))
+  (when (> len 24) (return-from fast-intern-ascii (mk-name pre (import-ascii-part ptr len))))
+  (let* ((bytes (logand (sb-sys:sap-ref-64 ptr 0) (ascii-part-mask (min 7 len))))
+         (key (logior bytes (ash len 56)))
+         (slot (ash (logand #xfff (logxor key (ash key -20) (ash key -40))) 2))
+         (vec (fast-state-names st)))
+    (declare (fixnum key slot))
+    (if (and (eql key (svref vec slot))
+             (or (<= len 7)
+                (ascii-tail= (truly-the simple-string (svref vec (+ 1 slot))) ptr len)))
+        (mk-name-with-hash pre (svref vec (+ 1 slot)) (truly-the fixnum (svref vec (+ 2 slot))))
+        (let ((part (import-ascii-part ptr len)))
+          (setf (svref vec slot) key (svref vec (+ 1 slot)) part)
+          (let ((hash (part-hash part)))
+            (setf (svref vec (+ 2 slot)) hash)
+            (mk-name-with-hash pre part hash))))))
+
+(defmacro fast-intern-name (pre s0 len ascii)
+  "Intern a validated name component, sharing learned ASCII spellings."
   `(if ,ascii
-       (let ((s (make-string ,len :element-type 'character)))
-         (dotimes (j ,len s)
-           (setf (schar s j) (code-char (sb-sys:sap-ref-8 ,s0 j)))))
-       (let ((offset (sb-sys:sap- ,s0 ptr)))
-         (sb-ext:octets-to-string buf :start offset :end (+ offset ,len)
-           :external-format :utf-8))))
+       (fast-intern-ascii st ,pre ,s0 ,len)
+       (let ((offset (truly-the fixnum (sb-sys:sap- ,s0 ptr))))
+         (mk-name ,pre (sb-ext:octets-to-string buf :start offset :end (truly-the fixnum (+ offset ,len))
+           :external-format :utf-8)))))
 
 (defmacro fast-name-string-tail (id pre)
   "Scan, terminate and store a canonical string name record."
@@ -1279,7 +1330,7 @@ every step stays in word arithmetic."
     (setf q (sb-sys:sap+ q len))
     (fast-eol "\"}}")
     (fast-set-name ,id
-      (mk-name (imp-name imp ,pre) (fast-name-string s0 len ascii)))))
+      (fast-intern-name (imp-name imp ,pre) s0 len ascii))))
 
 (defmacro fast-string-name-tail (id)
   "Parse the payload after a canonical string name identifier ID."

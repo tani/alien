@@ -381,8 +381,13 @@
 (defun env-run-node (env index)
   "Return the linked node at INDEX, which must be within ENV's run."
   (declare (fixnum index))
-  (loop repeat index do (setf env (enode-tail (truly-the enode env))))
-  (truly-the enode env))
+  (loop while (> index 1)
+    do (setf env (enode-tail (truly-the enode env))
+             env (enode-tail (truly-the enode env))
+             index (the fixnum (- index 2))))
+  (if (= index 0)
+      (truly-the enode env)
+      (truly-the enode (enode-tail (truly-the enode env)))))
 
 (defun env-get (env i)
   "Read de Bruijn slot I of ENV, or reject an unbound index."
