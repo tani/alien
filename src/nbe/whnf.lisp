@@ -426,6 +426,8 @@ evaluate structurally where literal arithmetic declined."
       do (setf out (prepend-char-literal (char s i) out cons char-type of-nat)))
     (apply1 (konst *n-string-oflist* '()) out)))
 
+;; Literal folding re-enters WHNF for operands; keep this adapter off that recursive stack.
+(declaim (inline nat-val))
 (defun nat-val (v)
   "Return a Nat literal's numeric value, including a visible Nat.zero."
   (let ((w (whnf v)))
