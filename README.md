@@ -116,9 +116,8 @@ For an unpacked set of all exports, pass the input directory instead of
 [`arena/alien.yaml`](arena/alien.yaml) is the proposed checker declaration.
 It builds with `nix develop -c make build` and passes the Arena's `$IN`
 filename directly to `build/alien`. To prepare a submission, copy the
-declaration to `checkers/alien.yaml` in the Arena repository, set `url:`
-to the current GitHub repository URL, and add `rev:` with the full SHA
-of the pushed Alien revision to benchmark.
+declaration to `checkers/alien.yaml` in the Arena repository and add `rev:`
+with the full SHA of the pushed Alien revision to benchmark.
 
 The [current Arena schema][arena-schema] does not list Common Lisp. Apply
 [`arena/common-lisp.patch`](arena/common-lisp.patch) in the Arena checkout
