@@ -21,7 +21,7 @@
     #:with-hk)
   (:export #:agree #:apply-args #:apply-vec #:apply1 #:closed-expr-hash #:const-type #:do-proj #:env-prefix #:ev
     #:ev-closed-memo #:ev-memo #:ev-open-memo #:force #:inst #:inst-pi #:memo-expr-hash #:open-expr-hash
-    #:sub-prefix #:support #:support-list #:trim #:uses-arg))
+    #:sub-prefix #:support #:support-list #:trim #:uses-arg #:with-wide-support-batch))
 
 (in-package #:clean/src/nbe/eval)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
@@ -133,6 +133,25 @@
   (declare (type expr e))
   (if (<= (expr-bvr e) +mask-bits+) (compute-support-mask e) (compute-support-vector e)))
 
+(defvar *pending-wide-supports* :immediate)
+(declaim (type (or list (eql :immediate)) *pending-wide-supports*))
+
+(defun promote-wide-supports (arena expressions)
+  "Move EXPRESSIONS' cached supports to the import ARENA before worker reuse."
+  (declare (type sb-vm:arena arena) (list expressions))
+  (sb-vm:with-arena (arena)
+    (dolist (e expressions)
+      (let ((support (expr-checked-type e)))
+        (when (simple-vector-p support)
+          (setf (expr-checked-type e) (copy-seq support)))))))
+
+(defmacro with-wide-support-batch (&body body)
+  "Promote wide supports in one arena switch after a worker batch exits."
+  `(let ((*pending-wide-supports* nil))
+     (unwind-protect (progn ,@body)
+       (when *pending-wide-supports*
+         (promote-wide-supports *import-arena* *pending-wide-supports*)))))
+
 (defun permanent-copy (v)
   "A copy of the vector V that lives as long as the imported terms: in the
 import arena, which the collector does not trace (so a heap object that
@@ -150,10 +169,12 @@ only a term points to would be collected), or in the heap without one."
         (sb-vm:without-arena (copy-seq v)))))
 
 (defun store-support (e)
-  "Compute and cache E's support for the lifetime of the imported term."
+  "Compute E's support, retaining it after the current checking arena is reclaimed."
   (let ((s (compute-support e)))
-    ;; The term outlives a worker arena, so a wide support is copied.
-    (setf (expr-checked-type e) (if (simple-vector-p s) (permanent-copy s) s))))
+    (setf (expr-checked-type e)
+          (cond ((not (simple-vector-p s)) s)
+                ((eq *pending-wide-supports* :immediate) (permanent-copy s))
+                (t (push e *pending-wide-supports*) s)))))
 
 (declaim (inline uses-arg))
 (defun uses-arg (body)

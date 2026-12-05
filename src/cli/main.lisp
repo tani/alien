@@ -23,6 +23,7 @@
   (:import-from #:clean/src/inductive/check #:check-special-decl #:mark-added)
   (:import-from #:clean/src/io/ndjson #:load-ndjson #:reset-keys)
   (:import-from #:clean/src/io/profile #:call-with-profiling #:write-perf-map)
+  (:import-from #:clean/src/nbe/eval #:with-wide-support-batch)
   (:import-from #:clean/src/nbe/value #:nbe-release #:nbe-reset #:nbe-start #:report-stats)
   (:import-from #:clean/src/nbe/decl #:check-ordinary)
   (:export #:check #:toplevel))
@@ -219,7 +220,7 @@ declarations that take longer than this many seconds.")
           (set-nursery-size old)))))
 
 ;;; Bound the retained checking arena; begin a fresh session at the boundary.
-(defconstant +worker-arena-budget+ (ash 4 30))
+(defconstant +worker-arena-budget+ (ash 3 30))
 
 (defun check-worker-item (item results next)
   "Check one positioned declaration and save any error in RESULTS outside the worker arena."
@@ -254,8 +255,9 @@ declarations that take longer than this many seconds.")
     (advise-huge-pages start-address length))
   (unwind-protect
       (loop with next of-type fixnum = 0
-        do (sb-vm:with-arena (arena)
-             (setf next (check-worker-batch work results next arena progress completed start)))
+        do (with-wide-support-batch
+             (sb-vm:with-arena (arena)
+               (setf next (check-worker-batch work results next arena progress completed start))))
             until (= next (length work))
             do (sb-sys:without-gcing (sb-vm:rewind-arena arena)))
     (sb-sys:without-gcing (sb-vm:destroy-arena arena))))
