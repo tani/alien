@@ -99,6 +99,13 @@
     (when (and (typep n 'fixnum) (not **deriving**))
       (setf (vconst-hot h) (1+ n)))))
 
+(declaim (inline unfold-plain))
+(defun unfold-plain (v h c)
+  "V with known head C unfolded, without updating V's memo or H's hot counter."
+  (declare (type vconst h))
+  (let ((b (const-body h c)))
+    (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b)))
+
 (defun unfold (v)
   "V with its head definition unfolded, or NIL."
   (if (< (vkind v) +const+)
@@ -109,8 +116,7 @@
                   (let* ((h (head-of v)) (c (unfoldable h)))
                     (and c (progn
                              (count-unfolding h)
-                             (let ((b (const-body h c)))
-                               (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b))))))
+                             (unfold-plain v h c)))))
             m))))
 
 ;;; Derived rules (derive.lisp).  A definition unfolded +HOT+ times gets a
@@ -161,9 +167,7 @@ its head's derived rule when that fires, else by plain unfolding."
                       (or (and rule
                                #-nbe-derivecheck (fire rule (args-of v))
                                #+nbe-derivecheck (derive-check v h c (fire rule (args-of v))))
-                          (setf (vneu-uf v)
-                                (let ((b (const-body h c)))
-                                  (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b))))))))
+                          (setf (vneu-uf v) (unfold-plain v h c)))))))
             m))))
 
 ;;; ------------------------------------------------------------------
@@ -284,6 +288,8 @@ normal form still reduces."
             (apply-vec (konst (cinfo-name ctor) (cdr levels)) all)))))))
 
 (defun expose-ctor-when-k (rec e)
+  ;; CONV is loaded later; keep this intentional early call out of line.
+  (declare (notinline def-eq))
   (let ((ind (rec-induct rec)))
     (if (or (null ind) (null (cinfo-rules rec)) (and **deriving** (vopen e)))
         e

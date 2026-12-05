@@ -145,7 +145,7 @@
       (2 (let* ((todo (nreverse (push-max-args r '())))
                 (args '()))
            (dolist (a todo) (setf args (push-max-args (level-normalize a) args)))
-           (let* ((args (coerce (cl:sort (nreverse args) #'level-norm-lt) 'simple-vector))
+           (let* ((args (coerce (the list (cl:sort (nreverse args) #'level-norm-lt)) 'simple-vector))
                   (n (length args)) (i 0) (rargs '()))
              (when (level-explicit-p (svref args i))
                (loop while (and (< (1+ i) n) (level-explicit-p (svref args (1+ i))))

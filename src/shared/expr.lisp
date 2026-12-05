@@ -112,9 +112,6 @@
               (make-array size :element-type '(signed-byte 32) :initial-element -1)
               (and logged (make-array (+ 2 (ash size -1)) :element-type 'fixnum))))
 
-;; Workers share the imported index and add entries to their own permanent table.
-(defvar *input-tab* nil)
-(declaim (type (or null htab) *input-tab*) (sb-ext:always-bound *input-tab*))
 (defvar *perm-tab* (make-htab (expt 2 16)))
 (defvar *temp-tab* (make-htab 4096 t))
 (defvar *intern-perm* t "When true, new nodes go into the permanent table.")
@@ -206,11 +203,9 @@ there is none, put MAKE's value in the empty slot the search ended at."
                           (when ,test (return ,x))))))
                (setf ,i (logand (1+ ,i) ,mask)))))))
 
-(defmacro hashcons (hashform type (x) test make &optional (child-flags 0) (input t))
+(defmacro hashcons (hashform type (x) test make &optional (child-flags 0))
   "MAKE is evaluated with X bound to the hash and FL bound to the node flags
-(child flags, plus +temp+ when the node goes to the scratch table).
-INPUT is false for compound nodes: the importer does not index those, so
-the shared input table rarely holds one and probing it only misses."
+(child flags, plus +temp+ when the node goes to the scratch table)."
   (let ((h (gensym)) (cf (gensym)))
     `(let ((,h (logand ,hashform #xFFFFFFFF)) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
@@ -220,13 +215,11 @@ the shared input table rarely holds one and probing it only misses."
                   (declare (ignorable ,x) (inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
                   ,make)))
          (declare (inline test make))
-         (or (and ,input *input-tab* (not (logtest ,cf +temp+))
-                  (probe-tab *input-tab* ,h (,x) (test ,x)))
-             (if *intern-perm*
-                 (probe-or-insert-tab *perm-tab* ,h (,x) (test ,x) (make ,cf))
-                 (or (and (not (logtest ,cf +temp+))
-                          (probe-tab *perm-tab* ,h (,x) (test ,x)))
-                     (probe-or-insert-tab *temp-tab* ,h (,x) (test ,x) (make (logior ,cf +temp+))))))))))
+         (if *intern-perm*
+             (probe-or-insert-tab *perm-tab* ,h (,x) (test ,x) (make ,cf))
+             (or (and (not (logtest ,cf +temp+))
+                      (probe-tab *perm-tab* ,h (,x) (test ,x)))
+                 (probe-or-insert-tab *temp-tab* ,h (,x) (test ,x) (make (logior ,cf +temp+)))))))))
 
 ;;; Hashes and loose bound variable ranges of compound nodes, from those of
 ;;; their children; shared with the importer, which builds these nodes
@@ -332,13 +325,10 @@ stay live across its allocation."
             (%mk-sort (pack-info x 0 fl) l)
             (if (level-has-param l) +has-lparam+ 0)))
 
-;; Constants have tables of their own: the imported ones, and those a worker
-;; makes (universe instances), which stay far smaller than the tables of
-;; compound nodes and so mostly in cache.
+;; Constant instances stay far smaller than the tables of compound nodes and
+;; so mostly in cache.
 (defvar *const-tab* (make-htab 1024))
-(defvar *const-input-tab* nil)
-(declaim (type htab *const-tab*) (type (or null htab) *const-input-tab*)
-         (sb-ext:always-bound *const-tab* *const-input-tab*))
+(declaim (type htab *const-tab*) (sb-ext:always-bound *const-tab*))
 
 (defun mk-const (n ls)
   "Constants are leaves; they always go to the permanent table, so they can
@@ -353,17 +343,16 @@ key caches that outlive a declaration."
                                   ((null b) (return nil))
                                   ((not (eq (pop a) (pop b))) (return nil)))))))))
       (declare (inline test))
-      (or (let ((in *const-input-tab*)) (and in (probe-tab in h (x) (test x))))
-          (probe-or-insert-tab *const-tab* h (x) (test x)
-                               (%mk-const (pack-info h 0 (if (some #'level-has-param ls) +has-lparam+ 0))
-                                          n ls))))))
+      (probe-or-insert-tab *const-tab* h (x) (test x)
+                           (%mk-const (pack-info h 0 (if (some #'level-has-param ls) +has-lparam+ 0))
+                                      n ls)))))
 
 (defun intern-app (f a hash)
   (declare (type expr f a) (type (unsigned-byte 32) hash))
   (hashcons hash app (x)
             (and (eq (app-fn x) f) (eq (app-arg x) a))
             (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
-            (logior (expr-flags f) (expr-flags a)) nil))
+            (logior (expr-flags f) (expr-flags a))))
 
 ;; Most applications built while checking were built moments before (the
 ;; same subterm instantiated again), so the recent table answers about 70% of
@@ -385,14 +374,14 @@ key caches that outlive a declaration."
   (hashcons (lam-hash (expr-hash dom) (expr-hash body)) lam (x)
             (and (eq (binder-dom x) dom) (eq (binder-body x) body))
             (%mk-lam (pack-info x (binder-bvr (expr-bvr dom) (expr-bvr body)) fl (bi-code bi)) dom body bname)
-            (logior (expr-flags dom) (expr-flags body)) nil))
+            (logior (expr-flags dom) (expr-flags body))))
 
 (defun mk-pi (dom body &optional bname (bi :default))
   (declare (type expr dom body))
   (hashcons (pi-hash (expr-hash dom) (expr-hash body)) pi (x)
             (and (eq (binder-dom x) dom) (eq (binder-body x) body))
             (%mk-pi (pack-info x (binder-bvr (expr-bvr dom) (expr-bvr body)) fl (bi-code bi)) dom body bname)
-            (logior (expr-flags dom) (expr-flags body)) nil))
+            (logior (expr-flags dom) (expr-flags body))))
 
 (defun mk-binder (lamp dom body &optional bname (bi :default))
   (if lamp (mk-lam dom body bname bi) (mk-pi dom body bname bi)))
@@ -403,7 +392,7 @@ key caches that outlive a declaration."
             (and (eq (let-e-type x) type) (eq (let-e-val x) val) (eq (let-e-body x) body))
             (%mk-let (pack-info x (max (expr-bvr type) (expr-bvr val) (binder-bvr 0 (expr-bvr body))) fl)
                      type val body bname)
-            (logior (expr-flags type) (expr-flags val) (expr-flags body)) nil))
+            (logior (expr-flags type) (expr-flags val) (expr-flags body))))
 
 (defun mk-natlit (n)
   (declare (type unsigned-byte n))
@@ -429,7 +418,7 @@ key caches that outlive a declaration."
   (hashcons (proj-hash sname idx (expr-hash struct)) proj (x)
             (and (eq (proj-sname x) sname) (= (proj-idx x) idx) (eq (proj-struct x) struct))
             (%mk-proj (pack-info x (expr-bvr struct) fl) sname idx struct)
-            (expr-flags struct) nil))
+            (expr-flags struct)))
 
 (defvar *fvar-counter* 0)
 (declaim (type fixnum *fvar-counter*))

@@ -16,14 +16,12 @@
 ;;; folded, and no further rule is derived.  A step left out only makes a
 ;;; leaf less reduced; WHNF goes on from the instantiated leaf.
 
-(defconstant +max-derivations+ 256)     ; per session
-(defconstant +derive-budget+ (ash 1 16))
-(defconstant +max-arity+ 16)
-(defconstant +max-splits+ 3)
-(defconstant +max-ctors+ 8)
-(defconstant +max-nodes+ 64)
-(defconstant +template-nodes+ 256)
-(defconstant +blocker-depth+ 8)
+(defconstant +max-derivations+ 256)     ; per session; amortizes construction
+(defconstant +derive-budget+ (ash 1 16))  ; reduction work per attempt
+(defconstant +max-arity+ 16)            ; initial bindings per explored node
+(defconstant +max-splits+ 3)            ; guards traversed by each FIRE
+(defconstant +max-nodes+ 64)            ; explored rule-tree size
+(defconstant +template-nodes+ 256)      ; substitution work at a leaf
 
 ;;; A rule binds its first ARITY arguments to LOCALS and walks ROOT.  A node
 ;;; is a value (a leaf: the reduct with the bound locals replaced), NIL (no
@@ -92,8 +90,8 @@
 
 (defun blocker (r)
   "The unsplit slot whose local is the major a recursor in R waits on, the
-recursor and its levels."
-  (dotimes (i +blocker-depth+ nil)
+recursor and its levels.  Each descent consumes the caller's derive-step budget."
+  (loop
     (unless (>= (vkind r) +const+) (return nil))
     (let ((h (head-of r)))
       (cond ((= (vkind h) +const+)
@@ -107,8 +105,11 @@ recursor and its levels."
                      (let ((s (position-if (lambda (s) (and (eq (dslot-local s) m) (null (dslot-head s))))
                                            *dslots*)))
                        (return (and s (values s c (vconst-levels h))))))
-                   (setf r m)))))
-            ((= (vkind h) +proj+) (setf r (whnf (vproj-struct h))))
+                   (setf r m)
+                   (tick)))))
+            ((= (vkind h) +proj+)
+             (setf r (whnf (vproj-struct h)))
+             (tick))
             (t (return nil))))))
 
 (defun explore (f arity depth)
@@ -128,7 +129,9 @@ recursor and its levels."
                             ((= (length ls) (1+ nl)) (cdr ls))
                             (t (return-from explore leaf))))
                  (ctors (cinfo-ctors ind)))
-            (when (> (length ctors) +max-ctors+) (return-from explore leaf))
+            ;; Every branch needs at least one node.  Use the remaining tree
+            ;; budget as the width limit rather than a separate constructor cap.
+            (when (> (length ctors) (- +max-nodes+ *dnodes*)) (return-from explore leaf))
             (let ((branches (make-array (length ctors))) (slot (aref *dslots* s)))
               (loop for cn in ctors for b of-type fixnum from 0
                     do (let ((ctor (find-const cn)))
@@ -184,6 +187,39 @@ recursor and its levels."
           (make-drule arity locals root)
           (progn (stat :derive-fail) nil)))))
 
+(declaim (inline extend-fire-bindings match-nat-branch match-constructor-branch))
+(defun extend-fire-bindings (locals arguments n binds vals)
+  "Bind N corresponding LOCALS and ARGUMENTS, extending the firing environment."
+  (declare (simple-vector locals arguments) (fixnum n))
+  (dotimes (i n)
+    (push (cons (svref locals i) (svref arguments i)) binds)
+    (push (svref arguments i) vals))
+  (values binds vals))
+
+(defun match-nat-branch (v branches)
+  "The branch matching literal V, and its predecessor argument for Nat.succ."
+  (declare (type vnat v) (simple-vector branches))
+  (let* ((n (vnat-n v))
+         (b (find (if (eql n 0) *n-nat-zero* *n-nat-succ*) branches
+                  :key #'dbranch-ctor :test #'eq)))
+    (when b
+      (if (eql n 0)
+          b
+          (when (= (dbranch-nargs b) 1)
+            (values b (mk-nat (generic-arithmetic (1- n)))))))))
+
+(defun match-constructor-branch (v branches)
+  "The branch matching V's constructor, levels and full argument count."
+  (declare (simple-vector branches))
+  (when (>= (vkind v) +const+)
+    (let ((h (head-of v)))
+      (when (= (vkind h) +const+)
+        (let ((b (find (vconst-name h) branches :key #'dbranch-ctor :test #'eq)))
+          (and b
+               (levels= (dbranch-levels b) (vconst-levels h))
+               (= (length (args-of v)) (dbranch-nargs b))
+               b))))))
+
 (defun fire (rule args)
   "The derived RULE applied to ARGS, or NIL when its guards do not match."
   (declare (type drule rule) (simple-vector args))
@@ -193,9 +229,8 @@ recursor and its levels."
     (let ((binds '()) (vals '()) (nbound 0) (node (drule-root rule)))
       (declare (list binds vals) (fixnum nbound))
       (let ((locals (drule-locals rule)))
-        (dotimes (i arity)
-          (push (cons (svref locals i) (svref args i)) binds)
-          (push (svref args i) vals))
+        (multiple-value-setq (binds vals)
+          (extend-fire-bindings locals args arity binds vals))
         (setf nbound arity))
       (loop
         (cond ((null node) (stat :fire-miss) (return nil))
@@ -206,31 +241,24 @@ recursor and its levels."
                  (let ((k (vkind v)))
                    (cond
                      ((= k +nat+)
-                      (let* ((n (vnat-n v))
-                             (b (find (if (eql n 0) *n-nat-zero* *n-nat-succ*) branches
-                                      :key #'dbranch-ctor :test #'eq)))
+                      (multiple-value-bind (b p) (match-nat-branch v branches)
                         (unless b (stat :fire-miss) (return nil))
-                        (unless (eql n 0)
-                          (unless (= (dbranch-nargs b) 1) (stat :fire-miss) (return nil))
-                          (let ((p (mk-nat (generic-arithmetic (1- n)))))
-                            (push (cons (svref (dbranch-locals b) 0) p) binds)
-                            (push p vals)
-                            (incf nbound)))
+                        (when p
+                          (push (cons (svref (dbranch-locals b) 0) p) binds)
+                          (push p vals)
+                          (incf nbound))
                         (setf node (dbranch-node b))))
                      ((>= k +const+)
-                      (let* ((h (head-of v))
-                             (b (and (= (vkind h) +const+)
-                                     (find (vconst-name h) branches :key #'dbranch-ctor :test #'eq)))
-                             (vargs (args-of v)))
-                        (unless (and b (levels= (dbranch-levels b) (vconst-levels h))
-                                     (= (length vargs) (dbranch-nargs b)))
-                          (stat :fire-miss) (return nil))
-                        (let ((locals (dbranch-locals b)))
-                          (dotimes (j (length vargs))
-                            (push (cons (svref locals j) (svref vargs j)) binds)
-                            (push (svref vargs j) vals)))
-                        (incf nbound (length vargs))
-                        (setf node (dbranch-node b))))
+                      (let ((b (match-constructor-branch v branches)))
+                        (unless b (stat :fire-miss) (return nil))
+                        (let ((locals (dbranch-locals b))
+                              (vargs (args-of v))
+                              (n (dbranch-nargs b)))
+                          (declare (fixnum n))
+                          (multiple-value-setq (binds vals)
+                            (extend-fire-bindings locals vargs n binds vals))
+                          (incf nbound n)
+                          (setf node (dbranch-node b)))))
                      (t (stat :fire-miss) (return nil))))))
               (t (stat :fire)
                  (return (apply-args (subst-locals binds node) args arity nargs))))))))
@@ -239,7 +267,7 @@ recursor and its levels."
 (defun derive-check (v h c r)
   "R, after checking that it agrees with V unfolded by its definition."
   (when (and r (not **deriving**))
-    (let* ((b (const-body h c)) (u (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b))
+    (let* ((u (unfold-plain v h c))
            (saved **steps**) (probing **probing**)
            (depth **depth**) (arg-top **arg-top**))
       (unwind-protect

@@ -1491,9 +1491,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
   (declare (simple-vector args) (fixnum end count))
   ;; A deferred type is forced once (and kept in its record) rather than
   ;; instantiating its arguments again for every domain it is compared with.
-  (let* ((suspended nil)
-         (q (force-application-type actual))
-         (ys nil))
+  (let ((q (force-application-type actual)))
     (when (and (app-p p) (app-p q))
       (let ((f (get-app-fn p)) (g (get-app-fn q)) (n (get-app-num-args p)))
         (when (and (const-p f) (eq f g) (= n (get-app-num-args q)))
@@ -1509,8 +1507,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
                           for x = (app-arg p) for y = (app-arg q)
                           unless (or (not (logbitp i mask))
                                      (and (eq x y) (not (has-loose-bvars-p x)))
-                                     (is-def-eq (instantiate-rev x args count (the fixnum (- end count)))
-                                                (if suspended (instantiate-rev y ys) y)))
+                                     (is-def-eq (instantiate-rev x args count (the fixnum (- end count))) y))
                             return nil
                           do (setf p (app-fn p) q (app-fn q))
                           finally (return t)))

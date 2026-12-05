@@ -31,7 +31,7 @@
 (defun support-from-list (indices bvr)
   "The support for the increasing INDICES of a term whose bound variable
 range is BVR."
-  (declare (fixnum bvr))
+  (declare (list indices) (fixnum bvr))
   (cond ((<= bvr +mask-bits+)
          (let ((m 0))
            (declare (fixnum m))
@@ -72,6 +72,7 @@ range is BVR."
                          (dolist (i (support-list s) m)
                            (when (< 0 (the fixnum i) (1+ +mask-bits+))
                              (setf m (logior m (ash 1 (1- (the fixnum i)))))))))))))
+          (declare (ftype (function (expr) (values fixnum &optional)) mask shifted))
           (expr-case e
             (app (logior (mask (app-fn e)) (mask (app-arg e))))
             (bvar (ash 1 (the (integer 0 #.(1- +mask-bits+)) (bvar-idx e))))
@@ -96,6 +97,7 @@ range is BVR."
   "A copy of the vector V that lives as long as the imported terms: in the
 import arena, which the collector does not trace (so a heap object that
 only a term points to would be collected), or in the heap without one."
+  (declare (simple-vector v))
   (let ((imp clean::*import-arena*))
     (if (typep imp 'sb-vm:arena)
         ;; SBCL switches between an arena and the heap only.
@@ -266,26 +268,6 @@ Past a suffix they share, every later index agrees once the last is in range."
           (setf a a1 ia ia1 b b1 ib ib1))))
     t))
 
-;;; The open evaluation memo and the projection memo are read and written
-;;; through a SAP to the entry: one load or store per word.  Both vectors
-;;; are in the tables' arena (see NBE-RESET), where nothing moves.
-(defmacro entry-sap (vec b)
-  "A SAP to word B of the simple-vector VEC, which must not move."
-  `(sb-sys:int-sap (logand (+ (sb-kernel:get-lisp-obj-address ,vec)
-                              ,(- (* sb-vm:vector-data-offset sb-vm:n-word-bytes) sb-vm:other-pointer-lowtag)
-                              (the fixnum (* ,b sb-vm:n-word-bytes)))
-                           #xFFFFFFFFFFFFFFFF)))
-(defmacro sap-put (sap k obj)
-  `(setf (sb-sys:sap-ref-word ,sap ,(* k sb-vm:n-word-bytes)) (sb-kernel:get-lisp-obj-address ,obj)))
-
-;; EVAL-OPEN is a DEFINE-LOSSY table of 2^20 entries [expr sub env value].
-(defmacro eval-open-sap (h) `(entry-sap **eval-open** (* 4 (logand ,h (1- (ash 1 20))))))
-
-(defmacro eval-open-store (h e sub env v)
-  "Store V for (E SUB ENV) in the open evaluation memo; V's value.  All are variables."
-  `(let ((%s (eval-open-sap ,h)))
-     (sap-put %s 0 ,e) (sap-put %s 1 ,sub) (sap-put %s 2 ,env) (sap-put %s 3 ,v)
-     ,v))
 
 (declaim (ftype (function (env sub expr (and fixnum unsigned-byte)) val) ev-open-miss))
 (defun ev-closed-miss (sub e h)
@@ -301,21 +283,34 @@ Past a suffix they share, every later index agrees once the last is in range."
   "The open memo hash prefix extending CP with ENV."
   (if k `(hfold-k ,cp (env-id ,env) ,k) `(hfold ,cp (env-id ,env))))
 
+(defmacro ev-closed-memo (sub e h)
+  "EV of closed E at raw memo hash H, with its probe and miss inline."
+  (let ((hash (gensym "HASH")))
+    `(let ((,hash ,h))
+       (stat :ev-closed)
+       (or (eval-closed-get **eval-closed** ,hash ,e ,sub)
+           (ev-closed-miss ,sub ,e ,hash)))))
+
+(defmacro ev-open-memo (env sub e h)
+  "EV of open E at raw memo hash H, with its probe and miss inline."
+  (let ((hash (gensym "HASH")))
+    `(let ((,hash ,h))
+       (stat :ev-open)
+       (or (eval-open-get **eval-open** ,hash ,e ,sub ,env)
+           (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e ,hash))))))
+
 (defmacro ev-memo (env sub e cp op &optional k)
   "EV of the non-variable term E, with its memo probe inline.  CP and OP are
 (SUB-PREFIX SUB) and (ENV-PREFIX CP ENV), evaluated only when needed.  The
 closed hash is HASH2(SUB-ID,EXPR-HASH), and the open hash extends that prefix
 with ENV-ID before EXPR-HASH, exactly HASH3(SUB-ID,ENV-ID,EXPR-HASH)."
   `(if (= 0 (expr-bvr ,e))
-       (let ((%h ,(if k `(hfin (hfold-k ,cp (expr-hash ,e) ,k))
-                      `(hfin (hfold ,cp (expr-hash ,e))))))
-         (stat :ev-closed)
-         (or (eval-closed-get **eval-closed** %h ,e ,sub) (ev-closed-miss ,sub ,e %h)))
-       (let ((%h ,(if k `(hfin (hfold-k ,op (expr-hash ,e) ,k))
-                      `(hfin (hfold ,op (expr-hash ,e))))))
-         (stat :ev-open)
-         (or (eval-open-get **eval-open** %h ,e ,sub ,env)
-             (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e %h))))))
+       (ev-closed-memo ,sub ,e
+                      ,(if k `(hfin (hfold-k ,cp (expr-hash ,e) ,k))
+                           `(hfin (hfold ,cp (expr-hash ,e)))))
+       (ev-open-memo ,env ,sub ,e
+                    ,(if k `(hfin (hfold-k ,op (expr-hash ,e) ,k))
+                         `(hfin (hfold ,op (expr-hash ,e)))))))
 
 (defmacro ev-inline (env sub e cp op &optional k)
   "EV with the memo probe inline.  ENV, SUB and E are variables."
@@ -326,12 +321,19 @@ with ENV-ID before EXPR-HASH, exactly HASH3(SUB-ID,ENV-ID,EXPR-HASH)."
     (let ((cp (sub-prefix sub %k)))
       (ev-memo env sub e cp (env-prefix cp env %k) %k))))
 
-(declaim (ftype (function (env sub app) val) ev-app) (inline ev-app))
-(defun ev-app (env sub e)
-  (declare (type app e))
+(declaim (ftype (function (app) (values expr fixnum)) app-spine)
+         (inline app-spine))
+(defun app-spine (e)
+  "The non-application head of E and its argument count."
   (let ((n 1) (f (app-fn e)))
     (declare (fixnum n))
     (loop while (app-p f) do (incf n) (setf f (app-fn (truly-the app f))))
+    (values f n)))
+
+(declaim (ftype (function (env sub app) val) ev-app) (inline ev-app))
+(defun ev-app (env sub e)
+  (declare (type app e))
+  (multiple-value-bind (f n) (app-spine e)
     (with-args (stk base end n)
       (with-hk (%hk)
         (let* ((x e) (i end) (cp (sub-prefix sub %hk)) (op (env-prefix cp env %hk)))
@@ -364,14 +366,14 @@ an environment that agrees with ENV on every slot E reads has the same value."
                  (agree (svref vec (+ b 2)) env (support e)))
             (let ((v (svref vec (+ b 3))))
               (stat :eproj-hit)
-              (eval-open-store h e sub env v))
+              (eval-open-put **eval-open** h e sub env v))
             (let ((v (progn (tick) (ev-app env sub e))))
-              ;; The evaluation moved nothing: VEC is in the arena.
-              (let ((s (entry-sap vec b)))
-                (sap-put s 0 e) (sap-put s 1 sub) (sap-put s 2 env) (sap-put s 3 v))
-              (eval-open-store h e sub env v))))
-      (let ((v (ev-miss env sub e)))
-        (eval-open-store h e sub env v))))
+              (raw-set vec b e)
+              (raw-set vec (+ b 1) sub)
+              (raw-set vec (+ b 2) env)
+              (raw-set vec (+ b 3) v)
+              (eval-open-put **eval-open** h e sub env v))))
+      (eval-open-put **eval-open** h e sub env (ev-miss env sub e))))
 
 (defun ev-miss (env sub e)
   (declare (notinline ev-app))
@@ -412,7 +414,9 @@ an environment that agrees with ENV on every slot E reads has the same value."
 (defun inst (env sub body typed x)
   "The body of a closure at X."
   (let ((env (env-push env x)))
-    (if typed (infer env sub body :only) (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))
+    (if typed
+        (locally (declare (notinline infer)) (infer env sub body :only))
+        (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))
 
 (declaim (inline inst-pi))
 (defun inst-pi (p x)

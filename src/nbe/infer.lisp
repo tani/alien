@@ -226,6 +226,16 @@ every part that mentions none of them."
 ;;; ------------------------------------------------------------------
 ;;; Inference
 
+(defmacro infer-memo-probe (mode check-probe only-probe)
+  "An admitted :CHECK type, or an :ONLY type when MODE requests it.
+CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
+  (let ((entry (gensym "ENTRY")))
+    `(let ((,entry ,check-probe))
+       (or (and ,entry (admit ,entry))
+           (and (eq ,mode :only)
+                (let ((,entry ,only-probe))
+                  (and ,entry (car ,entry))))))))
+
 ;;; INFER keeps an inline expansion but is a full call by default: the
 ;;; application spine, its hottest caller, inlines the memo probe locally.
 (declaim (inline infer))
@@ -238,22 +248,18 @@ every part that mentions none of them."
   (let ((closed (= 0 (expr-bvr e))))
     (if closed
         (let* ((h (hash2 (sub-id sub) (expr-hash e)))
-               (entry (infer-closed-get **infer-closed** h e sub :check)))
-          (when entry
-            (let ((ty (admit entry))) (when ty (return-from infer ty))))
-          (when (eq mode :only)
-            (let ((entry (infer-closed-get **infer-closed** h e sub :only)))
-              (when entry (return-from infer (car entry)))))
+               (ty (infer-memo-probe mode
+                     (infer-closed-get **infer-closed** h e sub :check)
+                     (infer-closed-get **infer-closed** h e sub :only))))
+          (when ty (return-from infer ty))
           (if (app-p e)
               (infer-app **empty-env** sub e mode t h)
               (infer-slow env sub e mode t h)))
         (let* ((h (hash3 (sub-id sub) (env-id env) (expr-hash e)))
-               (entry (infer-open-get **infer-open** h e sub env :check)))
-          (when entry
-            (let ((ty (admit entry))) (when ty (return-from infer ty))))
-          (when (eq mode :only)
-            (let ((entry (infer-open-get **infer-open** h e sub env :only)))
-              (when entry (return-from infer (car entry)))))
+               (ty (infer-memo-probe mode
+                     (infer-open-get **infer-open** h e sub env :check)
+                     (infer-open-get **infer-open** h e sub env :only))))
+          (when ty (return-from infer ty))
           (if (app-p e)
               (infer-app env sub e mode nil h)
               (infer-slow env sub e mode nil h))))))
@@ -277,11 +283,105 @@ and A substituted into its type."
                (ty (infer (env-push env x) sub body :check)))
           (if v (zeta x v ty) ty))))))
 
+(declaim (inline infer-app-projection infer-app-store))
+(defun infer-app-projection (env sub e mode h pb)
+  "The projected type of open application E, or NIL on a projection miss.
+PB is E's projection bucket and H its raw open inference memo hash."
+  (declare (type env env) (type sub sub) (type app e) (fixnum pb)
+           (type (and fixnum unsigned-byte) h))
+  (let ((vec **infer-proj**))
+    (stat :iproj)
+    (when (and (eq (svref vec pb) e) (eq (svref vec (+ pb 1)) sub)
+               (not (and (eq (svref vec (+ pb 4)) :only) (eq mode :check)))
+               (agree (svref vec (+ pb 2)) env (support e)))
+      (let* ((entry (svref vec (+ pb 3))) (ty (admit entry)))
+        (when ty
+          (stat :iproj-hit)
+          (infer-open-put **infer-open** h e sub env mode entry)
+          ty)))))
+
+(defun infer-app-store (env sub e mode closed h pb mark ty)
+  "Memoize application type TY and its projection, returning TY."
+  (declare (type env env) (type sub sub) (type app e) (fixnum pb)
+           (type (and fixnum unsigned-byte) h))
+  (let ((entry (cons ty (if (or (not (eq mode :check)) (= **scoped** mark)) nil **uparams**))))
+    (if closed
+        (infer-closed-put **infer-closed** h e sub mode entry)
+        (let ((vec **infer-proj**))
+          (infer-open-put **infer-open** h e sub env mode entry)
+          (raw-set vec pb e) (raw-set vec (+ pb 1) sub) (raw-set vec (+ pb 2) env)
+          (raw-set vec (+ pb 3) entry) (raw-set vec (+ pb 4) mode)))
+    ty))
+
+(defun infer-app-spine (env sub e mode cp op)
+  "Infer E's head and arguments left to right through the argument arena."
+  (declare (type env env) (type sub sub) (type app e)
+           (type (unsigned-byte 64) cp op))
+  (labels ((infer-argument (ft a)
+             (let ((p (if (= (vkind ft) +pi+) ft (whnf ft))))
+               (unless (= (vkind p) +pi+) (kfail "function expected"))
+               (if (bvar-p a)
+                   ;; A variable: its value and type from one environment lookup.
+                   (let ((v (env-get env (bvar-idx a))))
+                     (when (eq mode :check)
+                       (let ((at (if (= (vkind v) +local+) (vlocal-type v) (vtype v))))
+                         (unless (def-eq at (vpi-dom p)) (kfail "application type mismatch"))))
+                     (inst-pi-memo p (if (uses-arg (vpi-body p)) v **dummy**)))
+                   (if (eq mode :check)
+                       ;; INFER and EV of A inline, sharing their memo key's hash.
+                       (flet ((check (at)
+                                (unless (def-eq at (vpi-dom p)) (kfail "application type mismatch"))))
+                         (declare (inline check))
+                         (if (= 0 (expr-bvr a))
+                             (let ((h (hfin (hfold cp (expr-hash a)))))
+                               (stat :infer)
+                               (check (or (infer-memo-probe :check
+                                            (infer-closed-get **infer-closed** h a sub :check)
+                                            (infer-closed-get **infer-closed** h a sub :only))
+                                          (if (app-p a)
+                                              (infer-app **empty-env** sub a :check t h)
+                                              (infer-slow env sub a :check t h))))
+                               (inst-pi-memo
+                                p (if (uses-arg (vpi-body p))
+                                      (ev-closed-memo sub a h)
+                                      **dummy**)))
+                             (let ((h (hfin (hfold op (expr-hash a)))))
+                               (stat :infer)
+                               (check (or (infer-memo-probe :check
+                                            (infer-open-get **infer-open** h a sub env :check)
+                                            (infer-open-get **infer-open** h a sub env :only))
+                                          (if (app-p a)
+                                              (infer-app env sub a :check nil h)
+                                              (infer-slow env sub a :check nil h))))
+                               (inst-pi-memo
+                                p (if (uses-arg (vpi-body p))
+                                      (ev-open-memo env sub a h)
+                                      **dummy**)))))
+                       (inst-pi-memo p (if (uses-arg (vpi-body p))
+                                           (ev-memo env sub a cp op)
+                                           **dummy**)))))))
+    (multiple-value-bind (f n) (app-spine e)
+      (with-args (args base end n)
+        (let ((y e))
+          (loop for i of-type fixnum from (1- end) downto base
+                do (raw-set args i (app-arg (truly-the app y)))
+                   (setf y (app-fn (truly-the app y)))))
+        (let* ((start base)
+               (ft (if (and (lam-p f) (eq mode :check))
+                       (prog1 (infer-redex env sub (binder-dom f) (binder-body f)
+                                           (svref args base))
+                         (setf start (1+ start)))
+                       (locally (declare (inline infer)) (infer env sub f mode)))))
+          (declare (fixnum start))
+          (loop for i of-type fixnum from start below end
+                do (setf ft (infer-argument ft (svref args i))))
+          ft)))))
+
 (defun infer-app (env sub e mode closed h)
-  "Infer the application E on a memo miss (see INFER-SLOW; ENV is empty when
-CLOSED).  The common spine uses bounded local recursion and no argument
-vector; especially deep spines finish iteratively in the argument arena."
-  (declare (type app e) (type (and fixnum unsigned-byte) h))
+  "Infer application E on a memo miss (see INFER-SLOW; ENV is empty when
+CLOSED).  Every spine is iterative and uses the shared argument arena."
+  (declare (type env env) (type sub sub) (type app e)
+           (type (and fixnum unsigned-byte) h))
   (tick)
   (stat :infer-miss)
   (let* ((pb (if closed 0 (* 5 (logand (hash2 (expr-hash e) (sub-id sub))
@@ -290,108 +390,9 @@ vector; especially deep spines finish iteratively in the argument arena."
          (op (env-prefix cp env))
          (mark **scoped**))
     (declare (fixnum pb))
-    (unless closed
-      (let ((vec **infer-proj**))
-        (stat :iproj)
-        (when (and (eq (svref vec pb) e) (eq (svref vec (+ pb 1)) sub)
-                   (not (and (eq (svref vec (+ pb 4)) :only) (eq mode :check)))
-                   (agree (svref vec (+ pb 2)) env (support e)))
-          (let* ((entry (svref vec (+ pb 3))) (ty (admit entry)))
-            (when ty
-              (stat :iproj-hit)
-              (infer-open-put **infer-open** h e sub env mode entry)
-              (return-from infer-app ty))))))
-    (labels ((infer-argument (ft a)
-               (let ((p (if (= (vkind ft) +pi+) ft (whnf ft))))
-                 (unless (= (vkind p) +pi+) (kfail "function expected"))
-                 (if (bvar-p a)
-                     ;; A variable: its value and type from one environment lookup.
-                     (let ((v (env-get env (bvar-idx a))))
-                       (when (eq mode :check)
-                         (let ((at (if (= (vkind v) +local+) (vlocal-type v) (vtype v))))
-                           (unless (def-eq at (vpi-dom p)) (kfail "application type mismatch"))))
-                       (inst-pi-memo p (if (uses-arg (vpi-body p)) v **dummy**)))
-                     (if (eq mode :check)
-                         ;; INFER and EV of A inline, sharing their memo key's hash.
-                         (flet ((check (at)
-                                  (unless (def-eq at (vpi-dom p)) (kfail "application type mismatch"))))
-                           (declare (inline check))
-                           (if (= 0 (expr-bvr a))
-                               (let ((h (hfin (hfold cp (expr-hash a)))))
-                                 (stat :infer)
-                                 (check (let ((entry (infer-closed-get **infer-closed** h a sub :check)))
-                                          (or (and entry (admit entry))
-                                              (if (app-p a)
-                                                  (infer-app **empty-env** sub a :check t h)
-                                                  (infer-slow env sub a :check t h)))))
-                                 (inst-pi-memo
-                                  p (if (uses-arg (vpi-body p))
-                                        (progn
-                                          (stat :ev-closed)
-                                          (or (eval-closed-get **eval-closed** h a sub)
-                                              (progn (stat :ev-closed-miss)
-                                                     (eval-closed-put **eval-closed** h a sub
-                                                                      (ev-miss **empty-env** sub a)))))
-                                        **dummy**)))
-                               (let ((h (hfin (hfold op (expr-hash a)))))
-                                 (stat :infer)
-                                 (check (let ((entry (infer-open-get **infer-open** h a sub env :check)))
-                                          (or (and entry (admit entry))
-                                              (if (app-p a)
-                                                  (infer-app env sub a :check nil h)
-                                                  (infer-slow env sub a :check nil h)))))
-                                 (inst-pi-memo
-                                  p (if (uses-arg (vpi-body p))
-                                        (progn
-                                          (stat :ev-open)
-                                          (or (eval-open-get **eval-open** h a sub env)
-                                              (progn (stat :ev-open-miss)
-                                                     (ev-open-miss env sub a h))))
-                                        **dummy**)))))
-                         (inst-pi-memo p (if (uses-arg (vpi-body p))
-                                             (ev-memo env sub a cp op)
-                                             **dummy**))))))
-             (wide (x)
-               (declare (type app x))
-               (let ((n 0) (f x))
-                 (declare (fixnum n))
-                 (loop while (app-p f) do (incf n) (setf f (app-fn (truly-the app f))))
-                 (with-args (args base end n)
-                   (let ((y x))
-                     (loop for i of-type fixnum from (1- end) downto base
-                           do (raw-set args i (app-arg (truly-the app y)))
-                              (setf y (app-fn (truly-the app y)))))
-                   (let ((start base) (ft nil))
-                     (declare (fixnum start))
-                     (setf ft
-                           (if (and (lam-p f) (eq mode :check))
-                               (prog1 (infer-redex env sub (binder-dom f) (binder-body f)
-                                                   (svref args base))
-                                 (setf start (1+ start)))
-                               (locally (declare (inline infer)) (infer env sub f mode))))
-                     (loop for i of-type fixnum from start below end
-                           do (setf ft (infer-argument ft (svref args i))))
-                     ft))))
-             (spine (x depth)
-               (declare (type app x) (fixnum depth))
-               (let ((f (app-fn x)) (a (app-arg x)))
-                 (if (and (lam-p f) (eq mode :check))
-                     (infer-redex env sub (binder-dom f) (binder-body f) a)
-                     (infer-argument (if (app-p f)
-                                         (if (= depth 128)
-                                             (wide f)
-                                             (spine f (1+ depth)))
-                                         (locally (declare (inline infer)) (infer env sub f mode)))
-                                     a)))))
-      (let* ((ty (spine e 0))
-             (entry (cons ty (if (or (not (eq mode :check)) (= **scoped** mark)) nil **uparams**))))
-        (if closed
-            (infer-closed-put **infer-closed** h e sub mode entry)
-            (let ((vec **infer-proj**))
-              (infer-open-put **infer-open** h e sub mode entry)
-              (raw-set vec pb e) (raw-set vec (+ pb 1) sub) (raw-set vec (+ pb 2) env)
-              (raw-set vec (+ pb 3) entry) (raw-set vec (+ pb 4) mode)))
-        ty))))
+    (or (and (not closed) (infer-app-projection env sub e mode h pb))
+        (infer-app-store env sub e mode closed h pb mark
+                         (infer-app-spine env sub e mode cp op)))))
 
 (defun nat-typed-p (ty)
   (and (const-p ty) (eq (const-name ty) *n-nat*)))

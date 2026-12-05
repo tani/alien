@@ -714,70 +714,18 @@ unchanged, for any other kind of line."
   (defun literal-word (str start width)
     "The little-endian word of the WIDTH bytes of STR from START."
     (declare (optimize (speed 1)))
-    (loop for j below width sum (ash (char-code (char str (+ start j))) (* 8 j))))
-  ;; Words of literals that take more than two MOVZ/MOVK instructions are
-  ;; loaded from **LITERAL-WORDS** instead; the macro LWORD assigns their
-  ;; indices while FAST-LINES is compiled.
-  (defvar *literal-words* (make-array 0 :element-type '(unsigned-byte 64) :adjustable t :fill-pointer t)))
-
-(sb-ext:defglobal **literal-words** (make-array 0 :element-type '(unsigned-byte 64)))
-(declaim (type (simple-array (unsigned-byte 64) (*)) **literal-words**))
-
-(defmacro lword (value)
-  "VALUE, an (UNSIGNED-BYTE 64) constant: inline when it has at most two
-non-zero 16-bit pieces, else read from the vector bound to LW."
-  (declare (optimize (speed 1)))
-  (if (<= (loop for k below 4 count (/= 0 (ldb (byte 16 (* 16 k)) value))) 2)
-      value
-      `(aref lw ,(or (position value *literal-words*)
-                     (vector-push-extend value *literal-words*)))))
-
-(defmacro vword (value)
-  "VALUE, an (UNSIGNED-BYTE 64) constant, read from the vector bound to LW
-(also when it would take only two instructions to build)."
-  (declare (optimize (speed 1)))
-  `(the (unsigned-byte 64)
-        (aref lw ,(or (position value *literal-words*)
-                      (vector-push-extend value *literal-words*)))))
+    (loop for j below width sum (ash (char-code (char str (+ start j))) (* 8 j)))))
 
 (declaim (inline digits8))
-(defun digits8 (x &optional (m2 6553601) (m3 42949672960001))
+(defun digits8 (x)
   "The value of eight decimal digits, one per byte of X (0-9 each, the most
 significant in the lowest byte): three multiplications, each folding
 adjacent groups (digits, pairs, quads).  Masks come before shifts so that
-every step stays in word arithmetic.  M2 and M3 are the second and third
-multipliers, which a caller may load from memory: one load instead of two
-instructions that build each."
-  (declare (type (unsigned-byte 64) x) (type (unsigned-byte 32) m2) (type (unsigned-byte 64) m3))
+every step stays in word arithmetic."
+  (declare (type (unsigned-byte 64) x))
   (let* ((d (ash (logand (* x 2561) #xff00ff00ff00ff00) -8))
-         (d (ash (logand (* d (the (unsigned-byte 32) m2)) #xffff0000ffff0000) -16)))
-    (ash (logand (* d (the (unsigned-byte 64) m3)) #xffffffffffffffff) -32)))
-
-(declaim (inline id-text))
-(defun id-text (n)
-  "The decimal digits of N as a little-endian word (the first digit in the
-lowest byte), its mask and the number of digits; for N of more than eight
-digits, a word and mask that match nothing."
-  (declare (fixnum n))
-  (if (< -1 n 100000000)
-      (multiple-value-bind (hi lo) (floor n 10000)
-        ;; Two 32-bit lanes of four digits, then four 16-bit lanes of two,
-        ;; then eight bytes of one: x/100 = (x*5243)>>19 below 43699, x/10 =
-        ;; (x*103)>>10 below 179, and no product leaves its lane.
-        (let* ((v (logior hi (ash lo 32)))
-               (q (logand (ash (logand (* v 5243) #xffffffffffffffff) -19) #x0000007F0000007F))
-               (v (logior q (logand (ash (logand (- v (* q 100)) #xffffffffffffffff) 16)
-                                    #xffffffffffffffff)))
-               (q (logand (ash (logand (* v 103) #xffffffffffffffff) -10) #x000F000F000F000F))
-               (v (logior q (logand (ash (logand (- v (* q 10)) #xffffffffffffffff) 8)
-                                    #xffffffffffffffff)))
-               ;; Leading zeros, at most seven.
-               (z (logand (sb-kernel:count-trailing-zeros (logior v #x0100000000000000)) -8)))
-          (declare (type (unsigned-byte 64) v q) (type (integer 0 56) z))
-          (values (ash (logior v #x3030303030303030) (- z))
-                  (ash #xffffffffffffffff (- z))
-                  (- 8 (ash z -3)))))
-      (values 1 0 8)))
+         (d (ash (logand (* d 6553601) #xffff0000ffff0000) -16)))
+    (ash (logand (* d 42949672960001) #xffffffffffffffff) -32)))
 
 (defun count-lines-between (buf start end)
   "The number of non-blank lines that begin in BUF[START, END]."
@@ -802,10 +750,8 @@ read, the slot LINE of ST holds its address."
   (let* ((ptr (sb-sys:vector-sap buf))
          (q (sb-sys:sap+ ptr pos))
          (end (sb-sys:sap+ ptr lim))
-         (n 0)
-         (lw **literal-words**))
-    (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n)
-             (type (simple-array (unsigned-byte 64) (*)) lw))
+         (n 0))
+    (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n))
     (macrolet ((fail () `(return-from fast-lines
                            (finish (sb-sys:int-sap (fast-state-line st)))))
                ;; The literal STR at Q, which then moves past it.  Words are
@@ -819,7 +765,7 @@ read, the slot LINE of ST holds its address."
                       ,@(cond ((> skip 0)
                                (loop for off = (min skip (- len 8)) then (min (+ off 8) (- len 8))
                                      collect `(unless (= (sb-sys:sap-ref-64 q ,off)
-                                                         (lword ,(literal-word str off 8)))
+                                                         ,(literal-word str off 8))
                                                 (fail))
                                      until (= off (- len 8))))
                               ((member len '(1 2 4))
@@ -828,11 +774,11 @@ read, the slot LINE of ST holds its address."
                                  `((unless (= (,ref q 0) ,(literal-word str 0 len)) (fail)))))
                               ((< len 8)
                                `((unless (= (logand (sb-sys:sap-ref-64 q 0) ,(1- (ash 1 (* 8 len))))
-                                            (lword ,(literal-word str 0 len)))
+                                            ,(literal-word str 0 len))
                                    (fail))))
                               (t (loop for off = 0 then (min (+ off 8) (- len 8))
                                        collect `(unless (= (sb-sys:sap-ref-64 q ,off)
-                                                           (lword ,(literal-word str off 8)))
+                                                           ,(literal-word str off 8))
                                                   (fail))
                                        until (= off (- len 8)))))
                       (setf q (sb-sys:sap+ q ,len)))))
@@ -845,7 +791,7 @@ read, the slot LINE of ST holds its address."
                                       #xf0f0f0f0f0f0f0f0)))
                     (declare (type (unsigned-byte 64) w x bad))
                     (if (zerop bad)
-                        (let ((v (digits8 x (vword 6553601) (vword 42949672960001)))
+                        (let ((v (digits8 x))
                               (c (logand (- (sb-sys:sap-ref-8 q 8) 48) #xffffffffffffffff)))
                           (declare (type (unsigned-byte 27) v) (type (unsigned-byte 64) c))
                           (if (< c 10)
@@ -859,8 +805,7 @@ read, the slot LINE of ST holds its address."
                           (when (= k 0) (fail))
                           (setf q (sb-sys:sap+ q k))
                           (digits8 (logand (ash x (- 64 (* 8 (truly-the (integer 1 7) k))))
-                                           #xffffffffffffffff)
-                                   (vword 6553601) (vword 42949672960001))))))
+                                           #xffffffffffffffff))))))
                ;; A decimal number of 1 to 18 digits (a fixnum, as JP-NUMBER
                ;; reads it), digit by digit: numeric name parts, which are
                ;; often hashes of 10 digits.
@@ -876,24 +821,13 @@ read, the slot LINE of ST holds its address."
                     (when (= k 0) (fail))
                     (setf q (sb-sys:sap+ q k))
                     v))
-               ;; The numbers of a list whose "[" Q has passed, and its "]".
-               (numlist ()
-                 `(if (= (sb-sys:sap-ref-8 q 0) 93)
-                      (progn (setf q (sb-sys:sap+ q 1)) '())
-                      (let ((items '()))
-                        (loop (push (num) items)
-                              (let ((c (sb-sys:sap-ref-8 q 0)))
-                                (setf q (sb-sys:sap+ q 1))
-                                (cond ((= c 44))
-                                      ((= c 93) (return (nreverse items)))
-                                      (t (fail))))))))
                (bi ()
                  `(let ((w (sb-sys:sap-ref-64 q 0)))
-                    (cond ((= w (lword ,(literal-word "default\"" 0 8)))
+                    (cond ((= w ,(literal-word "default\"" 0 8))
                            (setf q (sb-sys:sap+ q 8)) :default)
-                          ((= w (lword ,(literal-word "implicit" 0 8)))
+                          ((= w ,(literal-word "implicit" 0 8))
                            (lit "implicit\"") :implicit)
-                          ((= w (lword ,(literal-word "instImpl" 0 8)))
+                          ((= w ,(literal-word "instImpl" 0 8))
                            (lit "instImplicit\"") :inst-implicit)
                           (t (lit "strictImplicit\"") :strict-implicit))))
                ;; The end of the line: Q moves to the next one.
@@ -919,7 +853,138 @@ read, the slot LINE of ST holds its address."
                                     (itab-count tab) (1+ ,id)))))
                         (with-exprs imp ,children (expr-set imp ,id ,form)))))
                (set-name (id form) `(table-set (importer-names imp) ,id ,form "name"))
-               (set-level (id form) `(table-set (importer-levels imp) ,id ,form "level")))
+               (set-level (id form) `(table-set (importer-levels imp) ,id ,form "level"))
+               ;; Parse and import one canonical line, advancing Q.  Blank
+               ;; lines compensate for the count in the chunk loop.  Failure
+               ;; leaves the run without changing its partially read record.
+               (canonical-line ()
+                 `(let ((w (sb-sys:sap-ref-64 q 0)))
+                    (declare (type (unsigned-byte 64) w))
+                    (cond
+                    ((= w #.(literal-word "{\"app\":{" 0 8))
+                     ;; {"app":{"arg":A,"fn":F},"ie":I}: most lines.
+                     (lit "{\"app\":{\"arg\":" 8)
+                     (let ((a (num))) (lit ",\"fn\":")
+                       (let ((f (num))) (lit "},\"ie\":")
+                         (let ((id (num))) (eol "}")
+                           (store id ((f* fi f) (a* ai a)) (raw-app f* fi a* ai))))))
+                    ((= (logand w #xff) 10)       ; a blank line
+                     (setf q (sb-sys:sap+ q 1))
+                     (decf n))
+                    ((= w #.(literal-word "{\"forall" 0 8))
+                     ;; {"forallE":{"binderInfo":"..","body":B,"name":N,"type":T},"ie":I}
+                     (lit "{\"forallE\":{\"binderInfo\":\"" 8)
+                     (let ((b (bi))) (lit ",\"body\":")
+                       (let ((body (num))) (lit ",\"name\":")
+                         (let ((nm (num))) (lit ",\"type\":")
+                           (let ((ty (num))) (lit "},\"ie\":")
+                             (let ((id (num))) (eol "}")
+                               (let ((bname (imp-name imp nm)))
+                                 (store id ((d di ty) (bd bdi body)) (raw-pi d di bd bdi bname b)))))))))
+                    ((= (logand w #xffffffffffff) #.(literal-word "{\"ie\":" 0 6))
+                     (setf q (sb-sys:sap+ q 6))
+                     (let ((id (num)))
+                       (case (sb-sys:sap-ref-8 q 3)
+                         (97                  ; ,"lam":{"binderInfo":"..","body":B,"name":N,"type":T}}
+                          (lit ",\"lam\":{\"binderInfo\":\"")
+                          (let ((b (bi))) (lit ",\"body\":")
+                            (let ((body (num))) (lit ",\"name\":")
+                              (let ((nm (num))) (lit ",\"type\":")
+                                (let ((ty (num))) (eol "}}")
+                                  (let ((bname (imp-name imp nm)))
+                                    (store id ((d di ty) (bd bdi body)) (raw-lam d di bd bdi bname b))))))))
+                         (111                 ; ,"sort":L}
+                          (lit ",\"sort\":")
+                          (let ((l (num))) (eol "}")
+                            (expr-set imp id (mk-sort (imp-level imp l)))))
+                         (114                 ; ,"proj":{"idx":K,"struct":S,"typeName":T}}
+                          (lit ",\"proj\":{\"idx\":")
+                          (let ((k (num))) (lit ",\"struct\":")
+                            (let ((s (num))) (lit ",\"typeName\":")
+                              (let ((tn (num))) (eol "}}")
+                                (let ((sname (imp-name imp tn)))
+                                  (store id ((st* si s)) (raw-proj sname k st* si)))))))
+                         (101                 ; ,"letE":{"body":B,"name":N,"nondep":..,"type":T,"value":V}}
+                          (lit ",\"letE\":{\"body\":")
+                          (let ((body (num))) (lit ",\"name\":")
+                            (let ((nm (num))) (lit ",\"nondep\":")
+                              (if (= (sb-sys:sap-ref-8 q 0) 116) (lit "true") (lit "false"))
+                              (lit ",\"type\":")
+                              (let ((ty (num))) (lit ",\"value\":")
+                                (let ((v (num))) (eol "}}")
+                                  (let ((bname (imp-name imp nm)))
+                                    (store id ((ty* ti ty) (v* vi v) (bd bdi body))
+                                           (raw-let ty* ti v* vi bd bdi bname))))))))
+                         (t (fail)))))
+                    ((= w #.(literal-word "{\"bvar\":" 0 8))
+                     ;; {"bvar":K,"ie":I}
+                     (setf q (sb-sys:sap+ q 8))
+                     (let ((k (num))) (lit ",\"ie\":")
+                       (let ((id (num))) (eol "}")
+                         (expr-set imp id (mk-bvar k)))))
+                    ((= w #.(literal-word "{\"const\"" 0 8))
+                     ;; {"const":{"name":N,"us":[..]},"ie":I}
+                     (lit "{\"const\":{\"name\":" 8)
+                     (let ((nm (num)) (us '())) (lit ",\"us\":[")
+                       (unless (= (sb-sys:sap-ref-8 q 0) 93)
+                         (loop (push (num) us)
+                               (if (= (sb-sys:sap-ref-8 q 0) 44) (setf q (sb-sys:sap+ q 1)) (return))))
+                       (lit "]},\"ie\":")
+                       (let ((id (num))) (eol "}")
+                         (expr-set imp id (mk-const (imp-name imp nm)
+                                                    (let ((ls '()))
+                                                      (dolist (u us ls) (push (imp-level imp u) ls))))))))
+                    ((= (logand w #xffffffffffff) #.(literal-word "{\"in\":" 0 6))
+                     ;; {"in":I,"str":{"pre":P,"str":"S"}} / {"in":I,"num":{"i":K,"pre":P}}
+                     (setf q (sb-sys:sap+ q 6))
+                     (let ((id (num)))
+                       (case (sb-sys:sap-ref-8 q 2)
+                         (115
+                          (lit ",\"str\":{\"pre\":")
+                          (let ((pre (num))) (lit ",\"str\":\"")
+                            (let ((s0 q) (len 0) (ascii t))
+                              (declare (fixnum len))
+                              (loop (let ((c (sb-sys:sap-ref-8 q len)))
+                                      (cond ((= c 34) (return))
+                                            ((or (= c 92) (= c 10)) (fail))
+                                            ((>= c 128) (setf ascii nil)))
+                                      (incf len)))
+                              (setf q (sb-sys:sap+ q len))
+                              (eol "\"}}")
+                              (let ((str (if ascii
+                                             (let ((s (make-string len :element-type 'character)))
+                                               (dotimes (j len s)
+                                                 (setf (schar s j) (code-char (sb-sys:sap-ref-8 s0 j)))))
+                                             (let ((o (sb-sys:sap- s0 ptr)))
+                                               (sb-ext:octets-to-string buf :start o :end (+ o len)
+                                                                            :external-format :utf-8)))))
+                                (set-name id (mk-name (imp-name imp pre) str))))))
+                         (110
+                          (lit ",\"num\":{\"i\":")
+                          (let ((k (long-num))) (lit ",\"pre\":")
+                            (let ((pre (num))) (eol "}}")
+                              (set-name id (mk-name (imp-name imp pre) k)))))
+                         (t (fail)))))
+                    ((= (logand w #xffffffffffff) #.(literal-word "{\"il\":" 0 6))
+                     ;; {"il":I,"succ":X} / "param" / "max":[A,B] / "imax"
+                     (setf q (sb-sys:sap+ q 6))
+                     (let ((id (num)))
+                       (case (sb-sys:sap-ref-8 q 2)
+                         (115 (lit ",\"succ\":")
+                              (let ((x (num))) (eol "}") (set-level id (mk-succ (imp-level imp x)))))
+                         (112 (lit ",\"param\":")
+                              (let ((x (num))) (eol "}") (set-level id (mk-param (imp-name imp x)))))
+                         (109 (lit ",\"max\":[")
+                              (let ((a (num))) (lit ",")
+                                (let ((b (num))) (eol "]}")
+                                  (set-level id (mk-max-core (imp-level imp a) (imp-level imp b))))))
+                         (105 (lit ",\"imax\":[")
+                              (let ((a (num))) (lit ",")
+                                (let ((b (num))) (eol "]}")
+                                  (set-level id (mk-imax-core (imp-level imp a) (imp-level imp b))))))
+                         (t (fail)))))
+                    (t (fail)))
+                    t)))
       (flet ((finish (&optional (at q))
                ;; AT: the line to return to, which a failed line has left in ST.
                (setf (fast-state-line st) 0)
@@ -928,205 +993,9 @@ read, the slot LINE of ST holds its address."
         (loop
           (unless (sb-sys:sap< q end) (return (finish)))
           (setf (fast-state-line st) (sb-sys:sap-int q))
-          (let ((w (sb-sys:sap-ref-64 q 0)))
-            (declare (type (unsigned-byte 64) w))
-            (cond
-              ((= w (lword #.(literal-word "{\"app\":{" 0 8)))
-               ;; {"app":{"arg":A,"fn":F},"ie":I}: most lines, read by an
-               ;; inner loop while they follow each other.  It keeps the
-               ;; expression table in registers, and the text of its next
-               ;; id (COUNT) in PW/PM/PL: an id with that text is COUNT.
-               (let* ((tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab))
-                      (top (ash (length vec) -1)))
-                 (declare (fixnum count top))
-                 (multiple-value-bind (pw pm pl) (id-text count)
-                   (declare (type (unsigned-byte 64) pw pm) (type (integer 1 8) pl))
-                   (loop
-                     (unless (= (sb-sys:sap-ref-64 q 6) (lword #.(literal-word ":{\"arg\":" 0 8))) (fail))
-                     (setf q (sb-sys:sap+ q 14))
-                     (let ((a (num))) (lit ",\"fn\":")
-                       (let ((f (num))) (lit "},\"ie\":")
-                         (if (and (= (logand (sb-sys:sap-ref-64 q 0) pm) pw)
-                                  (= (sb-sys:sap-ref-16 q pl) #.(+ 125 (* 10 256))) ; "}\n"
-                                  (< count top) (< a count) (< f count))
-                             (let ((f* (svref vec (* 2 f))) (a* (svref vec (* 2 a))))
-                               (setf q (sb-sys:sap+ q (+ pl 2)))
-                               (unless (and f* a*) (kfail "undefined expr id ~D" (if f* a f)))
-                               (let ((e (raw-app f* (the (unsigned-byte 62) (svref vec (1+ (* 2 f))))
-                                                 a* (the (unsigned-byte 62) (svref vec (1+ (* 2 a)))))))
-                                 (setf (svref vec (* 2 count)) e
-                                       (svref vec (1+ (* 2 count))) (expr-info e)
-                                       count (1+ count)
-                                       (itab-count tab) count))
-                               ;; The text of the new COUNT: add one to the
-                               ;; last digit unless it is a 9.
-                               (let ((s (* 8 (1- pl))))
-                                 (if (< (ldb (byte 8 s) pw) #x39)
-                                     (setf pw (+ pw (ash 1 s)))
-                                     (multiple-value-setq (pw pm pl) (id-text count)))))
-                             (let ((id (num))) (eol "}")
-                               (store id ((f* fi f) (a* ai a)) (raw-app f* fi a* ai))
-                               (setf tab (importer-exprs imp) vec (itab-vec tab) count (itab-count tab)
-                                     top (ash (length vec) -1))
-                               (multiple-value-setq (pw pm pl) (id-text count))))))
-                     (incf n)
-                     (unless (and (sb-sys:sap< q end)
-                                  (= (sb-sys:sap-ref-64 q 0) (lword #.(literal-word "{\"app\":{" 0 8))))
-                       (return))
-                     (setf (fast-state-line st) (sb-sys:sap-int q)))))
-               (decf n))                ; counted again by the outer loop
-              ((= (logand w #xff) 10)       ; a blank line
-               (setf q (sb-sys:sap+ q 1))
-               (decf n))
-              ((= w (lword #.(literal-word "{\"forall" 0 8)))
-               ;; {"forallE":{"binderInfo":"..","body":B,"name":N,"type":T},"ie":I}
-               (lit "{\"forallE\":{\"binderInfo\":\"" 8)
-               (let ((b (bi))) (lit ",\"body\":")
-                 (let ((body (num))) (lit ",\"name\":")
-                   (let ((nm (num))) (lit ",\"type\":")
-                     (let ((ty (num))) (lit "},\"ie\":")
-                       (let ((id (num))) (eol "}")
-                         (let ((bname (imp-name imp nm)))
-                           (store id ((d di ty) (bd bdi body)) (raw-pi d di bd bdi bname b)))))))))
-              ((= (logand w #xffffffffffff) (lword #.(literal-word "{\"ie\":" 0 6)))
-               (setf q (sb-sys:sap+ q 6))
-               (let ((id (num)))
-                 (case (sb-sys:sap-ref-8 q 3)
-                   (97                  ; ,"lam":{"binderInfo":"..","body":B,"name":N,"type":T}}
-                    (lit ",\"lam\":{\"binderInfo\":\"")
-                    (let ((b (bi))) (lit ",\"body\":")
-                      (let ((body (num))) (lit ",\"name\":")
-                        (let ((nm (num))) (lit ",\"type\":")
-                          (let ((ty (num))) (eol "}}")
-                            (let ((bname (imp-name imp nm)))
-                              (store id ((d di ty) (bd bdi body)) (raw-lam d di bd bdi bname b))))))))
-                   (111                 ; ,"sort":L}
-                    (lit ",\"sort\":")
-                    (let ((l (num))) (eol "}")
-                      (expr-set imp id (mk-sort (imp-level imp l)))))
-                   (114                 ; ,"proj":{"idx":K,"struct":S,"typeName":T}}
-                    (lit ",\"proj\":{\"idx\":")
-                    (let ((k (num))) (lit ",\"struct\":")
-                      (let ((s (num))) (lit ",\"typeName\":")
-                        (let ((tn (num))) (eol "}}")
-                          (let ((sname (imp-name imp tn)))
-                            (store id ((st* si s)) (raw-proj sname k st* si)))))))
-                   (101                 ; ,"letE":{"body":B,"name":N,"nondep":..,"type":T,"value":V}}
-                    (lit ",\"letE\":{\"body\":")
-                    (let ((body (num))) (lit ",\"name\":")
-                      (let ((nm (num))) (lit ",\"nondep\":")
-                        (if (= (sb-sys:sap-ref-8 q 0) 116) (lit "true") (lit "false"))
-                        (lit ",\"type\":")
-                        (let ((ty (num))) (lit ",\"value\":")
-                          (let ((v (num))) (eol "}}")
-                            (let ((bname (imp-name imp nm)))
-                              (store id ((ty* ti ty) (v* vi v) (bd bdi body))
-                                     (raw-let ty* ti v* vi bd bdi bname))))))))
-                   (t (fail)))))
-              ((= w (lword #.(literal-word "{\"bvar\":" 0 8)))
-               ;; {"bvar":K,"ie":I}
-               (setf q (sb-sys:sap+ q 8))
-               (let ((k (num))) (lit ",\"ie\":")
-                 (let ((id (num))) (eol "}")
-                   (expr-set imp id (mk-bvar k)))))
-              ((= w (lword #.(literal-word "{\"const\"" 0 8)))
-               ;; {"const":{"name":N,"us":[..]},"ie":I}
-               (lit "{\"const\":{\"name\":" 8)
-               (let ((nm (num)) (us '())) (lit ",\"us\":[")
-                 (unless (= (sb-sys:sap-ref-8 q 0) 93)
-                   (loop (push (num) us)
-                         (if (= (sb-sys:sap-ref-8 q 0) 44) (setf q (sb-sys:sap+ q 1)) (return))))
-                 (lit "]},\"ie\":")
-                 (let ((id (num))) (eol "}")
-                   (expr-set imp id (mk-const (imp-name imp nm)
-                                              (let ((ls '()))
-                                                (dolist (u us ls) (push (imp-level imp u) ls))))))))
-              ((= (logand w #xffffffffffff) (lword #.(literal-word "{\"in\":" 0 6)))
-               ;; {"in":I,"str":{"pre":P,"str":"S"}} / {"in":I,"num":{"i":K,"pre":P}}
-               (setf q (sb-sys:sap+ q 6))
-               (let ((id (num)))
-                 (case (sb-sys:sap-ref-8 q 2)
-                   (115
-                    (lit ",\"str\":{\"pre\":")
-                    (let ((pre (num))) (lit ",\"str\":\"")
-                      (let ((s0 q) (len 0) (ascii t))
-                        (declare (fixnum len))
-                        (loop (let ((c (sb-sys:sap-ref-8 q len)))
-                                (cond ((= c 34) (return))
-                                      ((or (= c 92) (= c 10)) (fail))
-                                      ((>= c 128) (setf ascii nil)))
-                                (incf len)))
-                        (setf q (sb-sys:sap+ q len))
-                        (eol "\"}}")
-                        (let ((str (if ascii
-                                       (let ((s (make-string len :element-type 'character)))
-                                         (dotimes (j len s)
-                                           (setf (schar s j) (code-char (sb-sys:sap-ref-8 s0 j)))))
-                                       (let ((o (sb-sys:sap- s0 ptr)))
-                                         (sb-ext:octets-to-string buf :start o :end (+ o len)
-                                                                      :external-format :utf-8)))))
-                          (set-name id (mk-name (imp-name imp pre) str))))))
-                   (110
-                    (lit ",\"num\":{\"i\":")
-                    (let ((k (long-num))) (lit ",\"pre\":")
-                      (let ((pre (num))) (eol "}}")
-                        (set-name id (mk-name (imp-name imp pre) k)))))
-                   (t (fail)))))
-              ((= (logand w #xffffffffffff) (lword #.(literal-word "{\"il\":" 0 6)))
-               ;; {"il":I,"succ":X} / "param" / "max":[A,B] / "imax"
-               (setf q (sb-sys:sap+ q 6))
-               (let ((id (num)))
-                 (case (sb-sys:sap-ref-8 q 2)
-                   (115 (lit ",\"succ\":")
-                        (let ((x (num))) (eol "}") (set-level id (mk-succ (imp-level imp x)))))
-                   (112 (lit ",\"param\":")
-                        (let ((x (num))) (eol "}") (set-level id (mk-param (imp-name imp x)))))
-                   (109 (lit ",\"max\":[")
-                        (let ((a (num))) (lit ",")
-                          (let ((b (num))) (eol "]}")
-                            (set-level id (mk-max-core (imp-level imp a) (imp-level imp b))))))
-                   (105 (lit ",\"imax\":[")
-                        (let ((a (num))) (lit ",")
-                          (let ((b (num))) (eol "]}")
-                            (set-level id (mk-imax-core (imp-level imp a) (imp-level imp b))))))
-                   (t (fail)))))
-              ;; Theorems and definitions: the plist JP-OBJECT would make
-              ;; goes to IMPORT-DECL.  Other hints and safeties, and the
-              ;; other declarations, take the generic reader.
-              ((= w (lword #.(literal-word "{\"thm\":{" 0 8)))
-               ;; {"thm":{"all":[..],"levelParams":[..],"name":N,"type":T,"value":V}}
-               (lit "{\"thm\":{\"all\":[" 8)
-               (let ((all (numlist))) (lit ",\"levelParams\":[")
-                 (let ((lps (numlist))) (lit ",\"name\":")
-                   (let ((nm (num))) (lit ",\"type\":")
-                     (let ((ty (num))) (lit ",\"value\":")
-                       (let ((v (num))) (eol "}}")
-                         (push (import-decl imp :thm (list :all all :levelParams lps :name nm :type ty :value v))
-                               (importer-decls imp))))))))
-              ((= w (lword #.(literal-word "{\"def\":{" 0 8)))
-               ;; {"def":{"all":[..],"hints":H,"levelParams":[..],"name":N,"safety":"safe","type":T,"value":V}}
-               (lit "{\"def\":{\"all\":[" 8)
-               (let ((all (numlist))) (lit ",\"hints\":")
-                 (let ((h (case (sb-sys:sap-ref-8 q 1)
-                            (34 (lit "{\"regular\":")
-                                (let ((k (num))) (lit "}") (list :regular k)))
-                            (97 (lit "\"abbrev\"") "abbrev")
-                            (111 (lit "\"opaque\"") "opaque")
-                            (t (fail)))))
-                   (lit ",\"levelParams\":[")
-                   (let ((lps (numlist))) (lit ",\"name\":")
-                     (let ((nm (num))) (lit ",\"safety\":\"safe\",\"type\":")
-                       (let ((ty (num))) (lit ",\"value\":")
-                         (let ((v (num))) (eol "}}")
-                           (push (import-decl imp :def (list :all all :hints h :levelParams lps :name nm
-                                                             :safety "safe" :type ty :value v))
-                                 (importer-decls imp)))))))))
-              (t (fail))))
+          (canonical-line)
           (incf n))))))
 
-;; The words LWORD assigned while FAST-LINES was compiled.
-(macrolet ((literal-words () (coerce *literal-words* '(simple-array (unsigned-byte 64) (*)))))
-  (setf **literal-words** (literal-words)))
 
 ;;; The file is read in chunks.  Each chunk is cut after its last newline and
 ;;; followed by +BUFFER-PADDING+ newlines, so the line matchers may read a

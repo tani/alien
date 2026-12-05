@@ -1,12 +1,12 @@
 (defpackage #:clean/src/cli/main
   (:use #:common-lisp)
   (:import-from #:clean
-                #:*anonymous* #:*check-cache* #:*check-token* #:*const-input-tab*
+                #:*anonymous* #:*check-cache* #:*check-token*
                 #:*const-tab* #:*const-type-cache* #:*const-value-cache* #:*eqv-cache*
                 #:*fail-cache* #:*fvar-counter* #:*fvar-depth* #:*g-check-cache*
                 #:*g-eqv-cache* #:*g-infer-only-cache* #:*g-whnf-cache*
                 #:*global-const-type-cache* #:*global-const-value-cache* #:*import-arena*
-                #:*infer-cache* #:*infer-only-cache* #:*input-levels* #:*input-tab*
+                #:*infer-cache* #:*infer-only-cache* #:*input-levels*
                 #:*intern-perm* #:*leq-cache* #:*level-table* #:*level-zero*
                 #:*lparams* #:*materialize-cache* #:*memo-pool* #:*name-count*
                 #:*name-counter* #:*name-table* #:*normalize-cache* #:*occurs-cache*
@@ -152,8 +152,8 @@ declarations that take longer than this many seconds.")
         (name-decl *anonymous*) nil
         *level-table* (make-hash-table :test 'eql) *input-levels* nil
         *normalize-cache* (make-hash-table :test 'eq) *leq-cache* (make-hash-table :test 'eql)
-        *perm-tab* (make-htab (expt 2 16)) *temp-tab* (make-htab 4096 t) *input-tab* nil
-        *const-tab* (make-htab 1024) *const-input-tab* nil
+        *perm-tab* (make-htab (expt 2 16)) *temp-tab* (make-htab 4096 t)
+        *const-tab* (make-htab 1024)
         *recent-applications* nil *fvar-counter* 0
         *memo-pool* (make-array 8 :adjustable t :fill-pointer 0)
         *subst-cache* (make-subst-cache) *subst-tags* (make-subst-tags)

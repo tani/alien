@@ -145,7 +145,7 @@ ordered by frequency is cheaper."
   (n 0 :type unsigned-byte))
 
 (defstruct (vstr (:include val) (:constructor %vstr (bits s)) (:copier nil) (:predicate nil))
-  (s "" :type simple-string))
+  (s (make-string 0 :element-type 'character) :type (simple-array character (*))))
 
 ;;; Neutrals: a head (a constant, a local or a projection) or an application
 ;;; of one to arguments.  Each keeps memos of its weak head normal forms and
@@ -337,54 +337,36 @@ ordered by frequency is cheaper."
   (limit 0 :type fixnum)                ; the count at which it grows
   (log nil))                            ; see MTAB-CLEAR
 
-;;; The entries each session table held at the last declaration, so the
-;;; next session starts with room for as many instead of regrowing.  Sized
-;;; by the count, not by the size it grew to: growth overshoots up to 8x,
-;;; and the tables take their room (and their zeroing) from the worker
-;;; arena.  On the heap: the tables themselves go with their arena.
-(defglobal **last-counts** (make-array 32 :element-type 'fixnum :initial-element 0))
-(declaim (type (simple-array fixnum (32)) **last-counts**))
-(defglobal **hinted** #() simple-vector) ; the tables by hint index, or 0
+;;; The entries each session table held at the last session handoff let the
+;;; next session start with enough room instead of regrowing.  Remember the
+;;; counts, not the capacities, so growth overshoot does not accumulate.
+;;; DEFINE-SESSION-ROOTS below derives these arrays' common size and indices.
 
 (defun make-mtab (stride &optional (entries 1024))
+  (declare (type (unsigned-byte 4) stride) (type (unsigned-byte 48) entries))
   (%make-mtab (make-array (* stride entries) :initial-element 0) (1- entries) stride))
 
 (defun mtab-grow (tab)
   (stat :grow)
   #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" (mtab-stride tab) (* 2 (1+ (mtab-mask tab))) (mtab-count tab))
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
-         (n (* (if (< (mtab-mask tab) (ash 1 21)) 8 2) (1+ (mtab-mask tab)))) (mask (1- n))
+         (n (* 2 (1+ (mtab-mask tab)))) (mask (1- n))
          (new (in-table-arena (make-array (* stride n) :initial-element 0))))
     (declare (simple-vector old new) (fixnum stride n mask))
     (when (mtab-log tab) (setf (aref (the mtab-log (mtab-log tab)) 0) (1+ +log+)))
-    ;; One copy of the loop per stride, so that entry offsets are constants
-    ;; and an entry is copied by straight-line loads and stores.
-    (macrolet ((rehash (st)
-                 `(let ((end (length old)) (dmask (* mask ,st)))
-                    (declare (fixnum end dmask))
-                    (loop for b of-type fixnum from 0 below end by ,st
-                          do (let ((h (svref old b)))
-                               (unless (eql h 0)
-                                 (stat :grow-slots)
-                                 (let ((d (* (logand (the fixnum h) mask) ,st)))
-                                   (declare (fixnum d))
-                                   (loop until (eql (svref new d) 0)
-                                         do (stat :grow-probe)
-                                            (setf d (if (= d dmask) 0 (+ d ,st))))
-                                   (raw-set new d h)
-                                   ,@(loop for k from 1 below st
-                                           collect `(raw-set new (+ d ,k) (svref old (+ b ,k)))))))))))
-      (case stride
-        (2 (rehash 2)) (3 (rehash 3)) (4 (rehash 4)) (5 (rehash 5)) (6 (rehash 6)) (7 (rehash 7))
-        (t (loop for b of-type fixnum from 0 below (length old) by stride
-                 for h = (svref old b)
-                 unless (eql h 0)
-                   do (let ((i (logand (the fixnum h) mask)))
-                        (declare (fixnum i))
-                        (loop until (eql (svref new (* i stride)) 0) do (setf i (logand (1+ i) mask)))
-                        (let ((d (* i stride)))
-                          (declare (fixnum d))
-                          (dotimes (k stride) (raw-set new (+ d k) (svref old (+ b k))))))))))
+    (loop for b of-type fixnum from 0 below (length old) by stride
+          for h = (svref old b)
+          unless (eql h 0)
+            do (stat :grow-slots)
+               (let ((i (logand (the fixnum h) mask)))
+                 (declare (fixnum i))
+                 (loop until (eql (svref new (* i stride)) 0)
+                       do (stat :grow-probe)
+                          (setf i (logand (1+ i) mask)))
+                 (let ((d (* i stride)))
+                   (declare (fixnum d))
+                   (dotimes (k stride)
+                     (raw-set new (+ d k) (svref old (+ b k)))))))
     (setf (mtab-vec tab) new (mtab-mask tab) mask (mtab-limit tab) (grow-limit mask))))
 
 (defun mtab-clear (tab)
@@ -406,7 +388,7 @@ ordered by frequency is cheaper."
 SPEC is NAME, or (NAME :BARRIER T) for a table that may live on the heap
 (stores into the others skip the card mark), or (NAME :LOG T) for a table
 that logs its first entries for MTAB-CLEAR.  Each key is a variable or
-(VARIABLE TEST); the default test is EQ."
+(VARIABLE TEST TYPE); TEST defaults to EQ and TYPE may be omitted."
   (let* ((name (if (consp spec) (first spec) spec))
          (barrier (and (consp spec) (getf (rest spec) :barrier)))
          (logged (and (consp spec) (getf (rest spec) :log)))
@@ -414,6 +396,7 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
          (n (length keys)) (stride (+ n 2))
          (vars (mapcar (lambda (k) (if (consp k) (first k) k)) keys))
          (tests (mapcar (lambda (k) (if (consp k) (second k) 'eq)) keys))
+         (types (mapcar (lambda (k) (and (consp k) (third k))) keys))
          (get (symbolicate name "-GET")) (put (symbolicate name "-PUT"))
          (make (symbolicate "MAKE-" name)))
     `(progn
@@ -424,7 +407,8 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
            tab))
        (declaim (inline ,get))
        (defun ,get (%tab %h ,@vars)
-         (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h))
+         (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h)
+                ,@(loop for v in vars for ty in types when ty collect `(type ,ty ,v)))
          (let* ((%h (tag-hash %h)) (%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
            (declare (fixnum %i %mask) (simple-vector %vec))
            (loop (let* ((%b (* %i ,stride)) (%eh (svref %vec %b)))
@@ -436,7 +420,8 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
                           (return (svref %vec (+ %b ,(1+ n)))))))
                  (setf %i (logand (1+ %i) %mask)))))
        (defun ,put (%tab %h ,@vars %value)
-         (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h))
+         (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h)
+                ,@(loop for v in vars for ty in types when ty collect `(type ,ty ,v)))
          (when (>= (mtab-count %tab) (mtab-limit %tab)) (mtab-grow %tab))
          (let* ((%h (tag-hash %h)) (%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
            (declare (fixnum %i %mask) (simple-vector %vec))
@@ -488,7 +473,7 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
 (define-mtab sorts level)
 (define-mtab consts name (levels levels=))
 (define-mtab nats (n nat=))
-(define-mtab strs (s string=))
+(define-mtab strs (s string= (simple-array character (*))))
 (define-mtab projs name idx struct)
 (define-mtab lams dom env sub body typed)
 (define-mtab subs (params levels=) (levels levels=))
@@ -517,54 +502,114 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
 ;;; ------------------------------------------------------------------
 ;;; Checker state
 
-(defglobal **sorts** nil)
-(defglobal **consts** nil)
-(defglobal **nats** nil)
-(defglobal **strs** nil)
-(defglobal **projs** nil)
-(defglobal **lams** nil)
-(defglobal **apps** nil)
-(defglobal **frames** nil)
-(defglobal **subs** nil)
-(defglobal **lazies** nil)
-(defglobal **eval-closed** nil)
-(defglobal **eval-open** #() simple-vector)
-(defglobal **infer-closed** nil)
-(defglobal **infer-open** nil)
-(defglobal **verdicts** nil)
-(defglobal **fails** nil)
-(defglobal **conv-locals** nil)
-(defglobal **arg-masks** nil)
-(defglobal **rec-rules** nil)
-(defglobal **included** nil)
-(defglobal **uparams-lists** nil)
-(defglobal **rec-inducts** nil)
-(defglobal **env-cache** #() simple-vector)
-(defglobal **inst-cache** #() simple-vector)
-(defglobal **prune-cache** #() simple-vector)
-;; Open applications by the environment they were last evaluated (inferred)
-;; in: [expr sub env value] ([expr sub env entry mode]), direct-mapped.
-(defglobal **eval-proj** #() simple-vector)
-(defglobal **infer-proj** #() simple-vector)
+;;; A few cold-start size classes replace independently tuned multipliers.
+;;; Rarely populated tables start small; the busy value and memo tables keep
+;;; the capacities used by a normal large run.  Session history adapts them.
+(defconstant +table-rare+ 64)
+(defconstant +table-tiny+ 256)
+(defconstant +table-small+ 1024)
+(defconstant +table-medium+ 65536)
+(defconstant +table-large+ 262144)
+(defconstant +table-huge+ 1048576)
+
+(defun hinted-table-size (minimum count)
+  "The least power-of-two multiple of MINIMUM whose growth limit holds COUNT."
+  (declare (type (unsigned-byte 48) minimum) (type (unsigned-byte 40) count))
+  (let ((entries minimum))
+    (declare (type (unsigned-byte 48) entries))
+    (loop until (> (ash entries -1) count)
+          do (setf entries (ash entries 1)))
+    entries))
+
+(defmacro sized (hint make n)
+  "MAKE a table with at least N entries, using HINT's previous count to avoid
+regrowth.  Hint indices are generated by DEFINE-SESSION-ROOTS."
+  (let ((tab (gensym "TAB")) (count (gensym "COUNT")))
+    `(let ((,count (aref **last-counts** ,hint)))
+       (declare (type (unsigned-byte 40) ,count))
+       (let ((,tab (,make (hinted-table-size ,n ,count))))
+         (setf (svref **hinted** ,hint) ,tab)
+         ,tab))))
+
+(defmacro define-session-roots (&rest specs)
+  "Define the session roots in SPECS and their common reset/release operations.
+Each spec is (NAME MAKE :ENTRIES n :HINT t :EMPTY value :TYPE type).  MAKE is
+a constructor name or a complete allocation form.  A hinted table's index is
+its position among the hinted specs; no numeric index or unrelated size is
+repeated elsewhere.  EMPTY is both the load-time and released value."
+  (let ((definitions '()) (resets '()) (releases '()) (hint-count 0))
+    (declare (type (unsigned-byte 8) hint-count))
+    (dolist (spec specs)
+      (destructuring-bind (name make &key (entries nil entries-p) hint (empty nil) type) spec
+        (let ((root (symbolicate "**" name "**")))
+          (push `(defglobal ,root ,empty ,@(when type (list type))) definitions)
+          (push (list root
+                      (cond (hint `(sized ,hint-count ,make ,entries))
+                            ((consp make) make)
+                            (entries-p `(,make ,entries))
+                            (t `(,make))))
+                resets)
+          (push (list root empty) releases)
+          (when hint (incf hint-count)))))
+    `(progn
+       (defglobal **last-counts**
+         (make-array ,hint-count :element-type 'fixnum :initial-element 0))
+       (declaim (type (simple-array fixnum (,hint-count)) **last-counts**))
+       (defglobal **hinted** #() simple-vector) ; tables by derived hint, or 0
+       ,@(nreverse definitions)
+       (defun reset-session-roots ()
+         (setf **hinted** (make-array ,hint-count :initial-element 0)
+               ,@(loop for (root value) in (nreverse resets)
+                       append `(,root ,value))))
+       (defun release-session-roots ()
+         (setf **hinted** #()
+               ,@(loop for (root value) in (nreverse releases)
+                       append `(,root ,value)))))))
+
 (defconstant +eval-proj-bits+ 18)
 (defconstant +infer-proj-bits+ 20)
-(defglobal **level-subst** nil)         ; (level, sub) -> level
-;; Scratch for TRIM-MASK's frames (at most +MASK-BITS+ slots), in the
-;; session's arena.
-(defglobal **trim-buf** #() simple-vector)
 
-;;; The argument stack: application spines are evaluated into
-;;; **ARG-STACK**[base, base + n), above **ARG-TOP**, instead of into
-;;; vectors on the control stack (which SBCL fills before use).  A frame
-;;; owns its slots until it lowers the top back to its base; nested
-;;; evaluation pushes above.  The stack is in the tables' arena, so stores
-;;; skip the card mark (see RAW-SET).  A frame reads and writes its slots
-;;; through the vector it reserved them in: growing installs a fresh vector
-;;; for the frames above and leaves the old one to the frames below.  A
-;;; non-local exit leaves the top too high, which only wastes slots: the
-;;; catcher in WITH-BUDGET restores it, and each declaration and session
-;;; starts from 0.
-(defglobal **arg-stack** #() simple-vector)
+(define-session-roots
+  (sorts make-sorts :entries +table-tiny+ :hint t)
+  (consts make-consts :entries +table-large+ :hint t)
+  (nats make-nats :entries +table-tiny+ :hint t)
+  (strs make-strs :entries +table-rare+ :hint t)
+  (projs make-projs :entries +table-medium+ :hint t)
+  (lams make-lams :entries +table-large+ :hint t)
+  (apps make-vtab :entries +table-huge+ :hint t)
+  (frames make-vtab :entries +table-medium+ :hint t)
+  (subs make-subs :entries +table-small+ :hint t)
+  (lazies make-lazies :entries +table-medium+ :hint t)
+  (eval-closed make-eval-closed :entries +table-huge+ :hint t)
+  (eval-open make-eval-open :empty #() :type simple-vector)
+  (infer-closed make-infer-closed :entries +table-large+ :hint t)
+  (infer-open make-infer-open :entries +table-large+ :hint t)
+  (verdicts make-verdicts :entries +table-large+ :hint t)
+  (fails make-fails :entries +table-rare+)
+  (conv-locals make-conv-locals :entries +table-small+ :hint t)
+  (arg-masks make-arg-masks :entries +table-small+ :hint t)
+  (rec-rules make-rec-rules :entries +table-small+ :hint t)
+  (included make-included :entries +table-rare+)
+  (uparams-lists make-uparams-lists :entries +table-rare+)
+  (rec-inducts make-rec-inducts :entries +table-small+ :hint t)
+  (env-cache make-env-cache :empty #() :type simple-vector)
+  (inst-cache make-inst-cache :empty #() :type simple-vector)
+  (prune-cache make-prune-cache :empty #() :type simple-vector)
+  ;; Open applications in their last evaluation/inference environment:
+  ;; [expr sub env value], or [expr sub env entry mode].
+  (eval-proj (make-array (* 4 (ash 1 +eval-proj-bits+)) :initial-element 0)
+             :empty #() :type simple-vector)
+  (infer-proj (make-array (* 5 (ash 1 +infer-proj-bits+)) :initial-element 0)
+              :empty #() :type simple-vector)
+  (level-subst make-level-substs :entries +table-small+ :hint t)
+  ;; TRIM-MASK scratch (at most +MASK-BITS+ slots) and the argument stack.
+  (trim-buf (make-array 64 :initial-element 0) :empty #() :type simple-vector)
+  (arg-stack (make-array 4096 :initial-element 0) :empty #() :type simple-vector))
+
+;;; Application spines occupy **ARG-STACK**[base, base + n), above
+;;; **ARG-TOP**.  A frame owns its slots until it restores the top; growing
+;;; installs a fresh vector for outer frames while inner ones retain the old.
+;;; Non-local exits restore the top in WITH-BUDGET or at declaration/reset.
 (defglobal **arg-top** 0 fixnum)
 
 (defglobal **uparams** nil list)        ; the universe parameters in scope
@@ -576,9 +621,6 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
 (defglobal **deriving** nil)            ; set while a rule is derived over fresh locals
 (defglobal **derivations** 0 fixnum)    ; rules derived this session
 
-(defglobal **table-scale** 1 fixnum)
-(defun scaled (n) (declare (fixnum n)) (* n **table-scale**))
-
 (defun record-counts ()
   (let ((v **hinted**))
     (dotimes (i (length v))
@@ -586,35 +628,17 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
         (unless (eql tab 0)
           (setf (aref **last-counts** i) (mtab-count (sb-ext:truly-the mtab tab))))))))
 
-(defmacro sized (hint make n)
-  "A fresh table from MAKE with at least N entries, and room below its
-growth limit for as many as the table with the same HINT held last."
-  (let ((tab (gensym)))
-    `(let ((,tab (,make (max ,n (ash 1 (integer-length (* 2 (aref **last-counts** ,hint))))))))
-       (setf (svref **hinted** ,hint) ,tab)
-       ,tab)))
-
 (defun nbe-start ()
-  "Reset per-run table sizing and load the table scale for a logical run."
+  "Start a logical run without sizing history from earlier runs."
   (fill **last-counts** 0)
-  (setf **table-scale** (let ((s (uiop:getenv "CLEAN_NBE_SCALE")))
-                          (if (and s (plusp (length s))) (parse-integer s) 16))
-        **ready** nil))
+  (setf **hinted** #() **ready** nil))
 
 (defun nbe-release ()
-  "Drop every arena-bearing root, then destroy the private table arena.
-Safe to call repeatedly and before worker or import arena teardown."
+  "Record session sizes, drop every arena-bearing root, then destroy the
+private table arena.  Safe before worker teardown and when called repeatedly."
   (record-counts)
-  (setf **hinted** #()
-        **sorts** nil **consts** nil **nats** nil **strs** nil
-        **projs** nil **lams** nil **apps** nil **frames** nil
-        **subs** nil **lazies** nil **eval-closed** nil **eval-open** #()
-        **infer-closed** nil **infer-open** nil **verdicts** nil **fails** nil
-        **conv-locals** nil **arg-masks** nil **rec-rules** nil **included** nil
-        **uparams-lists** nil **rec-inducts** nil **env-cache** #()
-        **inst-cache** #() **prune-cache** #() **eval-proj** #() **infer-proj** #()
-        **level-subst** nil **trim-buf** #() **arg-stack** #() **arg-top** 0
-        **uparams** nil **dummy** nil **ready** nil)
+  (release-session-roots)
+  (setf **arg-top** 0 **uparams** nil **dummy** nil **ready** nil)
   (let ((arena **table-arena**))
     (setf **table-arena** nil)
     (when (typep arena 'sb-vm:arena)
@@ -622,38 +646,18 @@ Safe to call repeatedly and before worker or import arena teardown."
 
 (defun nbe-reset ()
   "Fresh tables: before the first declaration, in a new worker arena, and
-after a rejection.  They must be in an arena (see RAW-SET); the table arena
-is emptied first when it holds them."
+after a rejection.  Save sizes before rewinding an arena; tables must be in
+an arena (see RAW-SET)."
+  (record-counts)
   (unless (sb-vm::arena-p (sb-vm::thread-current-arena))
     (sb-sys:without-gcing (sb-vm:rewind-arena (table-arena))))
   (in-table-arena (reset-tables)))
 
 (defun reset-tables ()
-  (setf **hinted** (make-array 19 :initial-element 0))
-  (setf **sorts** (sized 10 make-sorts 256) **consts** (sized 0 make-consts (scaled 16384))
-        **nats** (sized 17 make-nats 256) **strs** (sized 18 make-strs 64)
-        **projs** (sized 1 make-projs (scaled 4096)) **lams** (sized 2 make-lams (scaled 16384))
-        **apps** (sized 3 make-vtab (scaled 65536)) **frames** (sized 4 make-vtab (scaled 4096))
-        **subs** (sized 11 make-subs 1024) **lazies** (sized 5 make-lazies (scaled 4096))
-        **eval-closed** (sized 6 make-eval-closed (scaled 65536)) **eval-open** (make-eval-open)
-        **infer-closed** (sized 7 make-infer-closed (scaled 16384))
-        **infer-open** (sized 8 make-infer-open (scaled 16384))
-        **verdicts** (sized 9 make-verdicts (scaled 16384)) **fails** (make-fails 64)
-        **conv-locals** (sized 12 make-conv-locals 1024) **arg-masks** (sized 13 make-arg-masks 1024)
-        **rec-rules** (sized 14 make-rec-rules 1024) **included** (make-included 64)
-        **uparams-lists** (make-uparams-lists 64)
-        **rec-inducts** (sized 15 make-rec-inducts 1024)
-        **env-cache** (make-env-cache) **inst-cache** (make-inst-cache)
-        **prune-cache** (make-prune-cache)
-        **eval-proj** (make-array (* 4 (ash 1 +eval-proj-bits+)) :initial-element 0)
-        **infer-proj** (make-array (* 5 (ash 1 +infer-proj-bits+)) :initial-element 0)
-        **level-subst** (sized 16 make-level-substs 1024)
-        **trim-buf** (make-array 64 :initial-element 0)
-        **arg-stack** (make-array 4096 :initial-element 0) **arg-top** 0
-        **dummy** (dummy-value)
+  (reset-session-roots)
+  (setf **arg-top** 0 **dummy** (dummy-value)
         **scoped** 0 **depth** 0 **steps** most-positive-fixnum **probing** nil
-        **deriving** nil **derivations** 0
-        **ready** t)
+        **deriving** nil **derivations** 0 **ready** t)
   (stat :session))
 
 (defun canonical-uparams (params)
@@ -668,8 +672,7 @@ declaration's own list, which the session's tables already keep."
             (uparams-lists-put **uparams-lists** h params params)))))
 
 (defun nbe-declaration-reset ()
-  "Tables whose entries do not pay for keeping past a declaration."
-  (record-counts)
+  "Clear declaration-local state without discarding session sizing history."
   (mtab-clear **fails**)
   (mtab-clear **included**)
   (setf **depth** 0 **steps** most-positive-fixnum **probing** nil
@@ -738,7 +741,7 @@ budgets share the outermost one."
         (nats-put **nats** h n (%vnat (value-bits +nat+ nil) n)))))
 
 (defun mk-str (s)
-  (declare (simple-string s))
+  (declare (type (simple-array character (*)) s))
   (let ((h (logand (sxhash s) most-positive-fixnum)))
     (or (strs-get **strs** h s)
         (strs-put **strs** h s (%vstr (value-bits +str+ nil) s)))))
