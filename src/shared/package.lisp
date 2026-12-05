@@ -6,7 +6,7 @@
 (defpackage #:clean/src/shared/package
   (:use #:common-lisp)
   (:export #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration #:kernel-error #:kernel-error-message
-    #:kfail #:mix #:nat= #:reject-declaration))
+    #:kfail #:mix #:nat= #:reject-declaration #:unsupported-export))
 
 (in-package #:clean/src/shared/package)
 
@@ -23,6 +23,9 @@
 (define-condition kernel-error (error)
   ((message :initarg :message :reader kernel-error-message))
   (:report (lambda (c s) (write-string (kernel-error-message c) s))))
+
+(define-condition unsupported-export (kernel-error) ()
+  (:documentation "An export whose well-formed format this checker declines to support."))
 
 (define-condition invalid-declaration (kernel-error) ())
 

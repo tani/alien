@@ -1,0 +1,31 @@
+diff --git a/lka.py b/lka.py
+--- a/lka.py
++++ b/lka.py
+@@ -90,6 +90,7 @@
+ LANGUAGES = {
+     "aver": ("Aver", "aver.svg"),
+     "cobol": ("COBOL", "cobol.svg"),
++    "common-lisp": ("Common Lisp", "common-lisp.svg"),
+     "cpp": ("C++", "cpp.svg"),
+     "csharp": ("C#", "csharp.svg"),
+     "fortran": ("Fortran", "fortran.svg"),
+diff --git a/schemas/checker.json b/schemas/checker.json
+--- a/schemas/checker.json
++++ b/schemas/checker.json
+@@ -11,7 +11,7 @@
+     },
+     "language": {
+       "type": "string",
+-      "enum": ["aver", "cobol", "cpp", "csharp", "fortran", "haskell", "java", "lean", "ocaml", "python", "rust", "solidity", "tex", "vow", "x86"],
++      "enum": ["aver", "cobol", "common-lisp", "cpp", "csharp", "fortran", "haskell", "java", "lean", "ocaml", "python", "rust", "solidity", "tex", "vow", "x86"],
+       "description": "The (dominant) implementation language of the checker, shown as a logo on the website. To add a language, extend this list, `LANGUAGES` in `lka.py` and add a logo to `templates/static/lang/`."
+     },
+     "description": {
+diff --git a/templates/static/lang/common-lisp.svg b/templates/static/lang/common-lisp.svg
+new file mode 100644
+--- /dev/null
++++ b/templates/static/lang/common-lisp.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
++  <path fill="none" stroke="#5262ac" stroke-width="3" d="M11 5H7a4 4 0 0 0-4 4v6a4 4 0 0 0 4 4h4M14 4v15h8"/>
++</svg>

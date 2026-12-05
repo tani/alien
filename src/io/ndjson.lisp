@@ -1,7 +1,7 @@
 (defpackage #:clean/src/io/ndjson
   (:use #:common-lisp)
   (:import-from #:clean/src/shared/package #:generic-arithmetic #:kernel-error #:kernel-error-message #:kfail
-    #:reject-declaration)
+    #:reject-declaration #:unsupported-export)
   (:import-from #:clean/src/shared/name #:*anonymous* #:mk-name #:name #:name-decl #:name-table-reserve
     #:name-to-string)
   (:import-from #:clean/src/shared/level #:*level-zero* #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ)
@@ -550,11 +550,26 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
          (tag (first o)) (v (second o)))
     (expr-set imp id (import-expression imp obj tag v))))
 
+(defun export-format-version-p (version)
+  "Whether VERSION has three nonempty decimal fields separated by dots."
+  (and (typep version 'simple-string)
+       (let ((dots 0) (digits 0))
+         (declare (fixnum dots digits))
+         (loop for char across version do
+           (cond
+             ((digit-char-p char) (incf digits))
+             ((and (char= char #\.) (plusp digits) (< dots 2))
+              (incf dots) (setf digits 0))
+             (t (return nil)))
+           finally (return (and (= dots 2) (plusp digits)))))))
+
 (defun check-format-version (obj)
-  "Accept exporter format versions 3.1.0 and 3.2.0 in metadata OBJ."
+  "Accept supported metadata OBJ; decline valid future versions, not malformed ones."
   (let ((version (getf (getf (second obj) :format) :version)))
-    (unless (member version '("3.1.0" "3.2.0") :test #'equal)
-      (kfail "unsupported format version ~S" version))))
+    (cond ((member version '("3.1.0" "3.2.0") :test #'equal))
+          ((export-format-version-p version)
+           (error 'unsupported-export :message (format nil "unsupported format version ~S" version)))
+          (t (kfail "malformed format version ~S" version)))))
 
 (defun import-line (imp obj)
   "Route one generic name, level, expression, metadata or declaration plist."

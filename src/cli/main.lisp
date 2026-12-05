@@ -2,7 +2,7 @@
   (:use #:common-lisp)
   (:nicknames #:lean)
   (:import-from #:clean/src/shared/package #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration
-    #:kernel-error #:kernel-error-message)
+    #:kernel-error #:kernel-error-message #:unsupported-export)
   (:import-from #:clean/src/shared/name #:*anonymous* #:*name-count* #:*name-counter* #:*name-table*
     #:init-builtin-names #:name-decl #:name-to-string)
   (:import-from #:clean/src/shared/level #:*input-levels* #:*leq-cache* #:*level-table* #:*level-zero*
@@ -67,10 +67,7 @@
           nil)
       (kernel-error (e)
         (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
-        (kernel-error-message e))
-      (storage-condition (e)
-        (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
-        (format nil "resource exhausted (~A)" (type-of e))))))
+        (kernel-error-message e)))))
 
 (defun report-error (c msg)
   "Print the rejection message MSG with C's declaration name."
@@ -468,6 +465,12 @@ declarations that take longer than this many seconds.")
          (reset-state)
          (let ((*import-arena* arena))
            (check-file path :only only :limit limit :skip skip :verbose verbose :progress progress))))
+    (unsupported-export (e)
+      (format *error-output* "~&declined: ~A~%" e)
+      nil)
+    (storage-condition (e)
+      (format *error-output* "~&declined: resource exhausted (~A)~%" (type-of e))
+      nil)
     (kernel-error (e)
       (format *error-output* "~&~:[fatal~;error~]: ~A~%"
         (typep e 'invalid-declaration) (kernel-error-message e))
@@ -507,7 +510,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (format *error-output* "usage: clean ~A ~A FILE.ndjson~%"
     "[--only NAME]... [--limit N] [--skip N] [--verbose]"
     "[--profile OUT] [--profile-mode cpu|alloc]")
-  (sb-ext:exit :code 2))
+  (sb-ext:exit :code 64))
 
 (defun parse-count (s)
   "S, a command line argument, as a non-negative fixnum; else exit with usage."
@@ -526,8 +529,11 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
              ((string= a "--skip") (setf skip (parse-count (pop args))))
              ((string= a "--profile") (setf profile (or (pop args) (usage))))
              ((string= a "--profile-mode")
-              (setf mode (intern (string-upcase (or (pop args) (usage))) :keyword)))
-             ((and (> (length a) 0) (char= (char a 0) #\-)) (usage))
+              (let ((value (or (pop args) (usage))))
+                (setf mode (cond ((string-equal value "cpu") :cpu)
+                                ((string-equal value "alloc") :alloc)
+                                (t (usage))))))
+             ((or file (and (> (length a) 0) (char= (char a 0) #\-))) (usage))
              (t (setf file a)))))
     (if file (values file only limit skip verbose profile mode) (usage))))
 
@@ -560,17 +566,28 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
            (bad (check-cli-file file only limit skip verbose profile mode)))
       (sb-ext:exit :code (if (eql bad 0) 0 1) :abort nil))))
 
+(defun exit-with-diagnostic (code prefix condition)
+  "Print CONDITION under diagnostic PREFIX and exit immediately with CODE."
+  (format *error-output* "~&~A: ~A~%" prefix condition)
+  (sb-ext:exit :code code :abort t))
+
+;;; Arena process contract: 0 accepts, 1 rejects an invalid declaration, 2
+;;; declines unsupported input or insufficient resources, 3 reports fatal
+;;; input/checker errors, 64 reports usage, and 130 reports interruption.
+;;; Their diagnostic lines begin error:, declined:, fatal:, and usage:.
 (defun toplevel ()
-  "Run the executable entry point and map rejected input to process status."
+  "Run the executable entry point and implement the Arena process contract."
   (handler-case
       (unwind-protect (main)
         (nbe-release)
         (report-stats))
     (invalid-declaration (e)
-      (format *error-output* "~&error: ~A~%" e)
-      (sb-ext:exit :code 1 :abort t))
-    (kernel-error (e)
-      (format *error-output* "~&fatal: ~A~%" (kernel-error-message e))
-      (sb-ext:exit :code 3 :abort t))
+      (exit-with-diagnostic 1 "error" e))
+    (unsupported-export (e)
+      (exit-with-diagnostic 2 "declined" e))
+    (storage-condition (e)
+      (exit-with-diagnostic 2 "declined" (format nil "resource exhausted (~A)" (type-of e))))
+    (error (e)
+      (exit-with-diagnostic 3 "fatal" e))
     (sb-sys:interactive-interrupt ()
       (sb-ext:exit :code 130 :abort t))))

@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: x86-64 correctness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build from scratch
+        run: |
+          make clean
+          make build 2>&1 | tee "$RUNNER_TEMP/clean-build.log"
+          if grep -Ei '^WARNING:|^;[[:space:]]*(caught[[:space:]]+(style-warning|warning|error)|note([:[:space:]]|$))' \
+              "$RUNNER_TEMP/clean-build.log"; then
+            echo "::error::SBCL emitted a note, warning, or error."
+            exit 1
+          fi
+
+      - name: Run local fixtures
+        run: make fixtures
+
+      - name: Test Arena CLI contract
+        run: python3 tests/arena_cli.py
+
+      - name: Export Std with Lean 4.36.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/std"
+          elan run --install leanprover/lean4:v4.36.0 leanexport Std > "$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Run deterministic mutations
+        run: make mutate STD="$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Download and verify archived Arena round
+        run: |
+          arena="$RUNNER_TEMP/arena-round-2026-09"
+          mkdir -p "$arena"
+          base=https://github.com/leanprover/lean-kernel-arena/releases/download/round-2026-09
+          curl --fail --location --retry 3 --silent --show-error \
+            "$base/lean-arena-round-2026-09-results.json" --output "$arena/results.json"
+          curl --fail --location --retry 3 --silent --show-error \
+            "$base/lean-arena-round-2026-09-tests.tar.gz" --output "$arena/tests.tar.gz"
+          printf '%s  %s\n' \
+            c48cab650e1bcfbb4231221d0b68820880a077ac67b37e435bf1a4aa9caff9f7 "$arena/results.json" \
+            98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d "$arena/tests.tar.gz" |
+            sha256sum --check --strict -
+
+      - name: Replay archived Arena cases
+        run: |
+          python3 tests/arena.py "$RUNNER_TEMP/arena-round-2026-09/results.json" \
+            --tarball "$RUNNER_TEMP/arena-round-2026-09/tests.tar.gz"

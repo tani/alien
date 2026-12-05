@@ -9,11 +9,12 @@ as Init and Std exports.
 
 ## Quick start
 
-Use SBCL 2.6.4 and the Lean 4.36.0 toolchain with `leanexport` (NDJSON format
-3.1.0).
+Use SBCL 2.6.4 and the Lean 4.36.0 toolchain with `leanexport` (NDJSON
+format 3.1.0). On Linux, `nix develop` provides the pinned build and test
+tools on x86-64 and ARM64.
 
 ```sh
-elan run leanprover/lean4:v4.36.0 leanexport Init > Init.ndjson
+elan run --install leanprover/lean4:v4.36.0 leanexport Init > Init.ndjson
 sbcl --dynamic-space-size 16GB --control-stack-size 64MB
 ```
 
@@ -34,9 +35,10 @@ make build
 build/clean Init.ndjson
 ```
 
-The CLI requires an input filename. Exit codes `0`, `1`, `2`, and `3`
-indicate acceptance, rejection, a usage error, and a fatal export error,
-respectively.
+The CLI requires an input filename. It exits `0` for acceptance, `1` for
+rejection, or `2` if it declines to check an unsupported export or runs out
+of resources. A malformed invocation exits `64`; fatal input or checker
+errors use other nonzero statuses.
 
 ## Checking Mathlib
 
@@ -88,7 +90,7 @@ less memory.
 
 ```sh
 make fixtures
-elan run leanprover/lean4:v4.36.0 leanexport Std > Std.ndjson
+elan run --install leanprover/lean4:v4.36.0 leanexport Std > Std.ndjson
 make mutate STD=Std.ndjson
 make profile-std STD=Std.ndjson
 ```
@@ -97,6 +99,33 @@ make profile-std STD=Std.ndjson
 declarations from a Std export and checks that each mutation is rejected.
 `make profile-std` writes an SBCL CPU profile to `out/clean-std.sprof.txt`.
 
+## Lean Kernel Arena
+
 The [Lean Kernel Arena](https://arena.lean-lang.org/) provides reference
-workloads. Use `tests/arena.py` to replay published verdicts against local
-exports.
+workloads. For a matching published result file and downloadable archive,
+run:
+
+```sh
+python3 tests/arena.py results.json --tarball lean-arena-tests.tar.gz
+```
+
+For an unpacked set of all exports, pass the input directory instead of
+`--tarball`.
+
+[`arena/clean.yaml`](arena/clean.yaml) is the proposed checker declaration.
+It builds with `nix develop -c make build` and passes the Arena's `$IN`
+filename directly to `build/clean`. To prepare a submission, copy the
+declaration to `checkers/clean.yaml` in the Arena repository and add `rev:`
+with the full SHA of the pushed `clean` revision to benchmark.
+
+The [current Arena schema][arena-schema] does not list Common Lisp. Apply
+[`arena/common-lisp.patch`](arena/common-lisp.patch) in the Arena checkout
+to add the upstream schema entry, display name, and icon before submitting
+the declaration.
+
+The [CI workflow](.github/workflows/ci.yml) builds on x86-64 Linux and
+checks local fixtures, CLI exit statuses, Std mutations, and the complete
+downloadable accept/reject suite from Arena round 2026-09. It does not run
+the full Mathlib export or measure instructions on the Arena's runner.
+
+[arena-schema]: https://github.com/leanprover/lean-kernel-arena/blob/215fcdc44eb1cbb871a580e2221575608044eb18/schemas/checker.json
