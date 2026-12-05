@@ -1,0 +1,52 @@
+name: Arena Mathlib memory check
+on:
+  push:
+    branches: [arena/mathlib-16g-check]
+
+permissions:
+  contents: read
+
+jobs:
+  mathlib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Clean with SBCL 2.6.4
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.4/sbcl-2.6.4-x86-64-linux-binary.tar.bz2 -o sbcl.tar.bz2
+          echo '466933f9b4f403b6a49b2a7cc755fdd5d827c3b354aa3c8c0d96697e5da1e9fc  sbcl.tar.bz2' | sha256sum -c
+          tar -xf sbcl.tar.bz2
+          cd sbcl-2.6.4-x86-64-linux
+          INSTALL_ROOT="$RUNNER_TEMP/sbcl" sh install.sh
+          export PATH="$RUNNER_TEMP/sbcl/bin:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          make build
+      - name: Recreate the Arena Mathlib export
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
+          tar -xf elan.tar.gz
+          ./elan-init -y --no-modify-path --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install leanprover/lean4:v4.36.0
+          git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git arena-mathlib-checkout
+          cd arena-mathlib-checkout
+          test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+          export MATHLIB_CACHE_DIR="$RUNNER_TEMP/arena-mathlib-cache"
+          lake exe cache get
+          lake env leanexport Mathlib | zstd -q -3 -T1 -o "$RUNNER_TEMP/arena-mathlib.ndjson.zst"
+          cd "$RUNNER_TEMP"
+          rm -rf arena-mathlib-checkout arena-mathlib-cache
+          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
+          echo 'f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  arena-mathlib.ndjson' | sha256sum -c
+      - name: Check Mathlib and record peak RSS
+        shell: bash
+        run: |
+          free -h
+          /usr/bin/time -v env GC_THREADS=0 ./build/clean "$RUNNER_TEMP/arena-mathlib.ndjson"
