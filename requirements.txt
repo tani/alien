@@ -1,2 +1,0 @@
-# The upstream parinfer.py module ships without Python packaging metadata.
-./tools/parinfer
