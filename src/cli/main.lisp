@@ -66,10 +66,7 @@
           nil)
       (kernel-error (e)
         (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
-        (kernel-error-message e))
-      (storage-condition (e)
-        (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
-        (format nil "resource exhausted (~A)" (type-of e))))))
+        (kernel-error-message e)))))
 
 (defun report-error (c msg)
   "Print the rejection message MSG with C's declaration name."
@@ -469,6 +466,9 @@ declarations that take longer than this many seconds.")
     (kernel-error (e)
       (format *error-output* "~&~:[fatal~;error~]: ~A~%"
         (typep e 'invalid-declaration) (kernel-error-message e))
+      nil)
+    (storage-condition (e)
+      (format *error-output* "~&fatal: resource exhausted (~A)~%" (type-of e))
       nil)))
 
 (defun release-repl-state (arena)
@@ -505,7 +505,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (format *error-output* "usage: clean ~A ~A FILE.ndjson~%"
     "[--only NAME]... [--limit N] [--skip N] [--verbose]"
     "[--profile OUT] [--profile-mode cpu|alloc]")
-  (sb-ext:exit :code 2))
+  (sb-ext:exit :code 64))
 
 (defun parse-count (s)
   "S, a command line argument, as a non-negative fixnum; else exit with usage."
@@ -525,7 +525,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
              ((string= a "--profile") (setf profile (or (pop args) (usage))))
              ((string= a "--profile-mode")
               (setf mode (intern (string-upcase (or (pop args) (usage))) :keyword)))
-             ((and (> (length a) 0) (char= (char a 0) #\-)) (usage))
+             ((or file (and (> (length a) 0) (char= (char a 0) #\-))) (usage))
              (t (setf file a)))))
     (if file (values file only limit skip verbose profile mode) (usage))))
 
@@ -567,8 +567,11 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
     (invalid-declaration (e)
       (format *error-output* "~&error: ~A~%" e)
       (sb-ext:exit :code 1 :abort t))
-    (kernel-error (e)
-      (format *error-output* "~&fatal: ~A~%" (kernel-error-message e))
-      (sb-ext:exit :code 3 :abort t))
     (sb-sys:interactive-interrupt ()
-      (sb-ext:exit :code 130 :abort t))))
+      (sb-ext:exit :code 130 :abort t))
+    (storage-condition (e)
+      (format *error-output* "~&fatal: resource exhausted (~A)~%" (type-of e))
+      (sb-ext:exit :code 3 :abort t))
+    (error (e)
+      (format *error-output* "~&fatal: ~A~%" e)
+      (sb-ext:exit :code 3 :abort t))))

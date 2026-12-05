@@ -6,10 +6,10 @@
     #:name-to-string)
   (:import-from #:clean/src/shared/level #:*level-zero* #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ)
   (:import-from #:clean/src/shared/expr #:%mk-let #:%mk-proj #:*intern-perm* #:binder-bvr #:expr #:expr-info
-    #:info-bvr #:info-flags #:info-hash #:let-hash #:mk-bvar #:mk-const #:mk-natlit #:mk-sort #:mk-strlit
-    #:proj-hash #:raw-app #:raw-lam #:raw-node #:raw-pi #:truly-the #:with-support)
-  (:import-from #:clean/src/shared/env #:cinfo-block #:cinfo-quot-kind #:make-cinfo #:make-ind-block
-    #:make-rec-rule)
+    #:has-loose-bvars-p #:info-bvr #:info-flags #:info-hash #:let-hash #:mk-bvar #:mk-const #:mk-natlit
+    #:mk-sort #:mk-strlit #:proj-hash #:raw-app #:raw-lam #:raw-node #:raw-pi #:truly-the #:with-support)
+  (:import-from #:clean/src/shared/env #:cinfo-block #:cinfo-quot-kind #:cinfo-type #:cinfo-value
+    #:make-cinfo #:make-ind-block #:make-rec-rule)
   (:export #:load-ndjson #:reset-keys))
 
 (in-package #:clean/src/io/ndjson)
@@ -579,6 +579,10 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
   "Check and record C, the declaration of N read from V."
   (when (name-decl n) (reject-declaration "duplicate declaration ~A" (name-to-string n)))
   (when (jbool (getf v :isUnsafe)) (reject-declaration "unsafe declaration ~A" (name-to-string n)))
+  (let ((value (cinfo-value c)))
+    (when (or (has-loose-bvars-p (cinfo-type c))
+              (and value (has-loose-bvars-p value)))
+      (reject-declaration "loose bound variable in declaration ~A" (name-to-string n))))
   (setf (name-decl n) c)
   c)
 

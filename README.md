@@ -34,9 +34,9 @@ make build
 build/clean Init.ndjson
 ```
 
-The CLI requires an input filename. Exit codes `0`, `1`, `2`, and `3`
-indicate acceptance, rejection, a usage error, and a fatal export error,
-respectively.
+The CLI requires one input filename. Exit codes `0` and `1` indicate
+acceptance and rejection. Operational errors use `3`, and usage errors
+use `64`. Exit code `2` is reserved for Arena's declined verdict.
 
 ## Checking Mathlib
 
@@ -95,6 +95,27 @@ make profile-std STD=Std.ndjson
 declarations from a Std export and checks that each mutation is rejected.
 `make profile-std` writes an SBCL CPU profile to `out/clean-std.sprof.txt`.
 
-The [Lean Kernel Arena](https://arena.lean-lang.org/) provides reference
-workloads. Use `tests/arena.py` to replay published verdicts against local
-exports.
+## Lean Kernel Arena
+
+The Arena can build Clean with `make build` using SBCL 2.6.4 and run it with
+`./build/clean "$IN"`, where `IN` names the NDJSON file.
+
+Replay the tests in a published [Arena](https://arena.lean-lang.org/) bundle
+using Python 3.11 or later. Use the manifest and tarball from the same Arena
+build or archived round.
+
+```sh
+make build
+mkdir -p out/arena-inputs
+curl -fL https://arena.lean-lang.org/results.json -o out/arena-results.json
+curl -fL https://arena.lean-lang.org/lean-arena-tests.tar.gz -o out/arena-tests.tar.gz
+tar -xzf out/arena-tests.tar.gz -C out/arena-inputs
+python3 tests/arena.py --bundle out/arena-results.json out/arena-inputs
+```
+
+The bundle excludes inputs larger than 10 MiB and tests with no prescribed
+verdict. For a full replay, build the tests in an Arena checkout at the
+revision recorded in the manifest and pass its `_build/tests` directory
+without `--bundle`. To measure Mathlib separately, run
+`./lka.py build-test mathlib` in the Arena checkout, then run Clean on
+`_build/tests/mathlib.ndjson` with GNU `time -v` on the target Linux host.
