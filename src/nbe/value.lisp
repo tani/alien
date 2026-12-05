@@ -5,13 +5,13 @@
   (:import-from #:clean/src/shared/level #:*level-zero* #:level #:level-a #:level-has-param #:level-hash
     #:level-instantiate #:level-param-p)
   (:shadowing-import-from #:clean/src/shared/expr #:pi)
-  (:import-from #:clean/src/shared/expr #:expr #:expr-hash #:truly-the)
-  (:export #:**arg-masks** #:**arg-top** #:**conv-locals** #:**depth** #:**derivations** #:**deriving**
-    #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open** #:**eval-proj** #:**fails** #:**id-sub**
-    #:**included** #:**infer-closed** #:**infer-open** #:**infer-proj** #:**inst-cache** #:**probing**
+  (:import-from #:clean/src/shared/expr #:app #:app-cache-slot #:expr #:expr-hash #:truly-the)
+  (:export #:**app-memo** #:**arg-masks** #:**arg-top** #:**conv-locals** #:**depth** #:**derivations** #:**deriving**
+    #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open** #:**fails** #:**id-sub**
+    #:**included** #:**infer-closed** #:**infer-open** #:**inst-cache** #:**probing**
     #:**prune-cache** #:**ready** #:**rec-inducts** #:**rec-rules** #:**scoped** #:**steps** #:**trim-buf**
-    #:**uparams** #:**verdicts** #:+app+ #:+const+ #:+eval-proj-bits+ #:+infer-proj-bits+ #:+lam+ #:+local+
-    #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+ #:arg-masks-get #:arg-masks-put #:args-of #:canonical-uparams
+    #:**uparams** #:**verdicts** #:+app+ #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+
+    #:app-memo-index #:arg-masks-get #:arg-masks-put #:args-of #:canonical-uparams
     #:conv-locals-get #:conv-locals-put #:defglobal #:define-mtab #:eframe #:eframe-vals #:enode #:enode-base
     #:enode-head #:enode-p #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-open #:env-push #:env-size
     #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:fails-get #:fails-put
@@ -661,10 +661,10 @@ or (VARIABLE COMPARATOR TYPE); the default comparator is EQ."
 (define-mtab lams dom env sub body typed)
 (define-mtab subs (params levels=) (levels levels=))
 (define-mtab lazies expr env sub)
-(define-mtab eval-closed expr sub)
-(define-mtab infer-closed expr sub mode)
-(define-mtab infer-open expr sub env mode)
-(define-mtab verdicts a b)
+(define-lossy eval-closed 22 expr sub)
+(define-lossy infer-closed 21 expr sub mode)
+(define-lossy infer-open 21 expr sub env mode)
+(define-lossy verdicts 22 a b)
 (define-mtab (fails :log t) a b)
 (define-mtab conv-locals depth dom)
 (define-mtab arg-masks name count)
@@ -756,8 +756,8 @@ constructors use their previous occupancy; EMPTY is also the initial value."
          "Drop references to the session's tables before releasing their arena."
          (setf **hinted** #() ,@releases)))))
 
-(defconstant +eval-proj-bits+ 18)
-(defconstant +infer-proj-bits+ 20)
+(defconstant +app-memo-initial-size+ (ash 1 18))
+(defconstant +app-memo-row-size+ 8)
 
 (define-session-roots
   (sorts make-sorts :entries +table-tiny+ :hint t)
@@ -770,11 +770,11 @@ constructors use their previous occupancy; EMPTY is also the initial value."
   (frames make-vtab :entries +table-medium+ :hint t)
   (subs make-subs :entries +table-small+ :hint t)
   (lazies make-lazies :entries +table-medium+ :hint t)
-  (eval-closed make-eval-closed :entries +table-huge+ :hint t)
+  (eval-closed make-eval-closed :empty #() :type simple-vector)
   (eval-open make-eval-open :empty #() :type simple-vector)
-  (infer-closed make-infer-closed :entries +table-large+ :hint t)
-  (infer-open make-infer-open :entries +table-large+ :hint t)
-  (verdicts make-verdicts :entries +table-large+ :hint t)
+  (infer-closed make-infer-closed :empty #() :type simple-vector)
+  (infer-open make-infer-open :empty #() :type simple-vector)
+  (verdicts make-verdicts :empty #() :type simple-vector)
   (fails make-fails :entries +table-rare+)
   (conv-locals make-conv-locals :entries +table-small+ :hint t)
   (arg-masks make-arg-masks :entries +table-small+ :hint t)
@@ -785,16 +785,52 @@ constructors use their previous occupancy; EMPTY is also the initial value."
   (env-cache make-env-cache :empty #() :type simple-vector)
   (inst-cache make-inst-cache :empty #() :type simple-vector)
   (prune-cache make-prune-cache :empty #() :type simple-vector)
-  ;; Open applications in their last evaluation/inference environment:
-  ;; [expr sub env value], or [expr sub env entry mode].
-  (eval-proj (make-array (* 4 (ash 1 +eval-proj-bits+)) :initial-element 0)
-             :empty #() :type simple-vector)
-  (infer-proj (make-array (* 5 (ash 1 +infer-proj-bits+)) :initial-element 0)
-              :empty #() :type simple-vector)
+  ;; Open applications: [eval: sub env value] [infer: sub env type scope mode].
+  (app-memo (make-array +app-memo-initial-size+ :initial-element 0) :empty #() :type simple-vector)
   (level-subst make-level-substs :entries +table-small+ :hint t)
   ;; TRIM-MASK scratch (at most +MASK-BITS+ slots) and the argument stack.
   (trim-buf (make-array 64 :initial-element 0) :empty #() :type simple-vector)
   (arg-stack (make-array 4096 :initial-element 0) :empty #() :type simple-vector))
+
+(defglobal **app-row-base** +app-memo-row-size+ (integer 8 #.most-positive-fixnum))
+(defglobal **app-row-next** +app-memo-row-size+ (integer 8 #.most-positive-fixnum))
+
+(defun restart-app-memo ()
+  "Advance the row base past every previously assigned application token."
+  (setf **app-row-base** **app-row-next**))
+
+(defun grow-app-memo (needed)
+  "Relocate the rows with room through NEEDED, leaving the extension zero."
+  (declare (type (and fixnum unsigned-byte) needed))
+  (let* ((old **app-memo**)
+         (size (max needed +app-memo-initial-size+ (* 2 (length old))))
+         (new (in-table-arena (make-array size :initial-element 0))))
+    (declare (simple-vector old new) (fixnum size))
+    (replace new old)
+    (setf **app-memo** new)))
+
+(defun assign-app-memo-index (e)
+  "Assign E the next fresh zero-filled row and return its vector index."
+  (declare (type app e))
+  (let ((token **app-row-next**))
+    (when (> token (- most-positive-fixnum +app-memo-row-size+))
+      (kfail "application row token space exhausted"))
+    (let* ((index (- token **app-row-base**))
+           (needed (+ index +app-memo-row-size+)))
+      (when (> needed (length **app-memo**)) (grow-app-memo needed))
+      (setf **app-row-next** (+ token +app-memo-row-size+)
+            (app-cache-slot e) token)
+      index)))
+
+(declaim (ftype (function (app) (values fixnum &optional)) app-memo-index)
+         (inline app-memo-index))
+(defun app-memo-index (e)
+  "Return E's current-session row index, assigning a fresh row on a miss."
+  (declare (type app e))
+  (let ((token (app-cache-slot e)))
+    (if (>= token **app-row-base**)
+        (- token **app-row-base**)
+        (assign-app-memo-index e))))
 
 ;;; Application spines occupy **ARG-STACK**[base, base + n), above
 ;;; **ARG-TOP**.  A frame owns its slots until it restores the top; growing
@@ -829,6 +865,7 @@ constructors use their previous occupancy; EMPTY is also the initial value."
 private table arena.  Safe before worker teardown and when called repeatedly."
   (record-counts)
   (release-session-roots)
+  (restart-app-memo)
   (setf **arg-top** 0 **uparams** nil **dummy** nil **ready** nil)
   (let ((arena **table-arena**))
     (setf **table-arena** nil)
@@ -847,6 +884,7 @@ an arena (see RAW-SET)."
 (defun reset-tables ()
   "Allocate fresh tables and reset the logical session's counters and flags."
   (reset-session-roots)
+  (restart-app-memo)
   (setf **arg-top** 0 **dummy** (dummy-value)
         **scoped** 0 **depth** 0 **steps** most-positive-fixnum **probing** nil
         **deriving** nil **derivations** 0 **ready** t)

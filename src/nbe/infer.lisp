@@ -12,14 +12,14 @@
   (:import-from #:clean/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams
     #:find-const)
   (:import-from #:clean/src/nbe/package #:def-eq #:infer #:is-prop #:vtype)
-  (:import-from #:clean/src/nbe/value #:**dummy** #:**empty-env** #:**included** #:**infer-closed**
-    #:**infer-open** #:**infer-proj** #:**inst-cache** #:**scoped** #:**uparams** #:+const+ #:+infer-proj-bits+
-    #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+ #:args-of #:define-mtab #:eframe-vals #:enode-head
+  (:import-from #:clean/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**included** #:**infer-closed**
+    #:**infer-open** #:**inst-cache** #:**scoped** #:**uparams** #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+
+    #:+proj+ #:+sort+ #:+str+ #:app-memo-index #:args-of #:define-mtab #:eframe-vals #:enode-head
     #:enode-p #:enode-tail #:env #:env-get #:env-open #:env-push #:expr-case #:fresh-local #:hash2 #:head-of
     #:included-get #:included-put #:infer-closed-get #:infer-closed-put #:infer-open-get
     #:infer-open-put #:inst-cache-get #:inst-cache-put #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:levels=
     #:mk-app #:mk-frame #:mk-lam #:mk-lazy #:mk-pi #:mk-proj-head #:mk-sort #:neutral-p #:raw-set #:stat #:sub
-    #:sub-id #:subst-level #:subst-levels #:tick #:universe-names-hash #:val #:val-ty #:vapp-args #:vapp-head
+    #:subst-level #:subst-levels #:tick #:universe-names-hash #:val #:val-ty #:vapp-args #:vapp-head
     #:vconst-levels
     #:vconst-name #:vid #:vkind #:vlam-body #:vlam-dom #:vlam-env #:vlam-sub #:vlam-typed #:vlocal #:vlocal-type
     #:vopen #:vpi #:vpi-body #:vpi-dom #:vpi-env #:vpi-inst-arg #:vpi-inst-result #:vpi-sub #:vpi-typed
@@ -334,7 +334,7 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
 
 ;;; INFER keeps an inline expansion but is a full call by default: the
 ;;; application spine, its hottest caller, inlines the memo probe locally.
-(declaim (inline bound-value-type infer-closed-at-hash infer-open-at-hash infer))
+(declaim (inline bound-value-type infer-closed-at-hash infer))
 (defun bound-value-type (value)
   "Read the type of a bound value, using the local's stored type directly."
   (if (= (vkind value) +local+) (vlocal-type value) (vtype value)))
@@ -346,25 +346,26 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
         (infer-closed-get **infer-closed** hash e sub :check)
         (infer-closed-get **infer-closed** hash e sub :only))
       (if (app-p e)
-          (infer-app **empty-env** sub e mode t hash)
+          (infer-closed-app sub e mode hash)
           (infer-slow env sub e mode t hash))))
 
-(defun infer-open-at-hash (env sub e mode hash)
-  "Infer open E using its precomputed inference-table HASH for ENV."
-  (declare (type (and fixnum unsigned-byte) hash))
-  (or (infer-memo-probe mode
-        (infer-open-get **infer-open** hash e sub env :check)
-        (infer-open-get **infer-open** hash e sub env :only))
-      (if (app-p e)
-          (infer-app env sub e mode nil hash)
-          (infer-slow env sub e mode nil hash))))
+(defmacro infer-open-memo (env sub e mode hash)
+  "Check or infer open E; applications use their worker-local memo row."
+  (let ((h (gensym "HASH")))
+    `(if (app-p ,e)
+         (infer-open-app ,env ,sub ,e ,mode)
+         (let ((,h ,hash))
+           (or (infer-memo-probe ,mode
+                (infer-open-get **infer-open** ,h ,e ,sub ,env :check)
+                (infer-open-get **infer-open** ,h ,e ,sub ,env :only))
+               (infer-slow ,env ,sub ,e ,mode nil ,h))))))
 
 (defun infer (env sub e mode)
   "Type E in ENV under SUB, validating it when MODE is :CHECK."
   (stat :infer)
   (cond ((bvar-p e) (bound-value-type (env-get env (bvar-idx e))))
         ((= 0 (expr-bvr e)) (infer-closed-at-hash env sub e mode (closed-expr-hash sub e)))
-        (t (infer-open-at-hash env sub e mode (open-expr-hash env sub e)))))
+        (t (infer-open-memo env sub e mode (open-expr-hash env sub e)))))
 (declaim (notinline infer))
 
 (defun infer-binder (env sub dom body mode)
@@ -386,53 +387,75 @@ and A substituted into its type."
                (ty (infer (env-push env x) sub body :check)))
           (if v (zeta x v ty) ty))))))
 
-(declaim (inline infer-app-projection infer-app-store))
-(defun infer-app-projection (env sub e mode h pb)
-  "The projected type of open application E, or NIL on a projection miss.
-PB is E's projection bucket and H its raw open inference memo hash."
-  (declare (type env env) (type sub sub) (type app e) (fixnum pb)
-           (type (and fixnum unsigned-byte) h))
-  (let ((vec **infer-proj**))
-    (stat :iproj)
-    (when (and (eq (svref vec pb) e) (eq (svref vec (+ pb 1)) sub)
-               (not (and (eq (svref vec (+ pb 4)) :only) (eq mode :check)))
-               (agree (svref vec (+ pb 2)) env (support e)))
-      (let* ((entry (svref vec (+ pb 3))) (ty (admit entry)))
-        (when ty
-          (stat :iproj-hit)
-          (infer-open-put **infer-open** h e sub env mode entry)
-          ty)))))
+(declaim (inline infer-row-type))
+(defun infer-row-type (vec row env sub e mode)
+  "Return the type in ROW if its environment, substitution and scope agree."
+  (declare (simple-vector vec) (fixnum row))
+  (stat :iproj)
+  (when (and (eq (svref vec (+ row 3)) sub)
+             (not (and (eq (svref vec (+ row 7)) :only) (eq mode :check)))
+             (let ((saved (svref vec (+ row 4))))
+               (or (eq saved env) (agree saved env (support e)))))
+    (let ((scope (svref vec (+ row 6))))
+      (cond ((null scope) (stat :iproj-hit) (svref vec (+ row 5)))
+            ((within scope) (incf **scoped**) (stat :iproj-hit) (svref vec (+ row 5)))))))
 
-(defun infer-app-store (env sub e mode closed h pb mark ty)
-  "Memoize application type TY and its projection, returning TY."
-  (declare (type env env) (type sub sub) (type app e) (fixnum pb mark)
-           (type (and fixnum unsigned-byte) h))
-  (let ((entry (cons ty (if (or (not (eq mode :check)) (= **scoped** mark)) nil **uparams**))))
-    (if closed
-        (infer-closed-put **infer-closed** h e sub mode entry)
-        (let ((vec **infer-proj**))
-          (infer-open-put **infer-open** h e sub env mode entry)
-          (raw-set vec pb e) (raw-set vec (+ pb 1) sub) (raw-set vec (+ pb 2) env)
-          (raw-set vec (+ pb 3) entry) (raw-set vec (+ pb 4) mode)))
-    ty))
+(defun infer-open-app (env sub e mode)
+  "Infer an open application's type using the row indexed by its syntax."
+  (declare (type env env) (type sub sub) (type app e))
+  (let ((row (app-memo-index e)) (mark **scoped**))
+    (or (infer-row-type **app-memo** row env sub e mode)
+        (progn
+          (tick)
+          (stat :infer-miss)
+          (let* ((type (infer-app-spine env sub e mode)) (vec **app-memo**))
+            (raw-set vec (+ row 3) sub)
+            (raw-set vec (+ row 4) env)
+            (raw-set vec (+ row 5) type)
+            (raw-set vec (+ row 6) (and (eq mode :check) (/= **scoped** mark) **uparams**))
+            (raw-set vec (+ row 7) mode)
+            type)))))
 
 (declaim (inline check-app-domain))
 (defun check-app-domain (at dom)
   "Require the argument type AT to agree with the function domain DOM."
   (unless (def-eq at dom) (kfail "application type mismatch")))
 
+(defun checked-binder-domain (env sub annotation domain)
+  "Validate a binder annotation against DOMAIN and return its semantic type."
+  (ensure-sort (infer env sub annotation :check))
+  (let ((type (ev env sub annotation)))
+    (check-app-domain type domain)
+    type))
+
+(defun check-lambda-argument (env sub e domain)
+  "Check consecutive lambdas directly against the expected function type."
+  (restoring-depth
+    (loop while (lam-p e)
+      do (tick)
+         (let* ((pi (function-pi domain))
+                (type (checked-binder-domain env sub (binder-dom e) (vpi-dom pi)))
+                (local (binder-local type)))
+           (setf e (binder-body e)
+                env (env-push env local)
+                domain (inst-pi-memo pi local))))
+    (check-app-domain (infer env sub e :check) domain)))
+
 (declaim (inline checked-argument bound-app-argument infer-app-argument))
 (defun checked-argument (env sub a domain used cp op)
   "Check A against DOMAIN, sharing the evaluation hash if its value is needed."
   (declare (type (and fixnum unsigned-byte) cp op))
   (stat :infer)
+  (when (lam-p a)
+    (check-lambda-argument env sub a domain)
+    (return-from checked-argument (if used (ev env sub a) **dummy**)))
   (if (= 0 (expr-bvr a))
       (let ((hash (memo-expr-hash cp a)))
         (check-app-domain (infer-closed-at-hash env sub a :check hash) domain)
         (if used (ev-closed-memo sub a hash) **dummy**))
-      (let ((hash (memo-expr-hash op a)))
-        (check-app-domain (infer-open-at-hash env sub a :check hash) domain)
-        (if used (ev-open-memo env sub a hash) **dummy**))))
+      (progn
+        (check-app-domain (infer-open-memo env sub a :check (memo-expr-hash op a)) domain)
+        (if used (ev-open-memo env sub a (memo-expr-hash op a)) **dummy**))))
 
 (defun bound-app-argument (env a mode p used)
   "Check a bound argument in :CHECK mode and return its value when used."
@@ -504,23 +527,15 @@ PB is E's projection bucket and H its raw open inference memo hash."
            (infer-redex env sub (binder-dom f) (binder-body f) a))
           (t (infer-unary-app env sub f a mode)))))
 
-(declaim (inline inference-projection-bucket))
-(defun inference-projection-bucket (e sub)
-  "Choose E and SUB's bucket in the five-slot projection table."
-  (* 5 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +infer-proj-bits+)))))
-
-(defun infer-app (env sub e mode closed h)
-  "Infer application E on a memo miss (see INFER-SLOW; ENV is empty when
-CLOSED).  Every spine is iterative and uses the shared argument arena."
-  (declare (type env env) (type sub sub) (type app e)
-           (type (and fixnum unsigned-byte) h))
+(defun infer-closed-app (sub e mode hash)
+  "Infer a closed application's type and record its checking scope."
+  (declare (type sub sub) (type app e) (type (and fixnum unsigned-byte) hash))
   (tick)
   (stat :infer-miss)
-  (let ((pb (if closed 0 (inference-projection-bucket e sub)))
-        (mark **scoped**))
-    (declare (fixnum pb mark))
-    (or (and (not closed) (infer-app-projection env sub e mode h pb))
-        (infer-app-store env sub e mode closed h pb mark (infer-app-spine env sub e mode)))))
+  (let* ((mark **scoped**) (type (infer-app-spine **empty-env** sub e mode))
+         (scope (and (eq mode :check) (/= **scoped** mark) **uparams**)))
+    (infer-closed-put **infer-closed** hash e sub mode (cons type scope))
+    type))
 
 (defun nat-typed-p (ty)
   "Whether TY is syntactically the Nat constant."

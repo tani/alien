@@ -9,8 +9,8 @@
     #:natlit-val #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val #:truly-the)
   (:import-from #:clean/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type #:find-const)
   (:import-from #:clean/src/nbe/package #:infer)
-  (:import-from #:clean/src/nbe/value #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
-    #:**eval-proj** #:**prune-cache** #:**trim-buf** #:+const+ #:+eval-proj-bits+ #:+lam+ #:args-of #:eframe
+  (:import-from #:clean/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
+    #:**prune-cache** #:**trim-buf** #:+const+ #:+lam+ #:app-memo-index #:args-of #:eframe
     #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-push
     #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:hash2 #:head-of
     #:hfin #:hfold #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-frame
@@ -394,12 +394,15 @@ cursor (environment and its index) to continue from."
            (ev-closed-miss ,sub ,e ,hash)))))
 
 (defmacro ev-open-memo (env sub e h)
-  "EV of open E at raw memo hash H, with its probe and miss inline."
+  "Evaluate open E using a syntax row for applications and HASH otherwise."
   (let ((hash (gensym "HASH")))
-    `(let ((,hash ,h))
+    `(progn
        (stat :ev-open)
-       (or (eval-open-get **eval-open** ,hash ,e ,sub ,env)
-           (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e ,hash))))))
+       (if (app-p ,e)
+           (eval-open-app ,env ,sub ,e)
+           (let ((,hash ,h))
+             (or (eval-open-get **eval-open** ,hash ,e ,sub ,env)
+                (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e ,hash))))))))
 
 (defmacro ev-memo (env sub e cp op)
   "EV of the non-variable term E, with its memo probe inline."
@@ -441,30 +444,27 @@ cursor (environment and its index) to continue from."
              (value (ev-inline env sub head cp op)))
         (if (neutral-p value) (mk-app value stk base end) (apply-args value stk base end))))))
 
-(declaim (inline eval-projected-app))
-(defun eval-projected-app (env sub e)
-  "Reuse an application value under an environment that agrees on its support."
-  (let* ((vec **eval-proj**) (mask (1- (ash 1 +eval-proj-bits+)))
-         (index (* 4 (logand (hash2 (expr-hash e) (sub-id sub)) mask))))
-    (declare (fixnum index))
+(defun eval-open-app (env sub e)
+  "Reuse an application under an environment that agrees on its support."
+  (declare (type app e))
+  (let* ((row (app-memo-index e)) (vec **app-memo**))
     (stat :eproj)
-    (when (and (eq (svref vec index) e) (eq (svref vec (+ index 1)) sub)
-               (agree (svref vec (+ index 2)) env (support e)))
+    (when (and (eq (svref vec row) sub)
+               (let ((saved (svref vec (+ row 1))))
+                (or (eq saved env) (agree saved env (support e)))))
       (stat :eproj-hit)
-      (return-from eval-projected-app (svref vec (+ index 3))))
+      (return-from eval-open-app (svref vec (+ row 2))))
     (tick)
-    (let ((value (ev-app env sub e)))
-      (raw-set vec index e)
-      (raw-set vec (+ index 1) sub)
-      (raw-set vec (+ index 2) env)
-      (raw-set vec (+ index 3) value)
+    (let* ((value (ev-app env sub e)) (vec **app-memo**))
+      (raw-set vec row sub)
+      (raw-set vec (+ row 1) env)
+      (raw-set vec (+ row 2) value)
       value)))
 
 (defun ev-open-miss (env sub e h)
   "Evaluate open E on a raw memo miss and remember its value under H."
   (declare (type (and fixnum unsigned-byte) h))
-  (let ((value (if (app-p e) (eval-projected-app env sub e) (ev-miss env sub e))))
-    (eval-open-put **eval-open** h e sub env value)))
+  (eval-open-put **eval-open** h e sub env (ev-miss env sub e)))
 
 (declaim (inline ev-lambda ev-pi))
 (defun ev-lambda (env sub e)

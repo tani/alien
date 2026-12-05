@@ -7,7 +7,8 @@
     #:level-param-p #:level-to-string)
   (:export #:%mk-let #:%mk-proj #:*const-tab* #:*fvar-counter* #:*fvar-depth* #:*intern-perm* #:*memo-pool*
     #:*perm-tab* #:*prop* #:*recent-applications* #:*subst-cache* #:*subst-tags* #:*temp-tab* #:*universe-keys*
-    #:*universe-substitutions* #:+temp+ #:abstract-fvars #:app #:app-arg #:app-fn #:app-p #:binder #:binder-bi
+    #:*universe-substitutions* #:+temp+ #:abstract-fvars #:app #:app-arg #:app-cache-slot #:app-fn #:app-p
+    #:binder #:binder-bi
     #:binder-bname #:binder-body #:binder-bvr #:binder-dom #:binder-telescope-length #:bvar #:bvar-idx #:bvar-p
     #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr #:expr-checked-type #:expr-equal #:expr-flags
     #:expr-has-const-p #:expr-has-fvar-in #:expr-hash #:expr-info #:expr-to-string #:fvar #:fvar-p #:fvar-type
@@ -43,7 +44,7 @@
 
 ;;; Every node keeps its hash (32 bits), its loose bound variable range (24
 ;;; bits; Lean itself limits it to 20), its flags (4 bits) and, for binders,
-;;; the binder info (2 bits) in one fixnum, so an application takes 56 bytes.
+;;; the binder info (2 bits) in one fixnum.
 
 (defconstant +bvr-limit+ (ash 1 24))
 
@@ -89,7 +90,9 @@
 (defstruct (app (:include expr) (:constructor %mk-app (info fn arg arity)) (:copier nil))
   (fn nil :type expr)
   (arg nil :type expr)
-  (arity 1 :type fixnum :read-only t))
+  (arity 1 :type fixnum :read-only t)
+  ;; An absolute dense-row token, never a pointer into a checking arena.
+  (cache-slot 0 :type (and fixnum unsigned-byte)))
 
 (declaim (ftype (function (t) (values fixnum &optional)) get-app-num-args)
          (inline get-app-num-args))
