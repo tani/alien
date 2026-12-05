@@ -1,0 +1,46 @@
+name: Arena Nat conversion memory check
+on:
+  push:
+    branches: [arena/nat-16g-check]
+
+permissions:
+  contents: read
+
+jobs:
+  nat-conversion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Clean with SBCL 2.6.4
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.4/sbcl-2.6.4-x86-64-linux-binary.tar.bz2 -o sbcl.tar.bz2
+          echo '466933f9b4f403b6a49b2a7cc755fdd5d827c3b354aa3c8c0d96697e5da1e9fc  sbcl.tar.bz2' | sha256sum -c
+          tar -xf sbcl.tar.bz2
+          cd sbcl-2.6.4-x86-64-linux
+          INSTALL_ROOT="$RUNNER_TEMP/sbcl" sh install.sh
+          export PATH="$RUNNER_TEMP/sbcl/bin:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          make build
+      - name: Retry both published tests on 16 GB
+        shell: bash
+        run: |
+          free -h
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://arena.lean-lang.org/lean-arena-tests.tar.gz -o arena-tests.tar.gz
+          tar -xzf arena-tests.tar.gz good/perf/unfold-before-literal.ndjson good/perf/unfold-before-literal-fallback.ndjson
+          sha256sum -c <<'SUMS'
+          ca30fb3a52b7c0b130f318777fd9ac215fe3510aeca6f22b34fa2d08a4940f3c  good/perf/unfold-before-literal.ndjson
+          f0ba42ccc7c0f4a08fbc66413976ae0547a2eafcd56f14384c2f76440fe9d017  good/perf/unfold-before-literal-fallback.ndjson
+          SUMS
+          failed=0
+          for test in good/perf/unfold-before-literal*.ndjson; do
+            echo "::group::$test"
+            /usr/bin/time -v timeout 270 env GC_THREADS=0 "$GITHUB_WORKSPACE/build/clean" "$test" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
