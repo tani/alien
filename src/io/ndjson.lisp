@@ -31,19 +31,19 @@
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-(defparameter *keys*
-  '(:meta :in :il :ie :str :num :pre :i :param :succ :max :imax :bvar :sort :const
-    :name :us :app :fn :arg :lam :forallE :letE :binderInfo :body :type :value :nondep
-    :mdata :expr :proj :typeName :idx :struct :natVal :strVal :def :thm :axiom :opaque
-    :quot :inductive :all :hints :regular :levelParams :safety :isUnsafe :kind :ctors :recs
-    :types :cidx :induct :numFields :numParams :k :numIndices :numMinors :numMotives :rules
-    :ctor :nfields :rhs :isRec :isReflexive :numNested :exporter :format :lean :version
-    :githash :isImpredicative :isK :hasProjections :hasEta :hasLargeElim))
+ (defparameter *keys*
+   '(:meta :in :il :ie :str :num :pre :i :param :succ :max :imax :bvar :sort :const
+     :name :us :app :fn :arg :lam :forallE :letE :binderInfo :body :type :value :nondep
+     :mdata :expr :proj :typeName :idx :struct :natVal :strVal :def :thm :axiom :opaque
+     :quot :inductive :all :hints :regular :levelParams :safety :isUnsafe :kind :ctors :recs
+     :types :cidx :induct :numFields :numParams :k :numIndices :numMinors :numMotives :rules
+     :ctor :nfields :rhs :isRec :isReflexive :numNested :exporter :format :lean :version
+     :githash :isImpredicative :isK :hasProjections :hasEta :hasLargeElim))
 
-(defun key-index-of (k)
-  "Return the fixed scanner index of known keyword K."
-  (or (position k (the list *keys*) :test #'eq)
-      (error "unknown key ~S" k))))
+ (defun key-index-of (k)
+   "Return the fixed scanner index of known keyword K."
+   (or (position k (the list *keys*) :test #'eq)
+       (error "unknown key ~S" k))))
 
 
 (defun key-name (k)
@@ -223,7 +223,7 @@
   (let ((cp (escaped-codepoint buf i)))
     (incf i 4)
     (when (and (<= #xD800 cp #xDBFF) (< (+ i 1) end)
-      (= (aref buf i) 92) (= (aref buf (1+ i)) (char-code #\u)))
+           (= (aref buf i) 92) (= (aref buf (1+ i)) (char-code #\u)))
       (let ((lo (escaped-codepoint buf (+ i 2))))
         (when (<= #xDC00 lo #xDFFF)
           (setf cp (+ #x10000 (ash (- cp #xD800) 10) (- lo #xDC00)))
@@ -249,13 +249,13 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
     (declare (fixnum i))
     (loop while (< i end)
       do (let ((j (or (position 92 buf :start i :end end) end)))
-        (declare (fixnum j))
-        (decode-unescaped-run buf i j out)
-        (setf i j)
-        (when (< i end)
-          (let ((e (aref buf (1+ i))))
-            (incf i 2)
-            (if (= e (char-code #\u))
+          (declare (fixnum j))
+          (decode-unescaped-run buf i j out)
+          (setf i j)
+          (when (< i end)
+            (let ((e (aref buf (1+ i))))
+              (incf i 2)
+              (if (= e (char-code #\u))
                 (setf i (write-unicode-escape buf i end out))
                 (write-simple-escape e out))))))
     (coerce (get-output-stream-string out) '(simple-array character (*)))))
@@ -357,15 +357,15 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 ;;; Only the first COUNT ids have been initialized.  TABLE-STORE fills gaps
 ;;; before exposing them, so unused capacity need not be initialized to NIL.
 (defstruct (itab
-    (:constructor make-itab
-        (&optional (size 1024)
-         &aux (vec (make-array (the (and fixnum unsigned-byte) size))))))
+            (:constructor make-itab
+                (&optional (size 1024)
+                &aux (vec (make-array (the (and fixnum unsigned-byte) size))))))
   (vec nil :type simple-vector)
   (count 0 :type (and fixnum unsigned-byte)))
 
 (defstruct (importer
-    (:copier nil)
-    (:constructor make-importer (&optional (expr-size 1024))))
+            (:copier nil)
+            (:constructor make-importer (&optional (expr-size 1024))))
   (names (make-itab))
   (levels (make-itab))
   (exprs (make-itab (the (and fixnum unsigned-byte) expr-size)))
@@ -801,9 +801,9 @@ universe parameters and type."
   "Dispatch scanned key TAG over key lists CLAUSES, rejecting other records."
   `(cond
     ,@(loop for (keys . body) in clauses
-      collect `((or ,@(loop for k in (if (listp keys) keys (list keys))
+       collect `((or ,@(loop for k in (if (listp keys) keys (list keys))
                 collect `(= ,tag (kx ,k))))
-         ,@body))
+                ,@body))
     (t (kfail "bad record"))))
 
 (declaim (inline scan-name-record scan-level-record scan-application scan-binder
@@ -970,7 +970,7 @@ every step stays in word arithmetic."
       (loop for off = (min skip last) then (min (+ off 8) last)
         collect `(unless (= (sb-sys:sap-ref-64 q ,off)
                 ,(literal-word str off 8))
-             (fast-failure))
+                (fast-failure))
         until (= off last))))
 
   (defun literal-check-forms (str skip)
@@ -986,7 +986,7 @@ every step stays in word arithmetic."
                (fast-failure)))))
         ((< len 8)
          `((unless (= (logand (sb-sys:sap-ref-64 q 0) ,(1- (ash 1 (* 8 len))))
-               ,(literal-word str 0 len))
+                ,(literal-word str 0 len))
              (fast-failure))))
         (t (literal-word-checks str 0))))))
 
@@ -1035,8 +1035,8 @@ every step stays in word arithmetic."
   '(let* ((w (sb-sys:sap-ref-64 q 0))
           (x (logxor w #x3030303030303030))
           (bad (logand
-            (logior x (logand (+ x #x0606060606060606) #xffffffffffffffff))
-            #xf0f0f0f0f0f0f0f0)))
+                (logior x (logand (+ x #x0606060606060606) #xffffffffffffffff))
+                #xf0f0f0f0f0f0f0f0)))
     (declare (type (unsigned-byte 64) w x bad))
     (fast-number-branches x bad)))
 
@@ -1408,11 +1408,11 @@ read, the slot LINE of ST holds its byte offset."
   (loop while (< (jparser-pos p) lim)
     do (multiple-value-bind (pos count)
            (fast-lines imp st buf (jparser-pos p) lim)
-      (declare (fixnum pos count))
-      (incf (the fixnum (car lines)) count)
-      (setf (jparser-pos p) pos)
-      (when (< pos lim)
-        (import-nonfast-line imp sc p lines)))))
+        (declare (fixnum pos count))
+        (incf (the fixnum (car lines)) count)
+        (setf (jparser-pos p) pos)
+        (when (< pos lim)
+          (import-nonfast-line imp sc p lines)))))
 
 (defun report-chunk-error (e buf st p lines)
   "Report kernel error E with its one-based input line, reset error state."

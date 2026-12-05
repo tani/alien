@@ -2,3 +2,4 @@ build/
 out/
 reference/
 __pycache__/
+.venv/

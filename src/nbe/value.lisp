@@ -199,7 +199,7 @@ ordered by frequency is cheaper."
   (inst-result nil))
 
 (defstruct (vlam (:include val) (:constructor %vlam (bits dom env sub body typed))
-    (:copier nil) (:predicate nil))
+            (:copier nil) (:predicate nil))
   (dom nil)                             ; a LAZY
   (env nil)
   (sub nil)
@@ -226,7 +226,7 @@ ordered by frequency is cheaper."
   (uf 0))
 
 (defstruct (vconst (:include vneu) (:constructor %vconst (bits name levels))
-    (:copier nil) (:predicate nil))
+            (:copier nil) (:predicate nil))
   (name nil :type name)
   (levels nil :type list)
   (body 0)                              ; the definition's body at these levels
@@ -236,12 +236,12 @@ ordered by frequency is cheaper."
   (delta 0))                            ; see UNFOLDABLE
 
 (defstruct (vlocal (:include vneu) (:constructor %vlocal (bits type value))
-    (:copier nil) (:predicate nil))
+            (:copier nil) (:predicate nil))
   (type nil)
   (value nil))
 
 (defstruct (vproj (:include vneu) (:constructor %vproj (bits sname idx struct))
-    (:copier nil) (:predicate nil))
+            (:copier nil) (:predicate nil))
   (sname nil :type name)
   (idx 0 :type fixnum)
   (struct nil :type val))
@@ -250,7 +250,7 @@ ordered by frequency is cheaper."
 (locally
   (declare (optimize (speed 1) (space 1)))
   (defstruct (vapp (:include vneu) (:constructor %vapp (bits head args hash))
-      (:copier nil) (:predicate nil))
+              (:copier nil) (:predicate nil))
     (head nil :type vneu)
     (args #() :type simple-vector)
     (hash 0 :type (unsigned-byte 64) :read-only t)))
@@ -298,7 +298,7 @@ ordered by frequency is cheaper."
   (depth 0 :type fixnum))
 
 (defstruct (enode (:include env) (:constructor %enode (bits depth head tail base)) (:copier nil)
-    (:predicate nil))
+            (:predicate nil))
   (head nil :type val)
   (tail nil :type env)
   (base nil :type env))                 ; the frame below the run
@@ -437,7 +437,7 @@ ordered by frequency is cheaper."
   `(ash ,mask -1))
 
 (defstruct (mtab (:constructor %make-mtab (vec mask stride &aux (limit (grow-limit mask))))
-    (:copier nil) (:predicate nil))
+            (:copier nil) (:predicate nil))
   (vec #() :type simple-vector)
   (mask 0 :type fixnum)                 ; entries - 1
   (stride 0 :type fixnum)

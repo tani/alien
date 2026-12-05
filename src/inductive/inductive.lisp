@@ -24,7 +24,7 @@
 
 (in-package #:clean/src/inductive/inductive)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
-  (space 0) (compilation-speed 0))) ; see package.lisp
+          (space 0) (compilation-speed 0))) ; see package.lisp
 
 ;;; Inductive declarations: the exported block (types, constructors and
 ;;; recursors) is not trusted. Types and constructors are checked, nested
@@ -81,7 +81,7 @@
     (loop while (pi-p ty)
       do (setf ty
            (whnf (instantiate1 (binder-body ty)
-             (mk-fvar (binder-dom ty) nil (binder-bname ty))))))
+                (mk-fvar (binder-dom ty) nil (binder-bname ty))))))
     ty))
 
 (defun rec-argument-idx (st ty)
@@ -132,7 +132,7 @@
                (setf params (append params (list param)))))
            (progn
              (setf ty (instantiate1 (binder-body ty)
-               (mk-fvar (binder-dom ty) nil (binder-bname ty))))
+                (mk-fvar (binder-dom ty) nil (binder-bname ty))))
              (incf nidx)))
          (incf i))
     (when (< i nparams)
@@ -223,7 +223,7 @@
   "Return true when any constructor has a recursive field."
   (loop for it across (ist-types st)
     thereis (loop for ctor in (itype-ctors it)
-      thereis (constructor-is-recursive-p st (cdr ctor)))))
+             thereis (constructor-is-recursive-p st (cdr ctor)))))
 
 (defun constructor-is-reflexive-p (st ty)
   "Return true when a constructor has a higher-order recursive field."
@@ -235,7 +235,7 @@
   "Return true when any constructor has a higher-order recursive field."
   (loop for it across (ist-types st)
     thereis (loop for ctor in (itype-ctors it)
-      thereis (constructor-is-reflexive-p st (cdr ctor)))))
+             thereis (constructor-is-reflexive-p st (cdr ctor)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Elimination level, K
@@ -345,7 +345,7 @@
     (loop while (pi-p ty)
       do (if (< i (ist-nparams st))
            (setf ty (instantiate1 (binder-body ty)
-             (svref (ist-params st) i)))
+                (svref (ist-params st) i)))
            (let ((field (mk-fvar (binder-dom ty) nil (binder-bname ty))))
              (push field fields)
              (when (rec-argument-idx st (binder-dom ty))
@@ -371,7 +371,7 @@
     (loop while (pi-p (setf ty (whnf ty)))
       do (if (< i (ist-nparams st))
            (setf ty (instantiate1 (binder-body ty)
-             (svref (ist-params st) i)))
+                (svref (ist-params st) i)))
            (let ((x (mk-fvar (binder-dom ty) nil (binder-bname ty))))
              (push x indices)
              (setf ty (instantiate1 (binder-body ty) x))))

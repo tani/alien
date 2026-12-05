@@ -258,7 +258,7 @@ declarations that take longer than this many seconds.")
         do (with-wide-support-batch
              (sb-vm:with-arena (arena)
                (setf next (check-worker-batch work results next arena progress completed start))))
-            until (= next (length work))
+           until (= next (length work))
             do (sb-sys:without-gcing (sb-vm:rewind-arena arena)))
     (sb-sys:without-gcing (sb-vm:destroy-arena arena))))
 

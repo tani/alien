@@ -548,7 +548,7 @@ and A substituted into its type."
       (infer-open-put **infer-open** (open-expr-hash env sub e) e sub env mode entry)))
 
 (declaim (inline infer-const-expr infer-lambda-expr infer-pi-expr check-let-value infer-let-expr
-  infer-proj-expr infer-nonapplication inference-environment reuse-trimmed-type cache-inference-miss))
+          infer-proj-expr infer-nonapplication inference-environment reuse-trimmed-type cache-inference-miss))
 (defun infer-const-expr (sub e check)
   "Look up a constant and instantiate its type after validating its universe arguments."
   (let ((constant (find-const (const-name e))) (levels (const-levels e)))

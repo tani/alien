@@ -299,7 +299,7 @@
   (and (<= (the fixnum (car a)) (poly-min b))
        (loop for (u . k) in (cdr a)
          always (let ((e (assoc u (cdr b) :test #'eq)))
-           (and e (>= (the fixnum (cdr e)) (the fixnum k)))))))
+                (and e (>= (the fixnum (cdr e)) (the fixnum k)))))))
 
 (defun level-split-param (l)
   "Choose a parameter on which an unresolved imax in L depends."

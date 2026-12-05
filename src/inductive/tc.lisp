@@ -34,10 +34,10 @@
 
 (in-package #:clean/src/inductive/tc)
 (declaim (optimize (speed 3)
-    (safety 0)
-    (debug 0)
-    (space 0)
-    (compilation-speed 0))) ; see package.lisp
+          (safety 0)
+          (debug 0)
+          (space 0)
+          (compilation-speed 0))) ; see package.lisp
 
 ;;; Type checker: inference, weak head normalisation, definitional equality.
 ;;; Algorithmically this follows the Lean 4 C++ kernel (type_checker.cpp).
@@ -56,7 +56,7 @@
 (defvar *const-type-cache* (make-stab))
 (defvar *const-value-cache* (make-stab))
 (declaim (type stab *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
-    *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)
+          *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)
   (sb-ext:always-bound *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
     *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*))
 
@@ -82,7 +82,7 @@
   "Clear every cache whose keys or values belong to one declaration."
   (stab-clear *rec-rhs-cache*)
   (mapc #'stab-clear (list *check-cache* *infer-cache* *infer-only-cache* *whnf-core-cache* *whnf-cache*
-      *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
+                *eqv-cache* *fail-cache* *const-type-cache* *const-value-cache*)))
 
 (defun promote-node (e lookup store)
   "Promote E through memo LOOKUP/STORE, reusing existing permanent copies."
@@ -99,11 +99,11 @@
     (fvar (throw 'promote-nonpermanent nil))
     (app (mk-app (promote-node (app-fn e) lookup store) (promote-node (app-arg e) lookup store)))
     (lam (mk-lam (promote-node (binder-dom e) lookup store) (promote-node (binder-body e) lookup store)
-        (binder-bname e) (binder-bi e)))
+          (binder-bname e) (binder-bi e)))
     (pi (mk-pi (promote-node (binder-dom e) lookup store) (promote-node (binder-body e) lookup store)
-        (binder-bname e) (binder-bi e)))
+         (binder-bname e) (binder-bi e)))
     (let-e (mk-let (promote-node (let-e-type e) lookup store) (promote-node (let-e-val e) lookup store)
-        (promote-node (let-e-body e) lookup store) (let-e-bname e)))
+            (promote-node (let-e-body e) lookup store) (let-e-bname e)))
     (proj (mk-proj (proj-sname e) (proj-idx e) (promote-node (proj-struct e) lookup store)))
     (bvar (mk-bvar (bvar-idx e)))
     (sort (mk-sort (sort-level e)))
@@ -188,9 +188,9 @@ domains, so they need no instance."
   (if (zerop m)
     (const-value-inst e c)
     (flet ((body ()
-          (let ((v (cinfo-value c)))
-            (dotimes (i m) (setf v (binder-body v)))
-            (instantiate-lparams v (cinfo-lparams c) (const-levels e)))))
+            (let ((v (cinfo-value c)))
+              (dotimes (i m) (setf v (binder-body v)))
+              (instantiate-lparams v (cinfo-lparams c) (const-levels e)))))
       (if (cinfo-added c)
         (cached (*global-const-value-cache* e m) (let ((*intern-perm* t)) (body)))
         (cached (*const-value-cache* e m) (body))))))
@@ -230,11 +230,11 @@ entries on STACK, with the leading lambdas already applied."
 (defun string-lit-to-constructor (e)
   "Expand string literal E into String.ofList applied to its character list."
   (let* ((char (mk-const *n-char* '()))
-      (lz (list *level-zero*))
-      (nil-e (mk-app (mk-const *n-list-nil* lz) char))
-      (cons-e (mk-app (mk-const *n-list-cons* lz) char))
-      (ofnat (mk-const *n-char-ofnat* '()))
-      (r nil-e))
+         (lz (list *level-zero*))
+         (nil-e (mk-app (mk-const *n-list-nil* lz) char))
+         (cons-e (mk-app (mk-const *n-list-cons* lz) char))
+         (ofnat (mk-const *n-char-ofnat* '()))
+         (r nil-e))
     (loop for ch across (reverse (strlit-val e))
       do (setf r (mk-app (mk-app cons-e (mk-app ofnat (mk-natlit (char-code ch)))) r)))
     (mk-app (mk-const *n-string-oflist* '()) r)))
@@ -305,16 +305,16 @@ entries on STACK, with the leading lambdas already applied."
     (return-from infer (unparameterized-const-type e)))
   (when (has-loose-bvars-p e) (kfail "unexpected loose bound variable"))
   (let* ((cached (stab-get *infer-cache* e nil))
-      (token (if (has-lparam-p e) *check-token* *scope-tokens*)))
+         (token (if (has-lparam-p e) *check-token* *scope-tokens*)))
     (cond ((and cached (eq (car cached) token)) (if deferred (cdr cached) (force-application-type (cdr cached))))
       ((not infer-only)
-        (let* ((r (if (and deferred (app-p e)) (infer-app e t) (infer-core e nil))) (entry (cons token r)))
-          (stab-put *infer-cache* e nil entry)
-          r))
+       (let* ((r (if (and deferred (app-p e)) (infer-app e t) (infer-core e nil))) (entry (cons token r)))
+         (stab-put *infer-cache* e nil entry)
+         r))
       ((perm-p e)
-        (or (stab-get *g-infer-only-cache* e nil)
-          (keep-perm *g-infer-only-cache* e nil
-            (cached (*infer-only-cache* e) (infer-core e t)))))
+       (or (stab-get *g-infer-only-cache* e nil)
+         (keep-perm *g-infer-only-cache* e nil
+           (cached (*infer-only-cache* e) (infer-core e t)))))
       (t (cached (*infer-only-cache* e) (infer-core e t))))))
 
 (defun infer-core (e infer-only)
@@ -355,31 +355,31 @@ entries on STACK, with the leading lambdas already applied."
   "Compare the corresponding children of matching application-domain nodes P and A."
   (declare (simple-vector args) (fixnum d end count))
   (cond ((app-p p)
-      (and (app-p a)
-        (domain-match-node (app-arg p) (app-arg a) d args end count)
-        (domain-match-node (app-fn p) (app-fn a) d args end count)))
+         (and (app-p a)
+           (domain-match-node (app-arg p) (app-arg a) d args end count)
+           (domain-match-node (app-fn p) (app-fn a) d args end count)))
     ((pi-p p)
-      (and (pi-p a)
-        (domain-match-node (binder-dom p) (binder-dom a) d args end count)
-        (domain-match-node (binder-body p) (binder-body a) (1+ d) args end count)))
+     (and (pi-p a)
+       (domain-match-node (binder-dom p) (binder-dom a) d args end count)
+       (domain-match-node (binder-body p) (binder-body a) (1+ d) args end count)))
     ((lam-p p)
-      (and (lam-p a)
-        (domain-match-node (binder-dom p) (binder-dom a) d args end count)
-        (domain-match-node (binder-body p) (binder-body a) (1+ d) args end count)))
+     (and (lam-p a)
+       (domain-match-node (binder-dom p) (binder-dom a) d args end count)
+       (domain-match-node (binder-body p) (binder-body a) (1+ d) args end count)))
     ((proj-p p)
-      (and (proj-p a) (eq (proj-sname p) (proj-sname a)) (= (proj-idx p) (proj-idx a))
-        (domain-match-node (proj-struct p) (proj-struct a) d args end count)))))
+     (and (proj-p a) (eq (proj-sname p) (proj-sname a)) (= (proj-idx p) (proj-idx a))
+       (domain-match-node (proj-struct p) (proj-struct a) d args end count)))))
 
 (defun domain-match-node (p a d args end count)
   "Match P under D binders against A, resolving earlier arguments from ARGS without substitution."
   (declare (simple-vector args) (fixnum d end count))
   (cond ((<= (expr-bvr p) d) (same-term-p p a))
     ((bvar-p p)
-      (let ((k (- (bvar-idx p) d)))
-        (declare (fixnum k))
-        (and (< k count) (same-term-p a (svref args (- end 1 k))))))
+     (let ((k (- (bvar-idx p) d)))
+       (declare (fixnum k))
+       (and (< k count) (same-term-p a (svref args (- end 1 k))))))
     ((plusp (decf *domain-match-fuel*))
-      (domain-match-children p a d args end count))))
+     (domain-match-children p a d args end count))))
 
 (defun matches-domain (pattern actual args end count)
   "Recognize an application domain after substituting preceding arguments.
@@ -408,17 +408,17 @@ binders of the pattern, bound variable K >= D stands for argument K - D."
       (unless (< i n) (return-from deferred-domain-match-node nil))
       (setf q (svref vals (the fixnum (- n i 1))))))
   (cond ((and (not (has-loose-bvars-p p))
-        (or (eq p q) (and (= (expr-hash p) (expr-hash q)) (same-syntax p q))))
-      t)
+          (or (eq p q) (and (= (expr-hash p) (expr-hash q)) (same-syntax p q))))
+         t)
     ((and (app-p p) (app-p q) (plusp (decf *deferred-domain-match-fuel*)))
-      (and (deferred-domain-match-node (app-fn p) (app-fn q) args vals end count n)
-        (deferred-domain-match-node (app-arg p) (app-arg q) args vals end count n)))))
+     (and (deferred-domain-match-node (app-fn p) (app-fn q) args vals end count n)
+       (deferred-domain-match-node (app-arg p) (app-arg q) args vals end count n)))))
 
 (defun matches-deferred-domain (p a args end count)
   "Match domain P with deferred type A under a fresh bounded syntax-walk fuel."
   (declare (simple-vector args) (fixnum end count) (type application-type a))
   (let* ((vals (application-type-args a)) (n (length vals))
-      (*deferred-domain-match-fuel* 128))
+         (*deferred-domain-match-fuel* 128))
     (declare (fixnum n))
     (deferred-domain-match-node p (application-type-body a) args vals end count n)))
 
@@ -444,10 +444,10 @@ binders of the pattern, bound variable K >= D stands for argument K - D."
   (declare (simple-vector args) (fixnum i j))
   (let ((count (the fixnum (- i j))))
     (unless (and actual
-        (or (if (application-type-p actual)
-            (matches-deferred-domain domain actual args i count)
-            (matches-domain domain actual args i count))
-          (domain-congruence domain args i count actual)))
+             (or (if (application-type-p actual)
+                (matches-deferred-domain domain actual args i count)
+                (matches-domain domain actual args i count))
+               (domain-congruence domain args i count actual)))
       (let ((d (instantiate-rev domain args count j)))
         (unless (if actual (is-def-eq (force-application-type actual) d) (check-has-type a d))
           (kfail "application type mismatch: ~A~%  argument type ~A~%  expected ~A"
@@ -469,7 +469,7 @@ binders of the pattern, bound variable K >= D stands for argument K - D."
       (unless (pi-p fty)
         (setf fty (ensure-pi (instantiate-rev fty args (the fixnum (- i j)) j)) j i))
       (let* ((a (svref args i)) (domain (binder-dom fty))
-          (actual (unless (lam-p a) (infer a nil t))))
+             (actual (unless (lam-p a) (infer a nil t))))
         (check-application-argument f a domain actual args i j))
       (setf fty (binder-body fty))
       (when (< i (1- n))
@@ -490,10 +490,10 @@ compared with the binder domain instantiated with the preceding arguments;
 the body is instantiated once at the end (or whenever whnf is needed to
 expose the next binder)."
   (let* ((n (get-app-num-args e)) (short (if (<= n 64) n 0))
-      (stack-args (make-array short)) (stack-prefixes (make-array short))
-      (args (if (= short n) stack-args (make-array n)))
-      (prefixes (if (= short n) stack-prefixes (make-array n)))
-      (cache *prefix-cache*))
+         (stack-args (make-array short)) (stack-prefixes (make-array short))
+         (args (if (= short n) stack-args (make-array n)))
+         (prefixes (if (= short n) stack-prefixes (make-array n)))
+         (cache *prefix-cache*))
     (declare (dynamic-extent stack-args stack-prefixes) (fixnum n))
     (multiple-value-bind (f fty begin j) (scan-application-spine e n args prefixes cache)
       (multiple-value-setq (fty j)
@@ -534,8 +534,8 @@ inferred type nor instantiates it again."
   "Open one lambda/pi pair, returning its body, expected body, locals and new depth."
   (declare (simple-vector locals) (fixnum n p))
   (let* ((d (instantiate-rev (binder-dom e) locals n))
-      (domain (instantiate-rev (binder-dom expected) locals (the fixnum (- n p)) p))
-      (same (same-term-p d domain)))
+         (domain (instantiate-rev (binder-dom expected) locals (the fixnum (- n p)) p))
+         (same (same-term-p d domain)))
     (unless (and wf same)
       (ensure-sort (infer d nil))
       (unless (is-def-eq d domain) (return-from open-checked-binder nil)))
@@ -562,7 +562,7 @@ inferred type nor instantiates it again."
   (dotimes (i arity fty)
     (declare (fixnum i))
     (unless (and (pi-p fty) (eq domain (binder-dom fty))
-        (not (has-loose-bvars-p (binder-body fty))))
+             (not (has-loose-bvars-p (binder-body fty))))
       (return nil))
     (setf fty (binder-body fty))))
 
@@ -601,10 +601,10 @@ inferred type nor instantiates it again."
   (declare (fixnum k))
   (with-memo (lookup store)
     (labels ((go1 (e k)
-          (declare (fixnum k))
-          (cond ((<= (expr-bvr e) k) nil)
-            ((bvar-p e) (= (bvar-idx e) k))
-            (t (let ((r (lookup e k)))
+              (declare (fixnum k))
+              (cond ((<= (expr-bvr e) k) nil)
+                ((bvar-p e) (= (bvar-idx e) k))
+                (t (let ((r (lookup e k)))
                 (if r
                 (eq r :yes)
                 (let ((v (typecase e
@@ -634,28 +634,28 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
   (declare (simple-vector locals) (fixnum n))
   (cond ((zerop (expr-bvr e)) (check-has-type e expected))
     ((lam-p e)
-      (let* ((pi (pi-p expected)) (p (if pi expected (whnf expected))))
-        (if (pi-p p)
-          (let ((*fvar-depth* *fvar-depth*))
-            (check-open-body e p locals n (and pi wf)))
-          (check-has-type (instantiate-rev e locals n) expected))))
+     (let* ((pi (pi-p expected)) (p (if pi expected (whnf expected))))
+       (if (pi-p p)
+         (let ((*fvar-depth* *fvar-depth*))
+           (check-open-body e p locals n (and pi wf)))
+         (check-has-type (instantiate-rev e locals n) expected))))
     ((and (app-p e) (open-lambda-argument-p e))
-      (is-def-eq (infer-open-app e locals n) expected))
+     (is-def-eq (infer-open-app e locals n) expected))
     (t (check-has-type (instantiate-rev e locals n) expected))))
 
 (defun open-lambda-argument-p (e)
   "Does the application E have an open lambda argument?"
   (loop while (app-p e)
     do (let ((a (app-arg e)))
-      (when (and (lam-p a) (has-loose-bvars-p a)) (return t)))
+        (when (and (lam-p a) (has-loose-bvars-p a)) (return t)))
     (setf e (app-fn e))))
 
 (defun check-open-application-argument (e a domain body vals i locals n)
   "Check one open argument in place when independent, otherwise instantiate and retain it in VALS."
   (declare (simple-vector vals locals) (fixnum i n))
   (if (and (has-loose-bvars-p a)
-      (or (lam-p a) (and (app-p a) (open-lambda-argument-p a)))
-      (not (binder-dependent-p body)))
+       (or (lam-p a) (and (app-p a) (open-lambda-argument-p a)))
+       (not (binder-dependent-p body)))
     (unless (check-open a locals n domain t)
       (kfail "application type mismatch: ~A~%  expected ~A"
         (expr-to-string (instantiate-rev e locals n)) (expr-to-string domain)))
@@ -671,13 +671,13 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
   (declare (simple-vector locals) (fixnum n))
   (multiple-value-bind (f args) (get-app-args e)
     (let* ((nargs (length args)) (fty (infer (instantiate-rev f locals n) nil))
-        (vals (make-array nargs :initial-element nil)) (j 0))
+           (vals (make-array nargs :initial-element nil)) (j 0))
       (declare (fixnum nargs j))
       (dotimes (i nargs)
         (unless (pi-p fty)
           (setf fty (ensure-pi (instantiate-rev fty vals (the fixnum (- i j)) j)) j i))
         (let ((dom (instantiate-rev (binder-dom fty) vals (the fixnum (- i j)) j))
-            (body (binder-body fty)))
+              (body (binder-body fty)))
           (check-open-application-argument e (svref args i) dom body vals i locals n)
           (setf fty body)))
       (instantiate-rev fty vals (the fixnum (- nargs j)) j))))
@@ -686,8 +686,8 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
   "Return the instantiated expected binder domain after checking both domains."
   (declare (simple-vector vec) (fixnum n))
   (let* ((de (binder-dom e)) (dq (binder-dom p)) (same (same-term-p de dq))
-      (dp (instantiate-rev dq vec n))
-      (dl (if same dp (instantiate-rev de vec n))))
+         (dp (instantiate-rev dq vec n))
+         (dl (if same dp (instantiate-rev de vec n))))
     (unless (and same wf)
       (ensure-sort (infer dl nil)))
     (unless (or same (is-def-eq dl dp))
@@ -710,7 +710,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
 (defun check-lambda-has-type (e expected)
   "Check a lambda against a pi without abstracting its inferred type."
   (let* ((wf (pi-p expected)) (p (if wf expected (whnf expected)))
-      (*fvar-depth* *fvar-depth*))
+         (*fvar-depth* *fvar-depth*))
     (if (not (pi-p p))
       (is-def-eq (infer e nil) expected)
       (let ((vec (make-array (min (binder-telescope-length e #'lam-p)
@@ -723,8 +723,8 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
   "Infer an application spine without rechecking argument domains or binder well-formedness."
   (multiple-value-bind (f args) (get-app-args e)
     (let* ((n (length args))
-        (fty (infer f t))
-        (j 0))
+           (fty (infer f t))
+           (j 0))
       (declare (fixnum n j))
       (dotimes (i n)
         (if (pi-p fty)
@@ -739,28 +739,28 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
 (defun infer-lambda (e infer-only)
   "Open E's lambda telescope and build a pi type around its inferred body type."
   (let* ((vec (make-array (binder-telescope-length e #'lam-p))) (n 0)
-      (*fvar-depth* *fvar-depth*))
+         (*fvar-depth* *fvar-depth*))
     (declare (fixnum n))
     (loop while (lam-p e)
       do (let ((d (instantiate-rev (binder-dom e) vec n)))
-        (unless infer-only (ensure-sort (infer d nil)))
-        (setf (svref vec n) (mk-local d nil (binder-bname e)))
-        (incf n)
-        (setf e (binder-body e))))
+          (unless infer-only (ensure-sort (infer d nil)))
+          (setf (svref vec n) (mk-local d nil (binder-bname e)))
+          (incf n)
+          (setf e (binder-body e))))
     (mk-binding-fvars nil vec (infer (instantiate-rev e vec n) infer-only))))
 
 (defun infer-pi (e infer-only)
   "Return the universe level of pi type E."
   (let* ((vec (make-array (binder-telescope-length e #'pi-p))) (n 0) (us '())
-      (*fvar-depth* *fvar-depth*))
+         (*fvar-depth* *fvar-depth*))
     (declare (fixnum n))
     (loop while (pi-p e)
       do (let* ((d (instantiate-rev (binder-dom e) vec n))
-          (s (ensure-sort (infer d infer-only))))
-        (push (sort-level s) us)
-        (setf (svref vec n) (mk-local d nil (binder-bname e)))
-        (incf n)
-        (setf e (binder-body e))))
+                (s (ensure-sort (infer d infer-only))))
+          (push (sort-level s) us)
+          (setf (svref vec n) (mk-local d nil (binder-bname e)))
+          (incf n)
+          (setf e (binder-body e))))
     (let ((r (sort-level (ensure-sort (infer (instantiate-rev e vec n) infer-only)))))
       (dolist (u us r) (setf r (mk-imax u r))))))
 
@@ -771,7 +771,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
     (declare (fixnum n))
     (loop while (let-e-p e) do
       (let ((ty (instantiate-rev (let-e-type e) vec n))
-          (val (instantiate-rev (let-e-val e) vec n)))
+            (val (instantiate-rev (let-e-val e) vec n)))
         (unless infer-only
           (ensure-sort (infer ty nil))
           (unless (is-def-eq (infer val nil) ty) (kfail "let value type mismatch")))
@@ -793,7 +793,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
 (defun infer-let (e infer-only)
   "Infer a let telescope and zeta-restore any let values occurring in its result type."
   (let ((vec (make-array (binder-telescope-length e #'let-e-p)))
-      (*fvar-depth* *fvar-depth*))
+        (*fvar-depth* *fvar-depth*))
     (multiple-value-bind (body n) (open-checked-let-telescope e vec infer-only)
       (zeta-restore-type (infer (instantiate-rev body vec n) infer-only) vec))))
 
@@ -804,7 +804,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
       (kfail "invalid projection: structure type expected"))
     (let ((ic (get-const sname)))
       (unless (and (eq (cinfo-kind ic) :induct) (= (length (cinfo-ctors ic)) 1)
-          (= (cinfo-nindices ic) 0))
+               (= (cinfo-nindices ic) 0))
         (kfail "invalid projection: ~A is not a structure" (name-to-string sname)))
       (let ((ctor (get-const (first (cinfo-ctors ic)))))
         (unless (= (length args) (cinfo-nparams ic))
@@ -817,7 +817,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
     (let ((level (cinfo-result-level ic)))
       (and level
         (eq (level-normalize
-            (level-instantiate level (cinfo-lparams ic) (const-levels hd)))
+             (level-instantiate level (cinfo-lparams ic) (const-levels hd)))
           *level-zero*)))))
 
 (defun expose-projection-binder (r vals m j)
@@ -845,7 +845,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
     (multiple-value-setq (r j) (expose-projection-binder r vals m j))
     (let ((dependent (binder-dependent-p (binder-body r))))
       (when (and is-prop-type dependent
-          (not (is-prop (instantiate-rev (binder-dom r) vals (the fixnum (- m j)) j))))
+             (not (is-prop (instantiate-rev (binder-dom r) vals (the fixnum (- m j)) j))))
         (kfail "invalid projection from a proposition"))
       (setf (svref vals m) (if dependent (mk-proj sname i st) nil)
         m (1+ m) r (binder-body r))))
@@ -855,11 +855,11 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
 (defun infer-proj (e infer-only)
   "Infer the type of a structure projection, checking restrictions on Prop fields."
   (let* ((sname (proj-sname e)) (idx (proj-idx e)) (st (proj-struct e))
-      (sty (whnf (infer st infer-only))))
+         (sty (whnf (infer st infer-only))))
     (multiple-value-bind (ic ctor hd args) (projection-context sname sty)
       (let* ((r (const-type-inst (mk-const (cinfo-name ctor) (const-levels hd)) ctor))
-          (is-prop-type (projection-prop-type-p sty ic hd))
-          (nparams (cinfo-nparams ic)) (vals (make-array (+ nparams idx))))
+             (is-prop-type (projection-prop-type-p sty ic hd))
+             (nparams (cinfo-nparams ic)) (vals (make-array (+ nparams idx))))
         (multiple-value-bind (r j m) (projection-parameter-binders r vals args nparams)
           (setf r (projection-field-type r vals j m sname idx st is-prop-type))
           (when (and is-prop-type (not (is-prop r)))
@@ -873,7 +873,7 @@ last), has type EXPECTED.  WF as for CHECK-OPEN-BODY."
   "Can no head step apply to an application with head F?"
   (typecase f
     (const (let ((c (find-const (const-name f))))
-        (not (and c (member (cinfo-kind c) '(:rec :quot))))))
+            (not (and c (member (cinfo-kind c) '(:rec :quot))))))
     (fvar (null (fvar-value f)))
     ((or sort pi natlit strlit) t)
     (t nil)))
@@ -944,8 +944,8 @@ to a constructor application, or NIL.  Only that field is materialised."
 (defun quot-reduce (e c)
   "Apply C's quotient lift or induction reduction to E when its Quot.mk argument is exposed."
   (let* ((kind (cinfo-quot-kind c))
-      (mk-pos (case kind (:lift 5) (:ind 4) (t (return-from quot-reduce nil))))
-      (arg-pos 3))
+         (mk-pos (case kind (:lift 5) (:ind 4) (t (return-from quot-reduce nil))))
+         (arg-pos 3))
     (multiple-value-bind (f args) (get-app-args e)
       (declare (ignore f))
       (when (> (length args) mk-pos)
@@ -968,7 +968,7 @@ to a constructor application, or NIL.  Only that field is materialised."
   ;; Its major premise's domain identifies that type.
   (let ((ty (cinfo-type rec)))
     (dotimes (i (fx+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)
-          (cinfo-nindices rec)))
+                (cinfo-nindices rec)))
       (unless (pi-p ty) (return-from rec-major-induct nil))
       (setf ty (binder-body ty)))
     (when (pi-p ty)
@@ -978,7 +978,7 @@ to a constructor application, or NIL.  Only that field is materialised."
 (defun to-cnstr-when-k (e rec)
   "Replace E by an inferred-equivalent nullary constructor when REC supports K-like reduction."
   (let* ((app-type (whnf (infer e t)))
-      (hd (get-app-fn app-type)))
+         (hd (get-app-fn app-type)))
     (if (not (and (const-p hd) (eq (const-name hd) (rec-major-induct rec))))
       e
       (let ((new (mk-nullary-cnstr app-type (cinfo-nparams rec))))
@@ -997,8 +997,8 @@ to a constructor application, or NIL.  Only that field is materialised."
   "Eta-expand E as its structure constructor applied to E's field projections."
   (multiple-value-bind (hd args) (get-app-args e-type)
     (let* ((ic (get-const (const-name hd)))
-        (ctor (get-const (first (cinfo-ctors ic))))
-        (r (mk-app-vec (mk-const (cinfo-name ctor) (const-levels hd)) args 0 (cinfo-nparams ic))))
+           (ctor (get-const (first (cinfo-ctors ic))))
+           (r (mk-app-vec (mk-const (cinfo-name ctor) (const-levels hd)) args 0 (cinfo-nparams ic))))
       (dotimes (i (cinfo-nfields ctor) r)
         (setf r (mk-app r (mk-proj (const-name hd) i e)))))))
 
@@ -1019,10 +1019,10 @@ to a constructor application, or NIL.  Only that field is materialised."
   ;; when its major premise has no WHNF. The eta expansion supplies the
   ;; fields as projections, which this branch never forces.
   (when (and (= 1 (cinfo-nminors rec)) (= 1 (cinfo-nmotives rec))
-      (zerop (cinfo-nindices rec)) (cinfo-rules rec))
+         (zerop (cinfo-nindices rec)) (cinfo-rules rec))
     (let* ((rule (first (cinfo-rules rec)))
-        (minor (nth (1+ (cinfo-nparams rec)) args))
-        (body (if (consp minor) (car minor) minor)))
+           (minor (nth (1+ (cinfo-nparams rec)) args))
+           (body (if (consp minor) (car minor) minor)))
       (and (plusp (rec-rule-nfields rule))
         (loop repeat (rec-rule-nfields rule)
           always (lam-p body) do (setf body (binder-body body)))
@@ -1034,8 +1034,8 @@ to a constructor application, or NIL.  Only that field is materialised."
     (let* ((name (rec-major-induct rec)) (ic (and name (find-const name))))
       (when (and ic (is-structure-like name))
         (let* ((term (entry-value major))
-            (large (> (length (cinfo-lparams rec)) (length (cinfo-lparams ic))))
-            (ctor (to-cnstr-when-structure name term large)))
+               (large (> (length (cinfo-lparams rec)) (length (cinfo-lparams ic))))
+               (ctor (to-cnstr-when-structure name term large)))
           (when (constructor-app-p ctor) ctor))))))
 
 (defun reduce-rec-major (major rec args cheap-rec cheap-proj)
@@ -1049,10 +1049,10 @@ to a constructor application, or NIL.  Only that field is materialised."
   "Convert literal and structure majors to constructor applications where possible."
   (cond ((natlit-p major) (nat-lit-to-constructor major))
     ((strlit-p major)
-      (let ((x (string-lit-to-constructor major)))
-        (if cheap-rec (whnf-core x cheap-rec cheap-proj) (whnf x))))
+     (let ((x (string-lit-to-constructor major)))
+       (if cheap-rec (whnf-core x cheap-rec cheap-proj) (whnf x))))
     ((not (constructor-app-p major))
-      (to-cnstr-when-structure (rec-major-induct rec) major))
+     (to-cnstr-when-structure (rec-major-induct rec) major))
     (t major)))
 
 (defun rec-major-spine (major rec cheap-rec cheap-proj)
@@ -1067,13 +1067,13 @@ to a constructor application, or NIL.  Only that field is materialised."
   "Instantiate the matching iota rule and copy just its constructor-field tail."
   (declare (list args))
   (let ((rule (and (const-p head)
-          (find (const-name head) (cinfo-rules rec) :key #'rec-rule-ctor :test #'eq))))
+               (find (const-name head) (cinfo-rules rec) :key #'rec-rule-ctor :test #'eq))))
     (when rule
       (let ((nfields (rec-rule-nfields rule)) (nargs (length args)))
         (when (and (<= nfields nargs)
-            (= (length (const-levels f)) (length (cinfo-lparams rec))))
+               (= (length (const-levels f)) (length (cinfo-lparams rec))))
           (values (cached (*rec-rhs-cache* f (rec-rule-rhs rule))
-              (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f)))
+                (instantiate-lparams (rec-rule-rhs rule) (cinfo-lparams rec) (const-levels f)))
             (copy-list (nthcdr (the fixnum (- nargs nfields)) args))))))))
 
 (defun rec-rule-step (f rec args cheap-rec cheap-proj)
@@ -1085,8 +1085,8 @@ premise; or NIL when no rule applies.  The major premise is reduced without
 materialising its constructor arguments."
   (declare (list args))
   (let* ((major-idx (fx+ (cinfo-nparams rec) (cinfo-nmotives rec)
-          (cinfo-nminors rec) (cinfo-nindices rec)))
-      (cell (nthcdr major-idx args)))
+                (cinfo-nminors rec) (cinfo-nindices rec)))
+         (cell (nthcdr major-idx args)))
     (when cell
       (let ((major (car cell)))
         (when (cinfo-k rec) (setf major (to-cnstr-when-k (entry-value major) rec)))
@@ -1152,14 +1152,14 @@ materialising its constructor arguments."
   (let ((fuel 64))
     (declare (fixnum fuel))
     (labels ((agree (a b n)
-          (declare (fixnum n))
-          (loop repeat n
-            unless (and a b) return (eq a b)
-            do (when (eq a b) (return t))
-            (when (minusp (decf fuel)) (return nil))
-            (let ((x (pop a)) (y (pop b)))
-              (unless (closure-entry-agree-p x y #'agree) (return nil)))
-            finally (return t))))
+              (declare (fixnum n))
+              (loop repeat n
+                unless (and a b) return (eq a b)
+                do (when (eq a b) (return t))
+                (when (minusp (decf fuel)) (return nil))
+                (let ((x (pop a)) (y (pop b)))
+                (unless (closure-entry-agree-p x y #'agree) (return nil)))
+                finally (return t))))
       (agree a b n))))
 
 (defun materialize (e env)
@@ -1167,11 +1167,11 @@ materialising its constructor arguments."
   (when (or (null env) (not (has-loose-bvars-p e))) (return-from materialize e))
   (when (or (bvar-p e) *intern-perm*) (return-from materialize (materialize-body e env)))
   (let* ((entry (car env))
-      (hash (expr-hash (if (consp entry) (car entry) entry)))
-      (i (* 4 (logand 16383 (logxor (expr-hash e) hash))))
-      (cache *materialize-cache*))
+         (hash (expr-hash (if (consp entry) (car entry) entry)))
+         (i (* 4 (logand 16383 (logxor (expr-hash e) hash))))
+         (cache *materialize-cache*))
     (if (and (eq e (svref cache i))
-        (equal-closure-environments env (svref cache (+ i 1)) (expr-bvr e)))
+         (equal-closure-environments env (svref cache (+ i 1)) (expr-bvr e)))
       (svref cache (+ i 2))
       (let ((r (materialize-body e env)))
         (setf (svref cache i) e (svref cache (+ i 1)) env (svref cache (+ i 2)) r)
@@ -1182,32 +1182,32 @@ materialising its constructor arguments."
   (declare (simple-vector vec) (fixnum d n) (function lookup store))
   (cond ((<= (expr-bvr e) d) e)
     ((bvar-p e)
-      (let ((j (- (bvar-idx e) d)))
-        (declare (fixnum j))
-        (if (< j n)
-          (let ((v (entry-value (svref vec j))))
-            (if (or (= d 0) (not (has-loose-bvars-p v))) v (lift-loose v d)))
-          (mk-bvar (the fixnum (- (bvar-idx e) n))))))
+     (let ((j (- (bvar-idx e) d)))
+       (declare (fixnum j))
+       (if (< j n)
+         (let ((v (entry-value (svref vec j))))
+           (if (or (= d 0) (not (has-loose-bvars-p v))) v (lift-loose v d)))
+         (mk-bvar (the fixnum (- (bvar-idx e) n))))))
     (t (materialize-body-children e d n vec lookup store))))
 
 (defun materialize-body-children (e d n vec lookup store)
   "Memoize E and rebuild its nonclosed children under the current closure environment."
   (declare (simple-vector vec) (fixnum d n) (function lookup store))
   (macrolet ((sub (x dd)
-        `(let ((y ,x) (dd ,dd))
-          (declare (fixnum dd))
-          (if (<= (expr-bvr y) dd) y
-            (materialize-body-node y dd n vec lookup store)))))
+              `(let ((y ,x) (dd ,dd))
+                (declare (fixnum dd))
+                (if (<= (expr-bvr y) dd) y
+                (materialize-body-node y dd n vec lookup store)))))
     (or (funcall lookup e d)
       (funcall store e d
         (etypecase e
           (app (mk-app (sub (app-fn e) d) (sub (app-arg e) d)))
           (lam (mk-lam (sub (binder-dom e) d) (sub (binder-body e) (1+ d))
-              (binder-bname e) (binder-bi e)))
+                (binder-bname e) (binder-bi e)))
           (pi (mk-pi (sub (binder-dom e) d) (sub (binder-body e) (1+ d))
-              (binder-bname e) (binder-bi e)))
+               (binder-bname e) (binder-bi e)))
           (let-e (mk-let (sub (let-e-type e) d) (sub (let-e-val e) d)
-              (sub (let-e-body e) (1+ d)) (let-e-bname e)))
+                (sub (let-e-body e) (1+ d)) (let-e-bname e)))
           (proj (mk-proj (proj-sname e) (proj-idx e) (sub (proj-struct e) d))))))))
 
 (defun materialize-body (e env)
@@ -1230,7 +1230,7 @@ materialising its constructor arguments."
 (defun materialize-head-state (base base-env base-rest e env stack)
   "Materialize the original application when available, otherwise the current machine state."
   (let ((r (if base (materialize base base-env) (materialize e env)))
-      (rest (if base base-rest stack)))
+        (rest (if base base-rest stack)))
     (dolist (x rest r) (setf r (mk-app r (entry-value x))))))
 
 (defmacro resume-head-entry (entry e env)
@@ -1244,8 +1244,8 @@ materialising its constructor arguments."
 (defmacro run-head-projection-case ()
   "Expand the projection branch inside RUN-HEAD's reduction loop."
   `(let ((r (if cheap-proj
-          (reduce-proj (materialize e env) cheap-rec cheap-proj)
-          (reduce-proj-entry (env-entry (proj-struct e) env) (proj-idx e) t))))
+             (reduce-proj (materialize e env) cheap-rec cheap-proj)
+             (reduce-proj-entry (env-entry (proj-struct e) env) (proj-idx e) t))))
     (if r
       (progn (moved) (resume-head-entry r e env))
       (return))))
@@ -1256,7 +1256,7 @@ materialising its constructor arguments."
     (if (null rhs)
       (return)
       (let* ((nkeep (fx+ (cinfo-nparams ,c) (cinfo-nmotives ,c) (cinfo-nminors ,c)))
-          (rest (nthcdr (fx+ nkeep (cinfo-nindices ,c) 1) stack)))
+             (rest (nthcdr (fx+ nkeep (cinfo-nindices ,c) 1) stack)))
         (moved)
         (setf e rhs env nil stack (nconc (subseq stack 0 nkeep) fields rest))))))
 
@@ -1269,7 +1269,7 @@ materialising its constructor arguments."
 (defmacro run-head-quot-case (c)
   "Expand a quotient step for C inside RUN-HEAD."
   `(let* ((app (head-constant-application base base-env base-rest e env stack))
-      (r (quot-reduce app ,c)))
+          (r (quot-reduce app ,c)))
     (if r
       (progn (moved) (setf e r env nil stack nil))
       (return-from run-head app))))
@@ -1282,14 +1282,14 @@ materialising its constructor arguments."
 (defmacro run-head-unfold-case (c)
   "Expand definition unfolding, literal arithmetic and suspension inside RUN-HEAD."
   `(cond ((and (eq mode :ctor) ,c (cinfo-has-value-p ,c)
-        (= (length (cinfo-lparams ,c)) (length (const-levels e))))
-      (when (and (name-nat-op (const-name e)) (= (length stack) 2))
-        (let ((v (reduce-nat (materialize-head-state base base-env base-rest e env stack))))
-          (when v (return-from run-head v))))
-      (moved)
-      (multiple-value-setq (e env stack) (unfold-onto e ,c stack)))
+           (= (length (cinfo-lparams ,c)) (length (const-levels e))))
+          (when (and (name-nat-op (const-name e)) (= (length stack) 2))
+            (let ((v (reduce-nat (materialize-head-state base base-env base-rest e env stack))))
+              (when v (return-from run-head v))))
+          (moved)
+          (multiple-value-setq (e env stack) (unfold-onto e ,c stack)))
     ((and mode stack ,c (or (eq mode :delta) (eq (cinfo-kind ,c) :ctor)))
-      (return-from run-head (make-head-suspension base base-env base-rest e env stack)))
+     (return-from run-head (make-head-suspension base base-env base-rest e env stack)))
     (t (return))))
 
 (defmacro run-head-constant-case ()
@@ -1338,7 +1338,7 @@ materialising its constructor arguments."
   (when (const-p e)
     (let ((c (find-const (const-name e))))
       (when (and c (cinfo-has-value-p c)
-          (= (length (cinfo-lparams c)) (length (const-levels e))))
+             (= (length (cinfo-lparams c)) (length (const-levels e))))
         c))))
 
 (defun unfold-whnf-core (e)
@@ -1357,7 +1357,7 @@ and the result is a SUSP when it is again an application of a definition."
   (if (susp-p x)
     (let ((c (unfoldable-const (susp-head x))))
       (and c (multiple-value-bind (v env rest) (unfold-onto (susp-head x) c (susp-stack x))
-          (run-head v env rest nil nil :delta))))
+              (run-head v env rest nil nil :delta))))
     (or (stab-get *whnf-core-cache* x 2)
       (let* ((f (get-app-fn x)) (c (unfoldable-const f)))
         (when c
@@ -1401,10 +1401,10 @@ and the result is a SUSP when it is again an application of a definition."
       (:lor (mk-natlit (logior x y)))
       (:xor (mk-natlit (logxor x y)))
       (:shl (cond ((= x 0) (mk-natlit 0))
-          ((<= y (expt 2 24)) (mk-natlit (ash x y)))))
+             ((<= y (expt 2 24)) (mk-natlit (ash x y)))))
       (:shr (mk-natlit (if (> y (integer-length x)) 0 (ash x (- y)))))
       (:pow (when (and (<= y (expt 2 24)) (<= (* (integer-length x) y) (expt 2 26)))
-          (mk-natlit (expt x y)))))))
+             (mk-natlit (expt x y)))))))
 
 (defun reduce-nat-binary (e)
   "Reduce a binary Nat operation after exposing both arguments from left to right."
@@ -1498,10 +1498,10 @@ Cache the result by the instantiated premise so separate closures share a reduct
 (defun open-equivalent-binding-prefix (t1 s1)
   "Open equal lambda or pi prefixes, returning residual bodies, locals and depth."
   (let* ((lamp (lam-p t1))
-      (vec (make-array (min (binder-telescope-length t1 (if lamp #'lam-p #'pi-p))
-            (binder-telescope-length s1 (if lamp #'lam-p #'pi-p)))
-          :initial-element nil))
-      (n 0))
+         (vec (make-array (min (binder-telescope-length t1 (if lamp #'lam-p #'pi-p))
+                (binder-telescope-length s1 (if lamp #'lam-p #'pi-p)))
+               :initial-element nil))
+         (n 0))
     (declare (fixnum n))
     (loop while (and (if lamp (lam-p t1) (pi-p t1)) (if lamp (lam-p s1) (pi-p s1))) do
       (multiple-value-bind (domain checked) (same-binding-domain-p t1 s1 vec n)
@@ -1525,11 +1525,11 @@ Cache the result by the instantiated premise so separate closures share a reduct
   `(typecase ,a
     (app (and (app-p ,b) (same (app-fn ,a) (app-fn ,b)) (same (app-arg ,a) (app-arg ,b))))
     (binder (and (if (pi-p ,a) (pi-p ,b) (lam-p ,b))
-        (same (binder-dom ,a) (binder-dom ,b)) (same (binder-body ,a) (binder-body ,b))))
+             (same (binder-dom ,a) (binder-dom ,b)) (same (binder-body ,a) (binder-body ,b))))
     (let-e (and (let-e-p ,b) (same (let-e-type ,a) (let-e-type ,b))
-        (same (let-e-val ,a) (let-e-val ,b)) (same (let-e-body ,a) (let-e-body ,b))))
+            (same (let-e-val ,a) (let-e-val ,b)) (same (let-e-body ,a) (let-e-body ,b))))
     (proj (and (proj-p ,b) (eq (proj-sname ,a) (proj-sname ,b)) (= (proj-idx ,a) (proj-idx ,b))
-        (same (proj-struct ,a) (proj-struct ,b))))
+           (same (proj-struct ,a) (proj-struct ,b))))
     (fvar nil)
     (t (expr-equal ,a ,b))))
 
@@ -1538,9 +1538,9 @@ Cache the result by the instantiated premise so separate closures share a reduct
   (let ((fuel 128))
     (declare (fixnum fuel))
     (labels ((same (a b)
-          (or (eq a b)
-            (and (plusp (decf fuel)) (= (expr-hash a) (expr-hash b))
-              (same-syntax-children a b)))))
+              (or (eq a b)
+                (and (plusp (decf fuel)) (= (expr-hash a) (expr-hash b))
+                (same-syntax-children a b)))))
       (same a b))))
 
 (defun quick-is-def-eq (t1 s1)
@@ -1550,15 +1550,15 @@ Cache the result by the instantiated premise so separate closures share a reduct
     ((if (<= (expr-hash t1) (expr-hash s1))
         (stab-get *eqv-cache* t1 s1)
         (stab-get *eqv-cache* s1 t1))
-      :true)
+     :true)
     ((and (lam-p t1) (lam-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
     ((and (pi-p t1) (pi-p s1)) (if (is-def-eq-binding t1 s1) :true :false))
     ((and (sort-p t1) (sort-p s1))
-      (if (level-equiv (sort-level t1) (sort-level s1)) :true :false))
+     (if (level-equiv (sort-level t1) (sort-level s1)) :true :false))
     ((and (natlit-p t1) (natlit-p s1)) (if (nat= (natlit-val t1) (natlit-val s1)) :true :false))
     ((and (strlit-p t1) (strlit-p s1)) (if (string= (strlit-val t1) (strlit-val s1)) :true :false))
     ((and (nat-lit-ext-p t1) (nat-lit-ext-p s1))
-      (if (nat= (nat-lit-ext-val t1) (nat-lit-ext-val s1)) :true :false))
+     (if (nat= (nat-lit-ext-val t1) (nat-lit-ext-val s1)) :true :false))
     (t nil)))
 
 (defun static-non-proof-type-p (ty doms)
@@ -1568,10 +1568,10 @@ whose own type is a provably positive universe, or a Pi type into one?"
   (loop while (pi-p ty) do (push (binder-dom ty) doms) (setf ty (binder-body ty)))
   (or (sort-p ty)
     (let* ((h (get-app-fn ty))
-        (hty (typecase h
-            (const (let ((c (find-const (const-name h)))) (and c (cinfo-type c))))
-            (fvar (fvar-type h))
-            (bvar (nth (bvar-idx h) doms)))))
+           (hty (typecase h
+                (const (let ((c (find-const (const-name h)))) (and c (cinfo-type c))))
+                (fvar (fvar-type h))
+                (bvar (nth (bvar-idx h) doms)))))
       (and hty
         (progn
           (dotimes (i (get-app-num-args ty))
@@ -1623,9 +1623,9 @@ whose own type is a provably positive universe, or a Pi type into one?"
 (defun nat-succ-of (e)
   "If E is a successor (Nat.succ x or positive literal), return the predecessor."
   (cond ((natlit-p e) (let ((v (natlit-val e)))
-        (and (not (eql v 0)) (mk-natlit (generic-arithmetic (1- v))))))
+                (and (not (eql v 0)) (mk-natlit (generic-arithmetic (1- v))))))
     ((and (app-p e) (const-p (app-fn e)) (eq (const-name (app-fn e)) *n-nat-succ*))
-      (app-arg e))
+     (app-arg e))
     (t nil)))
 
 (defun nat-zero-p (e)
@@ -1646,7 +1646,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
   "<0: unfold the first, >0: unfold the second, 0: both."
   (let ((h1 (cinfo-hints c1)) (h2 (cinfo-hints c2)))
     (cond ((and (typep h1 'fixnum) (typep h2 'fixnum))
-        (cond ((= h1 h2) 0) ((> h1 h2) -1) (t 1)))
+           (cond ((= h1 h2) 0) ((> h1 h2) -1) (t 1)))
       ((eq h1 h2) 0)
       ((eq h1 :opaque) 1)
       ((eq h2 :opaque) -1)
@@ -1662,7 +1662,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
       (when (and (= n (get-app-num-args s1)) (is-def-eq f g))
         (let* ((c (and (const-p f) (const-p g) (eq (const-name f) (const-name g))
                 (levels-equiv (const-levels f) (const-levels g)) (find-const (const-name f))))
-            (mask (if c (nonproof-argument-mask c n) -1)))
+               (mask (if c (nonproof-argument-mask c n) -1)))
           (declare (fixnum mask))
           (loop for i of-type fixnum downfrom (1- n) to 0
             always (or (not (logbitp i mask)) (is-def-eq (app-arg t1) (app-arg s1)))
@@ -1678,7 +1678,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
   `(typecase ,e
     (bvar
       (let* ((relative (the fixnum (- (the (unsigned-byte 24) (bvar-idx ,e)) ,d)))
-          (i (the fixnum (- m 1 relative))))
+             (i (the fixnum (- m 1 relative))))
         (declare (fixnum i))
         (when (<= 0 i (1- m))
           (setf used (logior used (the (unsigned-byte 60) (ash 1 (the (integer 0 59) i))))))))
@@ -1696,10 +1696,10 @@ whose own type is a provably positive universe, or a Pi type into one?"
     (loop while (and (< m n) (lam-p body)) do (incf m) (setf body (binder-body body)))
     (setf used (logandc2 (1- (ash 1 n)) (1- (ash 1 m))))
     (labels ((visit (e d)
-          (declare (type (unsigned-byte 24) d))
-          (when (> (expr-bvr e) d)
-            (when (minusp (decf fuel)) (return-from compute-delta-argument-mask -1))
-            (visit-delta-argument-node e d))))
+              (declare (type (unsigned-byte 24) d))
+              (when (> (expr-bvr e) d)
+                (when (minusp (decf fuel)) (return-from compute-delta-argument-mask -1))
+                (visit-delta-argument-node e d))))
       (visit body 0))
     used))
 
@@ -1716,7 +1716,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
 (defmacro entry-head-state (x)
   "Expose X's head, closure environment and pending argument list within ENTRIES-AGREE."
   `(let ((e (if (consp ,x) (car ,x) ,x))
-      (env (and (consp ,x) (not (eq (cdr ,x) t)) (cdr ,x))) (args nil))
+         (env (and (consp ,x) (not (eq (cdr ,x) t)) (cdr ,x))) (args nil))
     (loop
       (when (minusp (decf fuel)) (return-from entries-agree nil))
       (typecase e
@@ -1724,9 +1724,9 @@ whose own type is a provably positive universe, or a Pi type into one?"
         (lam (if args (setf env (cons (pop args) env) e (binder-body e)) (return)))
         (let-e (setf env (cons (env-entry (let-e-val e) env) env) e (let-e-body e)))
         (bvar (let ((v (nth (bvar-idx e) env)))
-            (unless v (return-from entries-agree nil))
-            (setf e (if (consp v) (car v) v)
-              env (and (consp v) (not (eq (cdr v) t)) (cdr v)))))
+               (unless v (return-from entries-agree nil))
+               (setf e (if (consp v) (car v) v)
+                env (and (consp v) (not (eq (cdr v) t)) (cdr v)))))
         (t (return))))
     (values e env args)))
 
@@ -1735,10 +1735,10 @@ whose own type is a provably positive universe, or a Pi type into one?"
   (let ((fuel 128))
     (declare (fixnum fuel))
     (labels ((head (x) (entry-head-state x))
-        (same (x y)
-          (or (eq x y)
-            (multiple-value-bind (e env xs) (head x)
-              (multiple-value-bind (f ctx ys) (head y)
+             (same (x y)
+               (or (eq x y)
+                (multiple-value-bind (e env xs) (head x)
+                (multiple-value-bind (f ctx ys) (head y)
                 (declare (list xs ys))
                 (and (eq e f) (equal-closure-environments env ctx (expr-bvr e))
                 (= (length xs) (length ys)) (every #'same xs ys)))))))
@@ -1750,9 +1750,9 @@ whose own type is a provably positive universe, or a Pi type into one?"
   ;; only recognize codomains which are literally Sort 0 after stripping Pis.
   (loop while (pi-p e) do (push (binder-dom e) domains) (setf e (binder-body e)))
   (let* ((f (get-app-fn e))
-      (ty (typecase f
-          (const (let ((c (find-const (const-name f)))) (and c (cinfo-type c))))
-          (bvar (nth (bvar-idx f) domains)))))
+         (ty (typecase f
+              (const (let ((c (find-const (const-name f)))) (and c (cinfo-type c))))
+              (bvar (nth (bvar-idx f) domains)))))
     (dotimes (i (get-app-num-args e))
       (unless (pi-p ty) (return-from syntactic-proposition-p nil))
       (setf ty (binder-body ty)))
@@ -1768,7 +1768,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
           (declare (fixnum proof-mask))
           (loop for i of-type fixnum below n while (pi-p p)
             do (when (syntactic-proposition-p (binder-dom p) domains)
-              (setf proof-mask (logandc2 proof-mask (ash 1 i))))
+                (setf proof-mask (logandc2 proof-mask (ash 1 i))))
             (push (binder-dom p) domains)
             (setf p (binder-body p)))
           (stab-put *const-value-cache* ty key proof-mask))))))
@@ -1776,7 +1776,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
 (defun relevant-arguments (definition n)
   "Choose the conservative combination of DEFINITION's value-use and nonproof masks."
   (let ((body (delta-argument-mask definition n))
-      (proofs (nonproof-argument-mask definition n)))
+        (proofs (nonproof-argument-mask definition n)))
     (declare (fixnum body proofs))
     ;; Mixing masks could discard a parameter that a proof's domain depends on.
     (if (or (minusp body) (< (logcount proofs) (logcount body))) proofs body)))
@@ -1795,8 +1795,8 @@ whose own type is a provably positive universe, or a Pi type into one?"
   (loop for i fixnum downfrom (1- n) to 0
     for x = (app-arg p) for y = (app-arg q)
     unless (or (not (logbitp i mask))
-      (and (eq x y) (not (has-loose-bvars-p x)))
-      (is-def-eq (instantiate-rev x args count (the fixnum (- end count))) y))
+            (and (eq x y) (not (has-loose-bvars-p x)))
+            (is-def-eq (instantiate-rev x args count (the fixnum (- end count))) y))
     return nil
     do (setf p (app-fn p) q (app-fn q))
     finally (return t)))
@@ -1818,7 +1818,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
 (defun trial-budget (c)
   "Choose argument-trial fuel from C's hints and success statistics."
   (let ((visits (incf (cinfo-trial-visits c)))
-      (runs (cinfo-trial-runs c)) (wins (cinfo-trial-wins c)))
+        (runs (cinfo-trial-runs c)) (wins (cinfo-trial-wins c)))
     (declare (type (and fixnum unsigned-byte) visits runs wins))
     (cond ((integerp (cinfo-hints c)) 64)
       ((< runs 8) 4)
@@ -1832,13 +1832,13 @@ whose own type is a provably positive universe, or a Pi type into one?"
   "Compare relevant corresponding entries in equally sized delta spines XS and YS."
   (declare (list xs ys))
   (let* ((n (length xs))
-      (mask (if (cinfo-has-value-p definition)
-          (relevant-arguments definition n)
-          (nonproof-argument-mask definition n))))
+         (mask (if (cinfo-has-value-p definition)
+                (relevant-arguments definition n)
+                (nonproof-argument-mask definition n))))
     (declare (fixnum n mask))
     (loop for x in xs for y in ys for i fixnum from 0
       always (or (eq x y) (not (logbitp i mask)) (entries-agree x y)
-        (is-def-eq (entry-value x) (entry-value y))))))
+              (is-def-eq (entry-value x) (entry-value y))))))
 
 (defun run-delta-argument-trial (definition xs ys)
   "Run a fresh bounded argument trial and update its head's success statistics."
@@ -1847,7 +1847,7 @@ whose own type is a provably positive universe, or a Pi type into one?"
     (declare (fixnum fuel))
     (and (> fuel 0)
       (let ((r (let ((*argument-probe-fuel* fuel))
-              (prog1 (catch 'probe-exhausted (delta-arguments-agree definition xs ys))
+                (prog1 (catch 'probe-exhausted (delta-arguments-agree definition xs ys))
                 (note-exhausted-trial)))))
         (incf (cinfo-trial-runs definition))
         (when r (incf (cinfo-trial-wins definition)))
@@ -1876,8 +1876,8 @@ whose own type is a provably positive universe, or a Pi type into one?"
   (loop for i fixnum below n do
     (let ((right (svref past (+ i 8))) (decl (svref past (+ i 4))))
       (when (and (eq (if right dt ds) decl)
-          (with-trial (:past-head (cinfo-name decl))
-            (same-delta-application (if right tn sn) (svref past i) decl)))
+             (with-trial (:past-head (cinfo-name decl))
+               (same-delta-application (if right tn sn) (svref past i) decl)))
         (return t)))))
 
 (defun stuck-delta-reduction-step (tn sn n)
@@ -1885,10 +1885,10 @@ whose own type is a provably positive universe, or a Pi type into one?"
   (declare (fixnum n))
   (when (or (susp-p tn) (susp-p sn))
     (let ((f (if (susp-p tn) (susp-head tn) (get-app-fn tn)))
-        (g (if (susp-p sn) (susp-head sn) (get-app-fn sn))))
+          (g (if (susp-p sn) (susp-head sn) (get-app-fn sn))))
       (when (and (const-p f) (const-p g) (eq (const-name f) (const-name g))
-          (with-trial (:stuck (const-name f))
-            (same-delta-application tn sn (get-const (const-name f)))))
+             (with-trial (:stuck (const-name f))
+               (same-delta-application tn sn (get-const (const-name f)))))
         (return-from stuck-delta-reduction-step (values :true tn sn n)))))
   (values :unknown (force tn) (force sn) n))
 
@@ -1900,14 +1900,14 @@ whose own type is a provably positive universe, or a Pi type into one?"
     (t
       (let ((c (hint-compare dt ds)))
         (cond ((< c 0)
-            (setf n (remember-delta-head past n nil tn dt))
-            (values nil (unfold-lazy tn) sn n))
+               (setf n (remember-delta-head past n nil tn dt))
+               (values nil (unfold-lazy tn) sn n))
           ((> c 0)
-            (setf n (remember-delta-head past n t sn ds))
-            (values nil tn (unfold-lazy sn) n))
+           (setf n (remember-delta-head past n t sn ds))
+           (values nil tn (unfold-lazy sn) n))
           ((and (eq dt ds) (with-trial (:equal-height (cinfo-name dt))
                 (same-delta-application tn sn dt)))
-            (values :true tn sn n))
+           (values :true tn sn n))
           (t (values nil (unfold-lazy tn) (unfold-lazy sn) n)))))))
 
 (defun lazy-delta-reduction-step (tn sn past n)
@@ -1943,8 +1943,8 @@ TN and SN are terms or SUSPs; NIL continues and :UNKNOWN leaves delta reduction.
   (when (and (app-p a) (app-p (app-fn a)))
     (let ((f (app-fn (app-fn a))))
       (when (and (const-p f) (name-nat-op (const-name f))
-          (not (and (nat-lit-ext-p (app-arg a))
-              (nat-lit-ext-p (app-arg (app-fn a))))))
+             (not (and (nat-lit-ext-p (app-arg a))
+                (nat-lit-ext-p (app-arg (app-fn a))))))
         (let ((definition (find-const (const-name f))))
           (when definition
             (with-trial (:nat-op (const-name f))
@@ -2002,12 +2002,12 @@ TN and SN are terms or SUSPs; NIL continues and :UNKNOWN leaves delta reduction.
         (declare (ignore f))
         (loop for i of-type fixnum from (cinfo-nparams ci) below (length args)
           always (is-def-eq (mk-proj (cinfo-induct ci) (the fixnum (- i (cinfo-nparams ci))) t1)
-            (svref args i)))))))
+                (svref args i)))))))
 
 (defun is-def-eq-unit-like (t1 s1)
   "Use structure eta for a zero-field constructor after checking both inferred types agree."
   (let* ((tty (whnf (infer t1 t)))
-      (hd (get-app-fn tty)))
+         (hd (get-app-fn tty)))
     (and (const-p hd)
       (is-structure-like (const-name hd))
       (let ((ctor (find-const (first (cinfo-ctors (find-const (const-name hd)))))))
@@ -2046,11 +2046,11 @@ TN and SN are terms or SUSPs; NIL continues and :UNKNOWN leaves delta reduction.
 (defun post-delta-def-eq-result (tn sn)
   "Try neutral congruence and a second WHNF step after lazy delta reduction."
   (when (and (const-p tn) (const-p sn) (eq (const-name tn) (const-name sn))
-      (levels-equiv (const-levels tn) (const-levels sn)))
+         (levels-equiv (const-levels tn) (const-levels sn)))
     (return-from post-delta-def-eq-result :true))
   (when (and (fvar-p tn) (eq tn sn)) (return-from post-delta-def-eq-result :true))
   (when (and (proj-p tn) (proj-p sn) (= (proj-idx tn) (proj-idx sn))
-      (is-def-eq (proj-struct tn) (proj-struct sn)))
+         (is-def-eq (proj-struct tn) (proj-struct sn)))
     (return-from post-delta-def-eq-result :true))
   (let ((tn2 (whnf-core tn)) (sn2 (whnf-core sn)))
     (when (or (not (eq tn2 tn)) (not (eq sn2 sn)))

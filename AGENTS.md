@@ -26,15 +26,21 @@ Use named top-level helpers or loops instead of large local functions. Do not
 meet the limits by splitting functions unnaturally, compressing expressions, or
 shortening identifiers.
 
+Set up the checker from the repository root with Python 3.10 or later.
+
 ```sh
-find src tests -name '*.lisp' -exec awk -f check.awk {} +
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+find src tests -name '*.lisp' -exec .venv/bin/python check.py {} +
+find src tests -name '*.lisp' -exec .venv/bin/python check.py --fix {} +
 ```
 
-`check.awk` checks `defun`, `defmethod`, `defmacro`, `lambda`, and local
+`check.py` uses Parinfer's paren mode to infer leading indentation within the
+column limits. With `--fix` it writes that indentation before reporting style
+violations. It checks `defun`, `defmethod`, `defmacro`, `lambda`, and local
 definitions in `flet`, `labels`, and `macrolet`. It reports each violation with
-its file and line and exits 1 if any are found. This is a lexical check, not a
-full Common Lisp reader; quoted forms and custom readtables can produce false
-positives.
+its file and line and exits 1 if any are found. The checker works lexically.
+Quoted forms and custom readtables can produce false positives.
 
 # Compilation policy
 
