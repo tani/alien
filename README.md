@@ -116,20 +116,14 @@ python3 tests/arena.py results.json --tarball lean-arena-tests.tar.gz
 For an unpacked set of all exports, pass the input directory instead of
 `--tarball`.
 
-[`arena/alien.yaml`](arena/alien.yaml) is the proposed checker declaration.
-It builds with `nix develop -c make build` and passes the Arena's `$IN`
-filename directly to `build/alien`. To prepare a submission, copy the
-declaration to `checkers/alien.yaml` in the Arena repository and add `rev:`
-with the full SHA of the pushed Alien revision to benchmark.
-
-The [current Arena schema][arena-schema] does not list Common Lisp. Apply
-[`arena/common-lisp.patch`](arena/common-lisp.patch) in the Arena checkout
-to add the upstream schema entry, display name, and icon before submitting
-the declaration.
+[`arena/alien.yaml`](arena/alien.yaml) is the checker declaration template.
+The [Arena submission branch][arena-branch] pins the published Alien revision
+and adds the declaration to the Arena. It builds with `nix develop -c make build`
+and passes the Arena's `$IN` filename directly to `build/alien`.
 
 The [CI workflow](.github/workflows/ci.yml) builds on x86-64 Linux and
 checks local fixtures, CLI exit statuses, Std mutations, and the complete
 downloadable accept/reject suite from Arena round 2026-09. It does not run
 the full Mathlib export or measure instructions on the Arena's runner.
 
-[arena-schema]: https://github.com/leanprover/lean-kernel-arena/blob/215fcdc44eb1cbb871a580e2221575608044eb18/schemas/checker.json
+[arena-branch]: https://github.com/tani/lean-kernel-arena/tree/add-alien-checker
