@@ -4,6 +4,12 @@
 
 (defpackage #:alien/tests/fixtures
   (:use #:common-lisp)
+  (:import-from #:alien/src/shared/level #:*level-zero* #:mk-succ)
+  (:import-from #:alien/src/shared/expr #:mk-bvar #:mk-pi)
+  (:import-from #:alien/src/nbe/eval #:ev)
+  (:import-from #:alien/src/nbe/package #:vtype)
+  (:import-from #:alien/src/nbe/value #:**empty-env** #:**id-sub** #:fresh-local
+    #:mk-app #:mk-sort #:nbe-release #:nbe-reset #:with-budget)
   (:export #:run-fixtures))
 
 (in-package #:alien/tests/fixtures)
@@ -55,10 +61,33 @@
         (unless ok (format t "~&~A~%" err))
         ok))))
 
+(defun budget-test-application ()
+  "Construct a well-typed neutral application whose result needs twelve Pi instantiations."
+  (let* ((domain (alien/src/shared/expr:mk-sort (mk-succ *level-zero*)))
+         (body (mk-bvar 0))
+         (count 12))
+    (dotimes (i count) (setf body (mk-pi domain body)))
+    (let* ((type (ev **empty-env** **id-sub** body))
+           (head (fresh-local type))
+           (argument (mk-sort *level-zero*))
+           (args (make-array count :initial-element argument)))
+      (vtype head)
+      (values (mk-app head args 0 count) argument))))
+
+(defun check-spine-budget ()
+  "A bounded probe exhausts its fuel before crossing a fresh dependent Pi spine."
+  (nbe-reset)
+  (unwind-protect
+      (multiple-value-bind (value expected) (budget-test-application)
+        (assert (eq (with-budget (1) (vtype value)) :exhausted))
+        (assert (eq (vtype value) expected)))
+    (nbe-release)))
+
 (defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
     (error "~A not found; build it first with (asdf:make :alien)" (executable)))
+  (unless supplied-dir-p (check-spine-budget))
   (let ((pass 0) (fail 0))
     (dolist (verdict (verdict-files dir supplied-dir-p))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))

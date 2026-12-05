@@ -4,8 +4,11 @@
   (:import-from #:alien/src/shared/name #:name #:name-hash)
   (:import-from #:alien/src/shared/level #:*level-zero* #:level #:level-a #:level-has-param #:level-hash
     #:level-instantiate #:level-param-p)
+  (:import-from #:alien/src/shared/env #:find-const)
   (:shadowing-import-from #:alien/src/shared/expr #:pi)
-  (:import-from #:alien/src/shared/expr #:app #:app-cache-slot #:expr #:expr-hash #:truly-the)
+  (:import-from #:alien/src/shared/expr #:+app-kind+ #:+bvar-kind+ #:+const-kind+ #:+fvar-kind+ #:+lam-kind+
+    #:+let-kind+ #:+natlit-kind+ #:+pi-kind+ #:+proj-kind+ #:+sort-kind+ #:+strlit-kind+ #:app #:app-cache-slot
+    #:expr #:expr-kind #:truly-the)
   (:export #:**app-memo** #:**arg-masks** #:**arg-top** #:**conv-locals** #:**depth** #:**derivations** #:**deriving**
     #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open** #:**fails** #:**id-sub**
     #:**included** #:**infer-closed** #:**infer-open** #:**inst-cache** #:**probing**
@@ -13,17 +16,20 @@
     #:**uparams** #:**verdicts** #:+app+ #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+
     #:app-memo-index #:arg-masks-get #:arg-masks-put #:args-of #:canonical-uparams
     #:conv-locals-get #:conv-locals-put #:defglobal #:define-mtab #:eframe #:eframe-vals #:enode #:enode-base
-    #:enode-head #:enode-p #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-open #:env-push #:env-size
+    #:enode-head #:enode-p #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-open #:env-push
+    #:env-run-node #:env-size
     #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:fails-get #:fails-put
-    #:fresh-local #:hash2 #:hash3 #:head-of #:hfin #:hfold #:hfold-k #:included-get #:included-put
-    #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get #:inst-cache-put
-    #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:levels-hash #:levels= #:mk-app #:mk-frame
+    #:**lambda-checks** #:fresh-local #:hash2 #:hash3 #:head-of #:hfin #:hfold #:hfold-k #:included-get
+    #:included-put #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get
+    #:inst-cache-put #:lambda-checks-get #:lambda-checks-put #:const-declaration #:konst #:lazy #:lazy-env
+    #:lazy-expr #:lazy-sub #:lazy-val #:levels-hash #:levels= #:mk-app #:mk-frame #:vconst-rec-kind
+    #:memo-address #:memo-pointer-pair
     #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:nargs
     #:nbe-declaration-reset #:nbe-release #:nbe-reset #:nbe-start #:neutral-p #:prune-cache-get #:prune-cache-put
     #:raw-set #:rec-inducts-get #:rec-inducts-put #:rec-rules-get #:rec-rules-put #:report-stats #:stat #:sub
     #:sub-id #:subst-level #:subst-levels #:tick #:unbound-bvar #:universe-names-hash #:val #:val-bits #:val-ty
     #:%exhausted #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta #:vconst-hot
-    #:vconst-levels #:vconst-name #:verdicts-get
+    #:vconst-levels #:vconst-name #:vconst-nonproof-arity #:verdicts-get
     #:verdicts-put #:vid #:vkind #:vlam #:vlam-body #:vlam-dom #:vlam-env #:vlam-sub #:vlam-typed #:vlocal
     #:vlocal-type #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf #:vneu-wc #:vneu-wh #:vopen #:vpi #:vpi-body
     #:vpi-dom #:vpi-env #:vpi-inst-arg #:vpi-inst-result #:vpi-sub #:vpi-typed #:vproj #:vproj-idx #:vproj-sname
@@ -46,15 +52,40 @@
   `(progn (sb-ext:define-load-time-global ,name ,value)
           ,@(when type `((declaim (type ,type ,name))))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun expr-case-tags (type)
+    "Return the exact expression kind tags represented by TYPE."
+    (if (eq type 'alien/src/shared/expr:binder)
+        (list +lam-kind+ +pi-kind+)
+        (ecase type
+          (alien/src/shared/expr:bvar +bvar-kind+)
+          (alien/src/shared/expr:sort +sort-kind+)
+          (alien/src/shared/expr:const +const-kind+)
+          (alien/src/shared/expr:app +app-kind+)
+          (alien/src/shared/expr:lam +lam-kind+)
+          (alien/src/shared/expr:pi +pi-kind+)
+          (alien/src/shared/expr:let-e +let-kind+)
+          (alien/src/shared/expr:natlit +natlit-kind+)
+          (alien/src/shared/expr:strlit +strlit-kind+)
+          (alien/src/shared/expr:proj +proj-kind+)
+          (alien/src/shared/expr:fvar +fvar-kind+))))
+
+  (defun expr-case-clause (e clause)
+    "Expand one EXPR-CASE CLAUSE, rebinding E at its selected type."
+    (destructuring-bind (type . body) clause
+      (if (eq type t)
+          `(t ,@body)
+          `(,(expr-case-tags type)
+            (let ((,e (truly-the ,type ,e)))
+              (declare (ignorable ,e))
+              ,@body))))))
+
 (defmacro expr-case (e &body clauses)
-  "TYPECASE on the expression variable E, testing the clauses in order.
-SBCL compiles a TYPECASE over many structure types into a cached
-dispatch whose misses go through a full call; a chain of layout tests
-ordered by frequency is cheaper."
+  "Dispatch E by exact expression kind, exposing typed branches."
   (check-type e symbol)
-  `(cond
-     ,@(loop for (type . body) in clauses
-         collect (if (eq type t) `(t ,@body) `((typep ,e ',type) ,@body)))))
+  `(case (expr-kind ,e)
+     ,@(loop for clause in clauses
+         collect (expr-case-clause e clause))))
 
 (defmacro symbolicate (&rest parts)
   "Intern the concatenation of PARTS in the macro caller's package."
@@ -131,6 +162,17 @@ ordered by frequency is cheaper."
   "Evaluate BODY with K bound to the table hash multiplier."
   `(let ((,k (hk))) (declare (type (unsigned-byte 64) ,k)) ,@body))
 
+;; These hashes only select buckets; lossy memos still check the actual keys.
+;; Moving a key during GC may lose a hit but cannot return an unrelated entry.
+(defmacro memo-address (object &optional (extra-shift 0))
+  "Extract low aligned address bits for indexing a lossy memo."
+  (declare (type (integer 0 31) extra-shift))
+  `(ldb (byte 32 ,(+ #.sb-vm:n-lowtag-bits extra-shift)) (sb-kernel:get-lisp-obj-address ,object)))
+
+(defmacro memo-pointer-pair (a b)
+  "Combine exact keys A and B using address windows one word shift apart."
+  `(logxor (memo-address ,a) (memo-address ,b ,(integer-length (1- sb-vm:n-word-bytes)))))
+
 (defmacro hash2 (a b)
   "Hash two nonnegative fixnum words."
   `(with-hk (%k) (hfin (hfold-k (hfold-k 0 ,a %k) ,b %k))))
@@ -138,10 +180,6 @@ ordered by frequency is cheaper."
 (defmacro hash3 (a b c)
   "Hash three nonnegative fixnum words."
   `(with-hk (%k) (hfin (hfold-k (hfold-k (hfold-k 0 ,a %k) ,b %k) ,c %k))))
-
-(defmacro hash4 (a b c d)
-  "Hash four nonnegative fixnum words."
-  `(with-hk (%k) (hfin (hfold-k (hfold-k (hfold-k (hfold-k 0 ,a %k) ,b %k) ,c %k) ,d %k))))
 
 ;;; ------------------------------------------------------------------
 ;;; Values
@@ -233,6 +271,9 @@ ordered by frequency is cheaper."
   ;; Unfoldings so far (a fixnum), then the derived rule (see derive.lisp)
   ;; or :NEVER.
   (hot 0)
+  (nonproof-arity -1 :type fixnum)        ; most recent arity proven not to yield a proof
+  (visible nil)                           ; declaration, cached once originally visible
+  (rec-kind 0)                            ; declaration, :NONE for a nonrecursor, or 0
   (delta 0))                            ; see UNFOLDABLE
 
 (defstruct (vlocal (:include vneu) (:constructor %vlocal (bits type value))
@@ -276,8 +317,7 @@ ordered by frequency is cheaper."
 (defglobal **dummy** (dummy-value))
 
 ;;; Thunks for lambda domains, forced only when a type is needed.
-(defstruct (lazy (:constructor %lazy (id env sub expr)) (:copier nil) (:predicate nil))
-  (id 0 :type fixnum)
+(defstruct (lazy (:constructor %lazy (env sub expr)) (:copier nil) (:predicate nil))
   (env nil)
   (sub nil)
   (expr nil :type expr)
@@ -337,20 +377,23 @@ ordered by frequency is cheaper."
   (declare (ignore i))
   (kfail "unexpected bound variable"))
 
-(declaim (inline env-get))
+(declaim (inline env-get env-run-node))
+(defun env-run-node (env index)
+  "Return the linked node at INDEX, which must be within ENV's run."
+  (declare (fixnum index))
+  (loop repeat index do (setf env (enode-tail (truly-the enode env))))
+  (truly-the enode env))
+
 (defun env-get (env i)
   "Read de Bruijn slot I of ENV, or reject an unbound index."
   (declare (fixnum i))
-  (loop
-    (let ((d (env-depth (truly-the env env))))
-      (declare (fixnum d))
-      (cond ((< i d)
-             (loop repeat i do (setf env (enode-tail (truly-the enode env))))
-             (return (enode-head (truly-the enode env))))
-            ((/= d 0) (setf i (- i d) env (enode-base (truly-the enode env))))
-            (t
-             (let ((vals (eframe-vals (truly-the eframe env))))
-               (return (if (< i (length vals)) (svref vals i) (unbound-bvar i)))))))))
+  (let ((depth (env-depth (truly-the env env))))
+    (if (< i depth)
+        (enode-head (env-run-node env i))
+        (let* ((frame (if (= depth 0) env (enode-base (truly-the enode env))))
+               (values (eframe-vals (truly-the eframe frame)))
+               (index (the fixnum (- i depth))))
+          (if (< index (length values)) (svref values index) (unbound-bvar i))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Universe substitutions.  The identity is the empty substitution: the
@@ -653,14 +696,15 @@ or (VARIABLE COMPARATOR TYPE); the default comparator is EQ."
        ,(emit-lossy-get get vars stride mask n)
        ,(emit-lossy-put put vars stride mask n))))
 
+(define-lossy lambda-checks 16 expr domain sub)
 (define-mtab sorts level)
 (define-mtab consts name (levels levels=))
 (define-mtab nats (n nat=))
 (define-mtab strs (s string= (simple-array character (*))))
 (define-mtab projs name idx struct)
-(define-mtab lams dom env sub body typed)
+(define-lossy lams 18 dom env sub body typed)
 (define-mtab subs (params levels=) (levels levels=))
-(define-mtab lazies expr env sub)
+(define-lossy lazies 18 expr env sub)
 (define-lossy eval-closed 22 expr sub)
 (define-lossy infer-closed 21 expr sub mode)
 (define-lossy infer-open 21 expr sub env mode)
@@ -759,17 +803,33 @@ constructors use their previous occupancy; EMPTY is also the initial value."
 (defconstant +app-memo-initial-size+ (ash 1 18))
 (defconstant +app-memo-row-size+ 8)
 
+(defglobal **last-app-slots** 0 fixnum)
+
+(defun make-app-memo ()
+  "Size the next memo from the number of slots used by the previous session."
+  (let ((used **last-app-slots**))
+    (make-array
+     (if (<= used +app-memo-initial-size+)
+         +app-memo-initial-size+
+         (the fixnum (ash 1 (integer-length (1- used)))))
+     :initial-element 0)))
+
+(defun make-app-vtab (entries)
+  "Reserve twice the occupancy-adjusted application table size."
+  (declare (type (unsigned-byte 46) entries))
+  (make-vtab (ash entries 1)))
+
 (define-session-roots
   (sorts make-sorts :entries +table-tiny+ :hint t)
   (consts make-consts :entries +table-large+ :hint t)
   (nats make-nats :entries +table-tiny+ :hint t)
   (strs make-strs :entries +table-rare+ :hint t)
   (projs make-projs :entries +table-medium+ :hint t)
-  (lams make-lams :entries +table-large+ :hint t)
-  (apps make-vtab :entries +table-huge+ :hint t)
+  (lams make-lams :empty #() :type simple-vector)
+  (apps make-app-vtab :entries +table-huge+ :hint t)
   (frames make-vtab :entries +table-medium+ :hint t)
   (subs make-subs :entries +table-small+ :hint t)
-  (lazies make-lazies :entries +table-medium+ :hint t)
+  (lazies make-lazies :empty #() :type simple-vector)
   (eval-closed make-eval-closed :empty #() :type simple-vector)
   (eval-open make-eval-open :empty #() :type simple-vector)
   (infer-closed make-infer-closed :empty #() :type simple-vector)
@@ -778,6 +838,7 @@ constructors use their previous occupancy; EMPTY is also the initial value."
   (fails make-fails :entries +table-rare+)
   (conv-locals make-conv-locals :entries +table-small+ :hint t)
   (arg-masks make-arg-masks :entries +table-small+ :hint t)
+  (lambda-checks make-lambda-checks :empty #() :type simple-vector)
   (rec-rules make-rec-rules :entries +table-small+ :hint t)
   (included make-included :entries +table-rare+)
   (uparams-lists make-uparams-lists :entries +table-rare+)
@@ -786,7 +847,7 @@ constructors use their previous occupancy; EMPTY is also the initial value."
   (inst-cache make-inst-cache :empty #() :type simple-vector)
   (prune-cache make-prune-cache :empty #() :type simple-vector)
   ;; Open applications: [eval: sub env value] [infer: sub env type scope mode].
-  (app-memo (make-array +app-memo-initial-size+ :initial-element 0) :empty #() :type simple-vector)
+  (app-memo make-app-memo :empty #() :type simple-vector)
   (level-subst make-level-substs :entries +table-small+ :hint t)
   ;; TRIM-MASK scratch (at most +MASK-BITS+ slots) and the argument stack.
   (trim-buf (make-array 64 :initial-element 0) :empty #() :type simple-vector)
@@ -848,7 +909,9 @@ constructors use their previous occupancy; EMPTY is also the initial value."
 (defglobal **derivations** 0 fixnum)    ; rules derived this session
 
 (defun record-counts ()
-  "Remember each hinted table's current occupancy before discarding it."
+  "Remember the current memo occupancy before discarding the session."
+  (let ((used (- **app-row-next** **app-row-base**)))
+    (when (plusp used) (setf **last-app-slots** used)))
   (let ((v **hinted**))
     (dotimes (i (length v))
       (let ((tab (svref v i)))
@@ -858,7 +921,7 @@ constructors use their previous occupancy; EMPTY is also the initial value."
 (defun nbe-start ()
   "Start a logical run without sizing history from earlier runs."
   (fill **last-counts** 0)
-  (setf **hinted** #() **ready** nil))
+  (setf **hinted** #() **last-app-slots** 0 **ready** nil))
 
 (defun nbe-release ()
   "Record session sizes, drop every arena-bearing root, then destroy the
@@ -961,13 +1024,21 @@ budgets share the outermost one."
            (setf **steps** saved **probing** nil **arg-top** %top)))))
 
 ;;; ------------------------------------------------------------------
-;;; Constructors.  Everything but Pi values and locals is hash-consed.
+;;; Constructors. Lambda closures and thunks use bounded memoization.
 
 (defun mk-sort (l)
   "Return the interned sort at universe level L."
   (let ((h (level-hash l)))
     (or (sorts-get **sorts** h l)
         (sorts-put **sorts** h l (%vsort (value-bits +sort+ nil) l)))))
+
+(declaim (inline const-declaration))
+(defun const-declaration (head)
+  "Return HEAD's visible declaration, caching successful lookups."
+  (declare (type vconst head))
+  (or (vconst-visible head)
+      (let ((c (find-const (vconst-name head))))
+        (when c (setf (vconst-visible head) c)))))
 
 (defun konst (name levels)
   "The neutral constant NAME at LEVELS."
@@ -998,10 +1069,10 @@ budgets share the outermost one."
           (projs-put **projs** h sname idx struct value)))))
 
 (defun mk-lam (dom env sub body typed)
-  "Intern the lambda closure over DOM, ENV, SUB, and BODY."
+  "Reuse the exact lambda closure over DOM, ENV, SUB, and BODY when cached."
   (declare (type lazy dom) (type env env) (type sub sub) (type expr body))
   (stat :lam)
-  (let ((h (hash4 (lazy-id dom) (env-id env) (sub-id sub) (logxor (expr-hash body) (if typed 1 0)))))
+  (let ((h (logxor (memo-pointer-pair dom env) (memo-pointer-pair sub body))))
     (or (lams-get **lams** h dom env sub body typed)
         (progn
           (stat :lam-miss)
@@ -1018,11 +1089,11 @@ budgets share the outermost one."
   (%vlocal (value-bits +local+ t) type value))
 
 (defun mk-lazy (env sub e)
-  "Intern a thunk for expression E in the captured environment and substitution."
+  "Reuse the exact thunk for E in ENV under SUB when cached."
   (declare (type env env) (type sub sub) (type expr e))
-  (let ((h (hash3 (expr-hash e) (env-id env) (sub-id sub))))
+  (let ((h (logxor (memo-pointer-pair e env) (memo-address sub))))
     (or (lazies-get **lazies** h e env sub)
-        (lazies-put **lazies** h e env sub (%lazy (new-id) env sub e)))))
+        (lazies-put **lazies** h e env sub (%lazy env sub e)))))
 
 ;;; Applications: F applied to ARGS[START, END).  If F is a VAPP, its head,
 ;;; arguments and raw hash accumulator are reused as the prefix.
@@ -1193,7 +1264,7 @@ budgets share the outermost one."
   "Return the environment formed by pushing V onto ENV."
   (declare (type env env) (type val v))
   (stat :push)
-  (let ((h (hash2 (vid v) (env-id env))))
+  (let ((h (memo-pointer-pair v env)))
     (or (env-cache-get **env-cache** h v env)
         (env-push-miss env v h))))
 

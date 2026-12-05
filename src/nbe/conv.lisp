@@ -11,10 +11,12 @@
   (:import-from #:alien/src/nbe/package #:def-eq #:is-prop #:vtype)
   (:import-from #:alien/src/nbe/value #:**arg-masks** #:**conv-locals** #:**depth** #:**dummy** #:**fails**
     #:**probing** #:**verdicts** #:+app+ #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+
-    #:arg-masks-get #:arg-masks-put #:args-of #:conv-locals-get #:conv-locals-put #:defglobal #:enode-head
-    #:enode-p #:enode-tail #:env-get #:env-size #:fails-get #:fails-put #:fresh-local #:hash2 #:head-of #:hfin
-    #:hfold #:lazy-env #:lazy-expr #:lazy-sub #:levels= #:mk-nat #:nargs #:stat #:tick #:val #:vapp-args
-    #:vapp-head #:vconst-levels #:vconst-name #:verdicts-get #:verdicts-put #:vid #:vkind #:vlam-body #:vlam-dom
+    #:arg-masks-get #:arg-masks-put #:args-of #:const-declaration #:conv-locals-get #:conv-locals-put
+    #:defglobal #:enode-head
+    #:enode-p #:enode-tail #:env-get #:env-size #:fails-get #:fails-put #:fresh-local #:hash2 #:head-of
+    #:lazy-env #:lazy-expr #:lazy-sub #:levels= #:memo-pointer-pair #:mk-nat #:nargs #:stat #:tick #:val #:vapp-args
+    #:vapp-head #:vconst-levels #:vconst-name #:vconst-nonproof-arity #:verdicts-get #:verdicts-put #:vid
+    #:vkind #:vlam-body #:vlam-dom
     #:vlam-env #:vlam-sub #:vlam-typed #:vlocal-type #:vnat-n #:vopen #:vpi-body #:vpi-dom #:vpi-env #:vpi-sub
     #:vpi-typed #:vproj-idx #:vproj-sname #:vproj-struct #:vsort-level #:vstr-s #:with-budget)
   (:import-from #:alien/src/nbe/eval #:apply1 #:do-proj #:force #:inst #:support #:support-list #:uses-arg)
@@ -44,8 +46,8 @@
   (if (< (vid a) (vid b)) (values a b) (values b a)))
 
 (defun verdict-hash (a b)
-  "Hash the ordered identity pair A, B with one multiplication."
-  (hfin (hfold (ash (logand (vid a) #xFFFFFFFF) 32) (vid b))))
+  "Select a bucket for the ordered identity pair A, B."
+  (memo-pointer-pair a b))
 
 (defun verdict (a b)
   "Look up any established definitional equality verdict for A and B."
@@ -81,17 +83,28 @@
 
 (defglobal **fuel** 0 fixnum)
 
+(declaim (inline prove-same))
+(defun prove-same (a b)
+  "Try a structural proof with fresh fuel."
+  (setf **fuel** +same-fuel+)
+  (same a b))
+
+(defun prove-by-conversion (a b)
+  "Try the direct kind checks and then reduction."
+  (multiple-value-bind (decided result) (quick-kinds a b)
+    (if decided result (def-eq-reduce a b))))
+
 (defun def-eq-slow (a b h x y)
   "Whether A and B, which are not EQ and have no verdict, are equal.  H
 hashes their ordered pair X, Y."
   (declare (type (and fixnum unsigned-byte) h))
   (tick)
   (stat :deq-slow)
-  (setf **fuel** +same-fuel+)
-  (let ((r
-          (or (same a b)
-              (multiple-value-bind (d r) (quick-kinds a b)
-                (if d r (def-eq-reduce a b))))))
+  ;; Keep the structural shortcut first inside a bounded probe, where
+  ;; reducing first could spend its fuel before that proof is tried.
+  (let ((r (if **probing**
+               (or (prove-same a b) (prove-by-conversion a b))
+               (or (prove-by-conversion a b) (prove-same a b)))))
     (when (or r (and (/= (vkind a) +lam+) (/= (vkind b) +lam+)))
       (verdicts-put **verdicts** h x y (if r :yes :no)))
     r))
@@ -101,25 +114,20 @@ hashes their ordered pair X, Y."
 
 (declaim (ftype (function (t t) t) same same-env))
 
-(declaim (inline same-clo))
-(defun same-clo (body1 typed1 sub1 env1 body2 typed2 sub2 env2)
-  "Whether two closures share syntax, universe substitution and equivalent environments."
-  (and (eq body1 body2) (eq typed1 typed2) (eq sub1 sub2) (same-env env1 env2)))
-
 (declaim (inline same-neutral-application same-pi same-lambda))
 (defun same-neutral-application (a b)
   "Compare applications structurally, including head and every argument."
   (let ((xs (vapp-args a)) (ys (vapp-args b)))
     (and (= (length xs) (length ys))
-         (same (vapp-head a) (vapp-head b))
-         (every #'same xs ys))))
+         (let ((x (vapp-head a)) (y (vapp-head b))) (or (eq x y) (same x y)))
+         (loop for i of-type fixnum below (length xs) for x = (svref xs i) for y = (svref ys i)
+               always (or (eq x y) (same x y))))))
 
 (defun same-pi (a b)
   "Compare Pi values structurally, without applying their closures."
-  (and (same (vpi-dom a) (vpi-dom b))
-       (same-clo
-        (vpi-body a) (vpi-typed a) (vpi-sub a) (vpi-env a)
-        (vpi-body b) (vpi-typed b) (vpi-sub b) (vpi-env b))))
+  (and (eq (vpi-body a) (vpi-body b)) (eq (vpi-typed a) (vpi-typed b)) (eq (vpi-sub a) (vpi-sub b))
+       (let ((x (vpi-dom a)) (y (vpi-dom b))) (or (eq x y) (same x y)))
+       (same-env (vpi-env a) (vpi-env b))))
 
 (declaim (inline same-lazy-domain))
 (defun same-lazy-domain (a b)
@@ -129,12 +137,9 @@ hashes their ordered pair X, Y."
 
 (defun same-lambda (a b)
   "Compare lazy domains and lambda closures structurally."
-  (let* ((d (vlam-dom a)) (e (vlam-dom b))
-         (same-domain (or (eq d e) (same-lazy-domain d e))))
-    (and same-domain
-         (same-clo
-          (vlam-body a) (vlam-typed a) (vlam-sub a) (vlam-env a)
-          (vlam-body b) (vlam-typed b) (vlam-sub b) (vlam-env b)))))
+  (and (eq (vlam-body a) (vlam-body b)) (eq (vlam-typed a) (vlam-typed b)) (eq (vlam-sub a) (vlam-sub b))
+       (let ((d (vlam-dom a)) (e (vlam-dom b))) (or (eq d e) (same-lazy-domain d e)))
+       (same-env (vlam-env a) (vlam-env b))))
 
 (defun same (a b)
   "Prove structural equality within the remaining fuel; NIL is inconclusive."
@@ -169,7 +174,8 @@ hashes their ordered pair X, Y."
   (loop
     (cond ((eq a b) (return t))
           ((and (enode-p a) (enode-p b))
-           (unless (same (enode-head a) (enode-head b)) (return nil))
+           (let ((x (enode-head a)) (y (enode-head b)))
+             (unless (or (eq x y) (same x y)) (return nil)))
            (setf a (enode-tail a) b (enode-tail b)))
           (t (return (same-env-slots a b))))))
 
@@ -275,22 +281,30 @@ and a rejection ends the declaration (NBE-DECLARATION-RESET zeroes it)."
 
 (defun const-decl-type (h)
   "Return constant head H's declared type syntax, if available."
-  (let ((c (find-const (vconst-name h)))) (and c (cinfo-type c))))
+  (let ((c (const-declaration h))) (and c (cinfo-type c))))
 
 (defun return-sort (name nargs)
   "Read the result of a constant type after dropping NARGS binders."
   (let* ((c (find-const name)) (result (and c (strip-pis (cinfo-type c) nargs))))
     (and (sort-p result) result)))
 
-(defun nonproof-constant-p (v head)
-  "Whether the syntax of constant-headed V's type rules out a proof."
-  (let* ((dty (const-decl-type head)) (ty (and dty (strip-pis dty (nargs v)))))
-    (unless ty (return-from nonproof-constant-p nil))
+(defun uncached-nonproof-constant-p (head arity)
+  "Whether HEAD applied to ARITY arguments has a syntactically nonproof type."
+  (let* ((dty (const-decl-type head)) (ty (and dty (strip-pis dty arity))))
+    (unless ty (return-from uncached-nonproof-constant-p nil))
     (or (sort-p ty)
         (multiple-value-bind (result-head count) (expr-head-args ty)
           (when (const-p result-head)
             (let ((result (return-sort (const-name result-head) count)))
               (and result (positive-level-p (sort-level result)))))))))
+
+(defun nonproof-constant-p (v head)
+  "Reuse a proven nonproof classification at HEAD's most recent known arity."
+  (let ((arity (nargs v)))
+    (or (= arity (vconst-nonproof-arity head))
+        (when (uncached-nonproof-constant-p head arity)
+          (setf (vconst-nonproof-arity head) arity)
+          t))))
 
 (defun nonproof-local-p (local)
   "Whether LOCAL has a type whose syntax rules out a proof."
@@ -415,6 +429,7 @@ within BUDGET steps."
 ;;; ------------------------------------------------------------------
 ;;; Lazy delta
 
+(declaim (inline unfold-order nat-zero-value-p nat-pred offset))
 (defun unfold-order (ht hs)
   "<0: unfold the first, >0: the second, 0: both."
   (cond ((and (typep ht 'fixnum) (typep hs 'fixnum))
@@ -600,7 +615,8 @@ arguments (at least one)."
 
 (defun partial-p (v)
   "Whether V is a partially applied constructor or recursor admitting eta or K."
-  (let* ((head (head-of v)) (c (and (= (vkind head) +const+) (find-const (vconst-name head)))))
+  (let* ((head (head-of v))
+         (c (and (= (vkind head) +const+) (const-declaration head))))
     (when c
       (case (cinfo-kind c)
         (:ctor

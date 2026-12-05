@@ -16,8 +16,9 @@
     #:+const+ #:+local+ #:+nat+ #:+proj+ #:+str+ #:args-of #:hash3 #:head-of #:konst #:levels-hash #:mk-nat
     #:mk-proj-head #:mk-sub #:nargs #:neutral-p #:rec-inducts-get #:rec-inducts-put #:rec-rules-get
     #:rec-rules-put #:stat #:tick #:val #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta
-    #:vconst-hot #:vconst-levels #:vconst-name #:vkind #:vlocal #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf
-    #:vneu-wc #:vneu-wh #:vopen #:vproj #:vproj-idx #:vproj-struct #:vstr #:vstr-s)
+    #:vconst-hot #:vconst-rec-kind #:const-declaration #:vconst-levels #:vconst-name #:vkind #:vlocal
+    #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf #:vneu-wc #:vneu-wh #:vopen #:vproj #:vproj-idx
+    #:vproj-struct #:vstr #:vstr-s)
   (:import-from #:alien/src/nbe/eval #:apply-args #:apply-vec #:apply1 #:do-proj #:ev)
   (:export #:*derive-checking* #:const-body #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
     #:structure-ctor #:unfold #:unfold-plain #:whnf #:whnf-core))
@@ -38,13 +39,20 @@
   "Whether H is a neutral local without a let-bound value."
   (and (= (vkind h) +local+) (null (vlocal-value (truly-the vlocal h)))))
 
+(declaim (inline core-stuck-p))
+(defun core-stuck-p (h)
+  "Whether H needs no recursor or let-variable core probe."
+  (let ((kind (vkind h)))
+    (or (and (= kind +const+) (eq (vconst-rec-kind (truly-the vconst h)) :none))
+        (and (= kind +local+) (null (vlocal-value (truly-the vlocal h)))))))
+
 (defun whnf-core (v)
   "V after beta (done by evaluation), iota, projection and let-variable steps."
   (if (< (vkind v) +const+)
       v
       (or (vneu-wc (truly-the vneu v))
           (let ((h (head-of v)))
-            (if (stuck-local-p h) v (whnf-core-miss v h))))))
+            (if (core-stuck-p h) v (whnf-core-miss v h))))))
 
 (declaim (inline whnf-core-step))
 (defun whnf-core-step (v head)
@@ -113,7 +121,7 @@
 (defun unfoldable-miss (h)
   "Look up H's unfoldable declaration and memoize it once H is visible."
   (declare (type vconst h))
-  (let ((c (find-const (vconst-name h))))
+  (let ((c (const-declaration h)))
     (when c
       (setf (vconst-delta h)
         (and (member (cinfo-kind c) '(:def :thm))
@@ -236,7 +244,7 @@ evaluate structurally where literal arithmetic declined."
 (defun ctor-info (h)
   "The constructor H names, when H is a constant."
   (and (= (vkind h) +const+)
-       (let ((c (find-const (vconst-name (truly-the vconst h)))))
+       (let ((c (const-declaration (truly-the vconst h))))
          (and c (eq (cinfo-kind c) :ctor) c))))
 
 (defun reduce-proj (idx s)
@@ -250,13 +258,16 @@ evaluate structurally where literal arithmetic declined."
           (when (< i (length args)) (svref args i)))))))
 
 (defun reduce-rec (h args)
-  "Try to reduce the inductive or quotient recursor headed by H."
+  "Reduce H's recursor, learning visible nonrecursors to skip later."
   (declare (type vconst h) (simple-vector args))
-  (let ((c (find-const (vconst-name h))))
-    (when c
-      (case (cinfo-kind c)
-        (:rec (reduce-ind-rec c h args))
-        (:quot (reduce-quot c args))))))
+  (let ((state (vconst-rec-kind h)))
+    (when (eq state :none) (return-from reduce-rec nil))
+    (let ((c (if (eql state 0) (const-declaration h) state)))
+      (when c
+        (case (cinfo-kind c)
+          (:rec (setf (vconst-rec-kind h) c) (reduce-ind-rec c h args))
+          (:quot (setf (vconst-rec-kind h) c) (reduce-quot c args))
+          (t (setf (vconst-rec-kind h) :none) nil))))))
 
 (defun reduce-quot (c args)
   "Reduce a quotient recursor around a visible Quot.mk application."

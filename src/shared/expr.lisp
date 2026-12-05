@@ -7,14 +7,16 @@
     #:level-param-p #:level-to-string)
   (:export #:%mk-let #:%mk-proj #:*const-tab* #:*fvar-counter* #:*fvar-depth* #:*intern-perm* #:*memo-pool*
     #:*perm-tab* #:*prop* #:*recent-applications* #:*subst-cache* #:*subst-tags* #:*temp-tab* #:*universe-keys*
-    #:*universe-substitutions* #:+temp+ #:abstract-fvars #:app #:app-arg #:app-cache-slot #:app-fn #:app-p
-    #:binder #:binder-bi
-    #:binder-bname #:binder-body #:binder-bvr #:binder-dom #:binder-telescope-length #:bvar #:bvar-idx #:bvar-p
-    #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr #:expr-checked-type #:expr-equal #:expr-flags
-    #:expr-has-const-p #:expr-has-fvar-in #:expr-hash #:expr-info #:expr-to-string #:fvar #:fvar-p #:fvar-type
-    #:fvar-value #:get-app-args #:get-app-args-list #:get-app-fn #:get-app-num-args #:has-free-fvar-p #:has-fvar-p
-    #:has-loose-bvars-p #:has-lparam-p #:htab-count #:htab-hashes #:htab-vec #:info-bvr #:info-flags #:info-hash
-    #:instantiate-lparams #:instantiate-rev #:instantiate1 #:is-app-of #:is-const-of #:lam #:lam-p #:let-e
+    #:*universe-substitutions* #:+app-kind+ #:+bvar-kind+ #:+const-kind+ #:+fvar-kind+ #:+lam-kind+
+    #:+let-kind+ #:+natlit-kind+ #:+pi-kind+ #:+proj-kind+ #:+sort-kind+ #:+strlit-kind+ #:+temp+
+    #:abstract-fvars #:app #:app-arg #:app-cache-slot #:app-expression-p #:app-fn #:app-p #:binder #:binder-bi
+    #:binder-bname #:binder-body #:binder-bvr #:binder-dom #:binder-telescope-length #:bvar #:bvar-expression-p
+    #:bvar-idx #:bvar-p #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr #:expr-checked-type
+    #:expr-equal #:expr-flags #:expr-has-const-p #:expr-has-fvar-in #:expr-hash #:expr-info #:expr-kind
+    #:expr-to-string #:fvar #:fvar-p #:fvar-type #:fvar-value #:get-app-args #:get-app-args-list #:get-app-fn
+    #:get-app-num-args #:has-free-fvar-p #:has-fvar-p #:has-loose-bvars-p #:has-lparam-p #:htab-count
+    #:htab-hashes #:htab-vec #:info-bvr #:info-flags #:info-hash #:instantiate-lparams #:instantiate-rev
+    #:instantiate1 #:is-app-of #:is-const-of #:lam #:lam-expression-p #:lam-p #:let-e
     #:let-e-bname #:let-e-body #:let-e-p #:let-e-type #:let-e-val #:let-hash #:lift-loose #:make-htab #:make-stab
     #:make-subst-cache #:make-subst-tags #:mk-app #:mk-app-list #:mk-app-vec #:mk-binding-fvars #:mk-bvar
     #:mk-const #:mk-fvar #:mk-lam #:mk-lambda-fvars #:mk-let #:mk-local #:mk-natlit #:mk-pi #:mk-pi-fvars
@@ -42,26 +44,45 @@
 (defconstant +temp+ 8)           ; node (or a descendant) lives in the scratch table / is an fvar
 ;; An fvar that is not a let with a closed value.
 
-;;; Every node keeps its hash (32 bits), its loose bound variable range (24
-;;; bits; Lean itself limits it to 20), its flags (4 bits) and, for binders,
-;;; the binder info (2 bits) in one fixnum.
+;;; Every node keeps a four-bit kind, a 29-bit hash, its loose bound
+;;; variable range (24 bits; Lean itself limits it to 20), its flags (4
+;;; bits) and, for binders, the binder info (2 bits) in one signed fixnum.
 
 (defconstant +bvr-limit+ (ash 1 24))
+(defconstant +bvar-kind+ 0)
+(defconstant +sort-kind+ 1)
+(defconstant +const-kind+ 2)
+(defconstant +app-kind+ 3)
+(defconstant +lam-kind+ 4)
+(defconstant +pi-kind+ 5)
+(defconstant +let-kind+ 6)
+(defconstant +natlit-kind+ 7)
+(defconstant +strlit-kind+ 8)
+(defconstant +proj-kind+ 9)
+(defconstant +fvar-kind+ 10)
 
 (defmacro pack-info (hash bvr flags &optional (bi 0))
   "Pack an expression's hash, bound-variable range, flags and binder info."
-  `(logior (ash (logand ,hash #xFFFFFFFF) 30) (ash ,bvr 6) (ash ,bi 4) ,flags))
+  `(logior (ash (logand ,hash #x1FFFFFFF) 30) (ash ,bvr 6) (ash ,bi 4) ,flags))
+
+(defmacro kind-info (raw-info kind)
+  "Add expression KIND to RAW-INFO, using the signed fixnum's top bit."
+  `(logior (the fixnum ,raw-info) (ash (ldb (byte 3 0) ,kind) 59)
+           (if (logbitp 3 ,kind) most-negative-fixnum 0)))
 
 ;; The importer and the hash-consing constructors inline these.
 (declaim (sb-ext:maybe-inline %mk-app %mk-lam %mk-pi %mk-let %mk-proj))
 
 (defstruct (expr (:constructor nil) (:copier nil))
-  (info 0 :type (unsigned-byte 62))
+  (info 0 :type fixnum)
   checked-type)                     ; (checking scope . inferred type)
 
+(defmacro info-kind (info)
+  "Extract the four-bit expression kind from packed INFO."
+  `(ldb (byte 4 59) ,info))
 (defmacro info-hash (info)
   "Extract the hash field from packed expression INFO."
-  `(ldb (byte 32 30) ,info))
+  `(ldb (byte 29 30) ,info))
 (defmacro info-bvr (info)
   "Extract the bound-variable range from packed expression INFO."
   `(ldb (byte 24 6) ,info))
@@ -69,7 +90,11 @@
   "Extract the flags field from packed expression INFO."
   `(ldb (byte 4 0) ,info))
 
-(declaim (inline expr-hash expr-bvr expr-flags))
+(declaim (inline expr-kind expr-hash expr-bvr expr-flags))
+(defun expr-kind (e)
+  "Return the dense expression kind of E."
+  (declare (type expr e))
+  (info-kind (expr-info e)))
 (defun expr-hash (e)
   "Return the cached structural hash of expression E."
   (info-hash (expr-info e)))
@@ -80,14 +105,22 @@
   "Return the cached free-variable and allocation flags of E."
   (info-flags (expr-info e)))
 
-(defstruct (bvar (:include expr) (:constructor %mk-bvar (info idx)) (:copier nil))
+(defstruct (bvar (:include expr)
+                (:constructor %mk-bvar
+                (raw-info idx &aux (info (kind-info raw-info +bvar-kind+)))) (:copier nil))
   (idx 0 :type fixnum))
-(defstruct (sort (:include expr) (:constructor %mk-sort (info level)) (:copier nil))
+(defstruct (sort (:include expr)
+                (:constructor %mk-sort
+                (raw-info level &aux (info (kind-info raw-info +sort-kind+)))) (:copier nil))
   (level nil :type level))
-(defstruct (const (:include expr) (:constructor %mk-const (info name levels)) (:copier nil))
+(defstruct (const (:include expr)
+                (:constructor %mk-const
+                (raw-info name levels &aux (info (kind-info raw-info +const-kind+)))) (:copier nil))
   (name nil :type name)
   (levels nil :type list))
-(defstruct (app (:include expr) (:constructor %mk-app (info fn arg arity)) (:copier nil))
+(defstruct (app (:include expr)
+                (:constructor %mk-app
+                (raw-info fn arg arity &aux (info (kind-info raw-info +app-kind+)))) (:copier nil))
   (fn nil :type expr)
   (arg nil :type expr)
   (arity 1 :type fixnum :read-only t)
@@ -95,7 +128,19 @@
   (cache-slot 0 :type (and fixnum unsigned-byte)))
 
 (declaim (ftype (function (t) (values fixnum &optional)) get-app-num-args)
-         (inline get-app-num-args))
+         (inline get-app-num-args app-expression-p bvar-expression-p lam-expression-p))
+(defun app-expression-p (e)
+  "Whether the known expression E is an application."
+  (declare (type expr e))
+  (= (expr-kind e) +app-kind+))
+(defun bvar-expression-p (e)
+  "Whether the known expression E is a bound variable."
+  (declare (type expr e))
+  (= (expr-kind e) +bvar-kind+))
+(defun lam-expression-p (e)
+  "Whether the known expression E is a lambda."
+  (declare (type expr e))
+  (= (expr-kind e) +lam-kind+))
 (defun get-app-num-args (e)
   "Return E's application arity, or zero when E is not an application."
   (if (app-p e) (app-arity e) 0))
@@ -104,10 +149,12 @@
   (dom nil :type expr)
   (body nil :type expr)
   (bname nil))
-(defstruct (lam (:include binder) (:constructor %mk-lam (info dom body bname))
-                (:copier nil)))
-(defstruct (pi (:include binder) (:constructor %mk-pi (info dom body bname))
-               (:copier nil)))
+(defstruct (lam (:include binder)
+                (:constructor %mk-lam
+                (raw-info dom body bname &aux (info (kind-info raw-info +lam-kind+)))) (:copier nil)))
+(defstruct (pi (:include binder)
+               (:constructor %mk-pi
+               (raw-info dom body bname &aux (info (kind-info raw-info +pi-kind+)))) (:copier nil)))
 
 (declaim (inline binder-bi bi-code))
 (defun binder-bi (e)
@@ -119,7 +166,10 @@
   (case bi
     (:default 0) (:implicit 1) (:strict-implicit 2) (:inst-implicit 3) (t 0)))
 
-(defstruct (let-e (:include expr) (:constructor %mk-let (info type val body bname)) (:copier nil))
+(defstruct (let-e (:include expr)
+                (:constructor %mk-let
+                (raw-info type val body bname &aux (info (kind-info raw-info +let-kind+))))
+                (:copier nil))
   (type nil :type expr)
   (val nil :type expr)
   (body nil :type expr)
@@ -127,15 +177,23 @@
 ;; VAL is a natural number, possibly a bignum; the slot comparisons that
 ;; DEFSTRUCT generates are generic.
 (generic-arithmetic
-  (defstruct (natlit (:include expr) (:constructor %mk-natlit (info val)) (:copier nil))
+  (defstruct (natlit (:include expr)
+                (:constructor %mk-natlit
+                (raw-info val &aux (info (kind-info raw-info +natlit-kind+)))) (:copier nil))
     (val 0 :type unsigned-byte)))
-(defstruct (strlit (:include expr) (:constructor %mk-strlit (info val)) (:copier nil))
+(defstruct (strlit (:include expr)
+                (:constructor %mk-strlit
+                (raw-info val &aux (info (kind-info raw-info +strlit-kind+)))) (:copier nil))
   (val "" :type (simple-array character (*))))
-(defstruct (proj (:include expr) (:constructor %mk-proj (info sname idx struct)) (:copier nil))
+(defstruct (proj (:include expr)
+                (:constructor %mk-proj
+                (raw-info sname idx struct &aux (info (kind-info raw-info +proj-kind+)))) (:copier nil))
   (sname nil :type name)
   (idx 0 :type fixnum)
   (struct nil :type expr))
-(defstruct (fvar (:include expr) (:constructor %mk-fvar (info id type value bname)) (:copier nil))
+(defstruct (fvar (:include expr)
+                (:constructor %mk-fvar
+                (raw-info id type value bname &aux (info (kind-info raw-info +fvar-kind+)))) (:copier nil))
   (id 0 :type fixnum)
   (type nil)
   (value nil)
@@ -289,7 +347,7 @@ there is none, put MAKE's value in the empty slot the search ended at."
   "MAKE is evaluated with X bound to the hash and FL bound to the node flags
 (child flags, plus +temp+ when the node goes to the scratch table)."
   (let ((h (gensym)) (cf (gensym)))
-    `(let ((,h (logand ,hashform #xFFFFFFFF)) (,cf ,child-flags))
+    `(let ((,h (logand ,hashform #x1FFFFFFF)) (,cf ,child-flags))
        (declare (type (and fixnum unsigned-byte) ,h) (type fixnum ,cf))
        (flet ((test (,x) (and (typep ,x ',type) (let ((,x (truly-the ,type ,x))) ,test)))
               (make (fl) (declare (type fixnum fl))
@@ -375,7 +433,7 @@ stay live across its allocation."
 (declaim (inline raw-app raw-lam raw-pi))
 (defun raw-app (f fi a ai)
   "Construct an uninterned application from children F, A and their info FI, AI."
-  (declare (type expr f a) (type (unsigned-byte 62) fi ai) (inline %mk-app))
+  (declare (type expr f a) (type fixnum fi ai) (inline %mk-app))
   (let ((bvr (max (info-bvr fi) (info-bvr ai))))
     (with-support ((raw-node (lambda (info) (%mk-app info f a (1+ (get-app-num-args f))))
                 (app-hash (info-hash fi) (info-hash ai)) bvr
@@ -385,7 +443,7 @@ stay live across its allocation."
 
 (defun raw-lam (dom di body bi* bname bi)
   "Construct an uninterned lambda with explicitly supplied child info words."
-  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-lam))
+  (declare (type expr dom body) (type fixnum di bi*) (inline %mk-lam))
   (let ((bvr (binder-bvr (info-bvr di) (info-bvr bi*))))
     (with-support ((raw-node (lambda (info) (%mk-lam info dom body bname))
                 (lam-hash (info-hash di) (info-hash bi*)) bvr
@@ -395,7 +453,7 @@ stay live across its allocation."
 
 (defun raw-pi (dom di body bi* bname bi)
   "Construct an uninterned dependent function type with supplied child info."
-  (declare (type expr dom body) (type (unsigned-byte 62) di bi*) (inline %mk-pi))
+  (declare (type expr dom body) (type fixnum di bi*) (inline %mk-pi))
   (let ((bvr (binder-bvr (info-bvr di) (info-bvr bi*))))
     (with-support ((raw-node (lambda (info) (%mk-pi info dom body bname))
                 (pi-hash (info-hash di) (info-hash bi*)) bvr
@@ -434,8 +492,8 @@ stay live across its allocation."
 
 (defun mk-const (n ls)
   "Intern constant N at levels LS permanently for use in persistent caches."
-  (let ((h (logand (mix (mix 7 (name-hash n)) (levels-hash ls)) #xFFFFFFFF)))
-    (declare (type (unsigned-byte 32) h))
+  (let ((h (logand (mix (mix 7 (name-hash n)) (levels-hash ls)) #x1FFFFFFF)))
+    (declare (type (unsigned-byte 29) h))
     (flet ((test (x)
              (let ((x (truly-the const x)))
                (and (eq (const-name x) n)

@@ -49,11 +49,11 @@ profile-std: build
 	@mkdir -p $(OUT)
 	$(BIN) --profile $(OUT)/alien-std.sprof.txt $(STD) 2>&1 | tee $(OUT)/alien-std.sprof.log
 
-# perf profile of nano-lean on the same input, single worker.
+# Profile nano-lean single-threaded. For release comparisons, set NANO_LEAN to a scripts/pgo.sh build.
 perf-nano-lean:
 	@mkdir -p $(OUT)
 	perf record -F 999 -g -e cycles:u -o $(OUT)/nano-lean-std.perf.data -- \
-	  /usr/bin/time -v -o $(OUT)/nano-lean-std.time.txt $(NANO_LEAN) --no-cache -j 1 $(STD)
+	  /usr/bin/time -v -o $(OUT)/nano-lean-std.time.txt $(NANO_LEAN) --no-cache --import-threads 1 -j 1 $(STD)
 	perf report -i $(OUT)/nano-lean-std.perf.data --stdio --no-children \
 	  --sort dso,symbol --percent-limit 0.5 > $(OUT)/nano-lean-std.perf-report.txt
 

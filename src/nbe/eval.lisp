@@ -3,19 +3,21 @@
   (:import-from #:alien/src/shared/package #:*import-arena* #:fx+ #:kfail)
   (:import-from #:alien/src/shared/name #:name-to-string)
   (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
-  (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-fn #:app-p #:binder #:binder-body #:binder-dom
-    #:bvar #:bvar-idx #:bvar-p #:const #:const-levels #:const-name #:expr #:expr-bvr #:expr-checked-type
-    #:expr-hash #:get-app-num-args #:lam #:lam-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit
-    #:natlit-val #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val #:truly-the)
-  (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type #:find-const)
+  (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-expression-p #:app-fn #:binder #:binder-body
+    #:binder-dom #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name #:expr #:expr-bvr
+    #:expr-checked-type #:get-app-num-args #:lam #:lam-expression-p #:let-e #:let-e-body #:let-e-type #:let-e-val
+    #:natlit #:natlit-val #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val
+    #:truly-the)
+  (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type)
   (:import-from #:alien/src/nbe/package #:infer)
   (:import-from #:alien/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
-    #:**prune-cache** #:**trim-buf** #:+const+ #:+lam+ #:app-memo-index #:args-of #:eframe
+    #:**prune-cache** #:**trim-buf** #:+const+ #:+lam+ #:app-memo-index #:args-of #:const-declaration #:eframe
     #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-push
-    #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:hash2 #:head-of
-    #:hfin #:hfold #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-frame
+    #:env-run-node #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case
+    #:hash2 #:head-of #:memo-address
+    #:hfin #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-frame
     #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:neutral-p
-    #:prune-cache-get #:prune-cache-put #:raw-set #:stat #:sub #:sub-id #:subst-level #:subst-levels #:tick
+    #:prune-cache-get #:prune-cache-put #:raw-set #:stat #:sub #:subst-level #:subst-levels #:tick
     #:unbound-bvar #:val #:val-bits #:val-ty #:vconst #:vconst-levels #:vconst-name #:vkind #:vlam #:vlam-body
     #:vlam-env #:vlam-sub #:vlam-typed #:vopen #:vpi #:vpi-body #:vpi-env #:vpi-sub #:vpi-typed #:with-args
     #:with-hk)
@@ -178,12 +180,11 @@ only a term points to would be collected), or in the heap without one."
 
 (declaim (inline uses-arg))
 (defun uses-arg (body)
-  "Whether BODY reads the variable its binder binds (true when unsure)."
-  (and (/= 0 (expr-bvr body))
-       (let ((s (support body)))
-         (cond ((typep s 'fixnum) (logbitp 0 s))
-               ((eq s :wide) t)
-               (t (eql 0 (svref s 0)))))))
+  "Whether BODY reads its argument, consulting a cached support first."
+  (let ((mask (or (expr-checked-type body) (support body))))
+    (cond ((typep mask 'fixnum) (logbitp 0 mask))
+          ((eq mask :wide) t)
+          (t (eql 0 (svref mask 0))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Trimming: a closure keeps only the slots its term reads, so closures
@@ -297,8 +298,8 @@ only a term points to would be collected), or in the heap without one."
 (declaim (inline ev))
 (defun ev (env sub e)
   "Evaluate E in environment ENV with universe substitution SUB."
-  (if (bvar-p e)
-      (env-get env (bvar-idx e))
+  (if (bvar-expression-p e)
+      (env-get env (bvar-idx (truly-the bvar e)))
       (ev-compound env sub e)))
 
 (defmacro do-support ((j s) &body body)
@@ -322,16 +323,15 @@ only a term points to would be collected), or in the heap without one."
   "The value at index J of environment E, whose slot 0 is index AT, and a
 cursor (environment and its index) to continue from."
   (declare (fixnum at j))
-  (loop
-    (let ((d (env-depth (truly-the env e))) (k (- j at)))
-      (declare (fixnum d k))
-      (cond ((< k d)
-             (loop repeat k do (setf e (enode-tail (truly-the enode e))))
-             (return (values (enode-head (truly-the enode e)) e j)))
-            ((/= d 0) (setf e (enode-base (truly-the enode e)) at (+ at d)))
-            (t
-             (let ((vals (eframe-vals (truly-the eframe e))))
-               (return (values (and (< k (length vals)) (svref vals k)) e at))))))))
+  (let ((depth (env-depth (truly-the env e))) (index (- j at)))
+    (declare (fixnum depth index))
+    (if (< index depth)
+        (let ((node (env-run-node e index)))
+          (values (enode-head node) node j))
+        (let* ((frame (if (= depth 0) e (enode-base (truly-the enode e))))
+               (values (eframe-vals (truly-the eframe frame)))
+               (offset (the fixnum (- index depth))))
+          (values (and (< offset (length values)) (svref values offset)) frame (the fixnum (+ at depth)))))))
 
 (declaim (inline agree-mask-runs agree-by-seeking))
 (defun agree-mask-runs (a b mask)
@@ -381,23 +381,17 @@ cursor (environment and its index) to continue from."
   (stat :ev-closed-miss)
   (eval-closed-put **eval-closed** h e sub (ev-miss **empty-env** sub e)))
 
-(defmacro sub-prefix (sub &optional k)
-  "The closed memo hash prefix for SUB, using multiplier K when supplied."
-  `(the (and fixnum unsigned-byte)
-     (hfin ,(if k `(hfold-k 0 (sub-id ,sub) ,k)
-               `(hfold 0 (sub-id ,sub))))))
+(defmacro sub-prefix (sub)
+  "The closed memo index prefix for SUB."
+  `(memo-address ,sub))
 
-(defmacro env-prefix (cp env &optional k)
-  "The open memo hash prefix extending CP with ENV."
-  `(the (and fixnum unsigned-byte)
-     (hfin ,(if k `(hfold-k ,cp (env-id ,env) ,k)
-               `(hfold ,cp (env-id ,env))))))
+(defmacro env-prefix (cp env)
+  "The open memo index prefix extending CP with ENV."
+  `(logxor (the (and fixnum unsigned-byte) ,cp) (memo-address ,env)))
 
 (defmacro memo-expr-hash (prefix e)
-  "The raw memo hash of E salted by PREFIX."
-  `(the (and fixnum unsigned-byte)
-     (logxor (the (and fixnum unsigned-byte) ,prefix)
-             (the (and fixnum unsigned-byte) (expr-hash ,e)))))
+  "The raw memo index of E salted by PREFIX."
+  `(logxor (the (and fixnum unsigned-byte) ,prefix) (memo-address ,e)))
 
 (defmacro closed-expr-hash (sub e)
   "Build the closed-expression memo hash of SUB and E."
@@ -420,8 +414,8 @@ cursor (environment and its index) to continue from."
   (let ((hash (gensym "HASH")))
     `(progn
        (stat :ev-open)
-       (if (app-p ,e)
-           (eval-open-app ,env ,sub ,e)
+       (if (app-expression-p ,e)
+           (eval-open-app ,env ,sub (truly-the app ,e))
            (let ((,hash ,h))
              (or (eval-open-get **eval-open** ,hash ,e ,sub ,env)
                 (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e ,hash))))))))
@@ -434,13 +428,14 @@ cursor (environment and its index) to continue from."
 
 (defmacro ev-inline (env sub e cp op)
   "EV with the memo probe inline.  ENV, SUB and E are variables."
-  `(if (bvar-p ,e) (env-get ,env (bvar-idx ,e)) (ev-memo ,env ,sub ,e ,cp ,op)))
+  `(if (bvar-expression-p ,e)
+       (env-get ,env (bvar-idx (truly-the bvar ,e)))
+       (ev-memo ,env ,sub ,e ,cp ,op)))
 
 (defun ev-compound (env sub e)
   "Evaluate a non-variable expression with the appropriate memo key."
-  (with-hk (%k)
-    (let ((cp (sub-prefix sub %k)))
-      (ev-memo env sub e cp (env-prefix cp env %k)))))
+  (let ((cp (sub-prefix sub)))
+    (ev-memo env sub e cp (env-prefix cp env))))
 
 
 (declaim (ftype (function (env sub app) val) ev-app)
@@ -460,22 +455,22 @@ cursor (environment and its index) to continue from."
   "Evaluate application E using the argument stack."
   (declare (type app e))
   (with-args (stk base end (get-app-num-args e))
-    (with-hk (k)
-      (let* ((cp (sub-prefix sub k)) (op (env-prefix cp env k))
-             (head (evaluate-spine-arguments env sub e stk base end cp op))
-             (value (ev-inline env sub head cp op)))
-        (if (neutral-p value) (mk-app value stk base end) (apply-args value stk base end))))))
+    (let* ((cp (sub-prefix sub)) (op (env-prefix cp env))
+           (head (evaluate-spine-arguments env sub e stk base end cp op))
+           (value (ev-inline env sub head cp op)))
+      (if (neutral-p value) (mk-app value stk base end) (apply-args value stk base end)))))
 
 (defun eval-open-app (env sub e)
   "Reuse an application under an environment that agrees on its support."
   (declare (type app e))
   (let* ((row (app-memo-index e)) (vec **app-memo**))
     (stat :eproj)
-    (when (and (eq (svref vec row) sub)
-               (let ((saved (svref vec (+ row 1))))
-                (or (eq saved env) (agree saved env (support e)))))
-      (stat :eproj-hit)
-      (return-from eval-open-app (svref vec (+ row 2))))
+    (when (eq (svref vec row) sub)
+      (let ((saved (svref vec (+ row 1))))
+        (when (or (eq saved env) (agree saved env (support e)))
+          (unless (eq saved env) (raw-set vec (+ row 1) env))
+          (stat :eproj-hit)
+          (return-from eval-open-app (svref vec (+ row 2))))))
     (tick)
     (let* ((value (ev-app env sub e)) (vec **app-memo**))
       (raw-set vec row sub)
@@ -523,7 +518,7 @@ cursor (environment and its index) to continue from."
   (declare (fixnum idx) (type val s))
   (let ((h (head-of s)))
     (when (= (vkind h) +const+)
-      (let ((c (find-const (vconst-name h))))
+      (let ((c (const-declaration h)))
         (when (and c (eq (cinfo-kind c) :ctor))
           (let ((i (fx+ (cinfo-nparams c) idx)) (args (args-of s)))
             (when (< i (length args)) (return-from do-proj (svref args i))))))))
@@ -533,16 +528,22 @@ cursor (environment and its index) to continue from."
   "Evaluate and memoize lazy value L."
   (declare (type lazy l))
   (or (lazy-val l)
-      (let ((env (lazy-env l)) (sub (lazy-sub l)) (e (lazy-expr l)))
-        (setf (lazy-val l) (ev-inline env sub e (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))
+      (let* ((env (lazy-env l)) (sub (lazy-sub l)) (e (lazy-expr l)) (cp (sub-prefix sub)))
+        (setf (lazy-val l) (ev-inline env sub e cp (env-prefix cp env))))))
+
+(declaim (inline ev-open-body))
+(defun ev-open-body (env sub body)
+  "Evaluate open closure BODY under ENV and SUB using its memo prefixes."
+  (let ((cp (sub-prefix sub)))
+    (ev-inline env sub body cp (env-prefix cp env))))
 
 (declaim (inline inst))
 (defun inst (env sub body typed x)
   "The body of a closure at X."
-  (cond ((and (not typed) (bvar-p body))
+  (cond ((and (not typed) (bvar-expression-p body))
          ;; Index zero denotes X; older indices bypass the new binding.
          ;; Typed variables need INFER to recover the value's type instead.
-         (let ((i (bvar-idx body)))
+         (let ((i (bvar-idx (truly-the bvar body))))
            (if (= i 0) x (env-get env (1- i)))))
         ((= 0 (expr-bvr body))
          ;; A closed body reads neither X nor any captured slot.
@@ -553,7 +554,7 @@ cursor (environment and its index) to continue from."
          (let ((env (env-push env x)))
            (if typed
                (locally (declare (notinline infer)) (infer env sub body :only))
-               (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))))
+               (ev-open-body env sub body))))))
 
 (declaim (inline inst-pi))
 (defun inst-pi (p x)
@@ -573,7 +574,7 @@ cursor (environment and its index) to continue from."
   (if (vlam-typed l)
       (values (inst-lam l (svref args i)) (1+ i))
       (let ((env (vlam-env l)) (body (vlam-body l)))
-        (loop while (and (< (1+ i) end) (lam-p body))
+        (loop while (and (< (1+ i) end) (lam-expression-p body))
           do (setf env (if (= 0 (expr-bvr body)) **empty-env** (env-push env (svref args i))))
              (setf body (binder-body (truly-the lam body)))
              (incf i))
@@ -609,7 +610,7 @@ cursor (environment and its index) to continue from."
   "The type of the constant H (a VCONST)."
   (declare (type vconst h))
   (or (val-ty h)
-      (let ((c (find-const (vconst-name h))))
+      (let ((c (const-declaration h)))
         (unless c (kfail "unknown constant '~A'" (name-to-string (vconst-name h))))
         (unless (= (length (vconst-levels h)) (length (cinfo-lparams c)))
           (kfail "incorrect number of universe levels for ~A" (name-to-string (vconst-name h))))

@@ -417,7 +417,7 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 (declaim (inline raw-let raw-proj))
 (defun raw-let (type ti val vi body bi* bname)
   "Construct an uninterned let node from imported components and info words."
-  (declare (type expr type val body) (type (unsigned-byte 62) ti vi bi*) (inline %mk-let))
+  (declare (type expr type val body) (type fixnum ti vi bi*) (inline %mk-let))
   (let ((bvr (max (info-bvr ti) (info-bvr vi) (binder-bvr 0 (info-bvr bi*)))))
     (with-support ((raw-node (lambda (info) (%mk-let info type val body bname))
                 (let-hash (info-hash ti) (info-hash vi) (info-hash bi*)) bvr
@@ -427,7 +427,7 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 
 (defun raw-proj (sname idx struct si)
   "Construct an uninterned projection after validating its field index."
-  (declare (type expr struct) (type name sname) (type (unsigned-byte 62) si) (inline %mk-proj))
+  (declare (type expr struct) (type name sname) (type fixnum si) (inline %mk-proj))
   (unless (typep idx '(and fixnum unsigned-byte)) (kfail "bad projection index ~S" idx))
   (with-support ((raw-node (lambda (info) (%mk-proj info sname idx struct))
                 (proj-hash sname idx (info-hash si)) (info-bvr si) (info-flags si))
@@ -975,7 +975,9 @@ every step stays in word arithmetic."
 
 (defmacro fast-failure ()
   "Return the current line unread from the enclosing FAST-LINES."
-  '(return-from fast-lines (finish-fast-run st (fast-state-line st) n)))
+  '(progn
+     (setf (itab-count tab) count)
+     (return-from fast-lines (finish-fast-run st (fast-state-line st) n))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun literal-word-checks (str skip)
@@ -1089,16 +1091,17 @@ every step stays in word arithmetic."
         (cond ,@(loop for (node nil c) in children collect `((null ,node) ,c)))))
     (let* ,(loop for (node info) in children
             append `((,node (the expr ,node)) (,info (expr-info ,node))))
-      (setf (svref vec ,id) ,form (itab-count tab) (1+ ,id)))))
+      (setf (svref vec ,id) ,form count (1+ ,id)))))
 
 (defmacro fast-store (id children form)
-  "Store FORM at ID using the direct sparse-table fast path when possible."
-  `(let* ((tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
-    (declare (fixnum count))
-    (if (and (= ,id count) (< ,id (length vec))
-          ,@(loop for (nil nil c) in children collect `(< ,c count)))
-        (fast-store-direct ,id ,children ,form)
-        (with-exprs imp ,children (expr-set imp ,id ,form)))))
+  "Store FORM under a sequential expression ID, or replay general sparse checks."
+  `(if (and (= ,id count) (< ,id (length vec))
+            ,@(loop for (nil nil c) in children collect `(< ,c count)))
+       (fast-store-direct ,id ,children ,form)
+       (progn
+         (setf (itab-count tab) count)
+         (with-exprs imp ,children (expr-set imp ,id ,form))
+         (setf vec (itab-vec tab) count (itab-count tab) ))))
 
 (defmacro fast-set-name (id form)
   "Store a canonical name FORM at ID."
@@ -1160,7 +1163,7 @@ every step stays in word arithmetic."
     (fast-literal ",\"sort\":")
     (let ((level (fast-number)))
       (fast-eol "}")
-      (expr-set imp ,id (mk-sort (imp-level imp level))))))
+      (fast-store ,id () (mk-sort (imp-level imp level))))))
 
 (defmacro fast-projection-tail (id)
   "Parse the projection payload following expression identifier ID."
@@ -1223,7 +1226,7 @@ every step stays in word arithmetic."
       (fast-literal ",\"ie\":")
       (let ((id (fast-number)))
         (fast-eol "}")
-        (expr-set imp id (mk-bvar index))))))
+        (fast-store id () (mk-bvar index))))))
 
 (defmacro fast-constant-levels (ids)
   "Resolve the reverse-collected universe IDS in their original order."
@@ -1249,7 +1252,7 @@ every step stays in word arithmetic."
   "Parse the expression ID after a canonical constant universe list."
   `(let ((id (fast-number)))
     (fast-eol "}")
-    (expr-set imp id
+    (fast-store id ()
       (mk-const (imp-name imp ,nm) (fast-constant-levels ,us)))))
 
 (defmacro fast-name-string (s0 len ascii)
@@ -1382,13 +1385,15 @@ read, the slot LINE of ST holds its byte offset."
   #-little-endian (progn st lim (values pos 0))
   #+little-endian
   (let* ((ptr (sb-sys:vector-sap buf)) (q (sb-sys:sap+ ptr pos))
-         (end (sb-sys:sap+ ptr lim)) (n 0))
-    (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n))
+         (end (sb-sys:sap+ ptr lim)) (n 0)
+         (tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
+    (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n count) (simple-vector vec))
     ;; Failure hands the entire unconsumed line back to the general parser.
     (loop while (sb-sys:sap< q end)
       do (setf (fast-state-line st) (truly-the fixnum (sb-sys:sap- q ptr)))
         (fast-dispatch-line)
         (incf n))
+    (setf (itab-count tab) count)
     (finish-fast-run st (truly-the fixnum (sb-sys:sap- q ptr)) n)))
 
 
