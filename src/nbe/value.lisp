@@ -131,7 +131,9 @@ ordered by frequency is cheaper."
   (env nil)
   (sub nil)
   (body nil :type expr)
-  (typed nil))
+  (typed nil)
+  (inst-arg nil)
+  (inst-result nil))
 
 (defstruct (vlam (:include val) (:constructor %vlam (bits dom env sub body typed))
                  (:copier nil) (:predicate nil))
@@ -176,10 +178,11 @@ ordered by frequency is cheaper."
   (idx 0 :type fixnum)
   (struct nil :type val))
 
-(defstruct (vapp (:include vneu) (:constructor %vapp (bits head args))
+(defstruct (vapp (:include vneu) (:constructor %vapp (bits head args hash))
                  (:copier nil) (:predicate nil))
   (head nil :type vneu)                 ; a constant, local or projection
-  (args #() :type simple-vector))
+  (args #() :type simple-vector)
+  (hash 0 :type (unsigned-byte 64) :read-only t))
 
 (declaim (sb-ext:freeze-type val vsort vpi vlam vnat vstr vneu vconst vlocal vproj vapp))
 
@@ -365,8 +368,11 @@ ordered by frequency is cheaper."
                           (setf i (logand (1+ i) mask)))
                  (let ((d (* i stride)))
                    (declare (fixnum d))
-                   (dotimes (k stride)
-                     (raw-set new (+ d k) (svref old (+ b k)))))))
+                   (if (= stride 2)
+                       (progn (raw-set new d h)
+                              (raw-set new (1+ d) (svref old (1+ b))))
+                       (dotimes (k stride)
+                         (raw-set new (+ d k) (svref old (+ b k))))))))
     (setf (mtab-vec tab) new (mtab-mask tab) mask (mtab-limit tab) (grow-limit mask))))
 
 (defun mtab-clear (tab)
@@ -778,30 +784,37 @@ budgets share the outermost one."
     (or (lazies-get **lazies** h e env sub)
         (lazies-put **lazies** h e env sub (%lazy (new-id) env sub e)))))
 
-;;; Applications: HEAD applied to the arguments of SP followed by
-;;; ARGS[START, END).  The hash folds the head's and arguments' BITS (the
-;;; id with constant tag bits), with the multiplier kept in a register.
-(defun mk-app (head sp args start end)
-  (declare (type vneu head) (simple-vector sp args) (fixnum start end))
+;;; Applications: F applied to ARGS[START, END).  If F is a VAPP, its head,
+;;; arguments and raw hash accumulator are reused as the prefix.
+(defun mk-app (f args start end)
+  (declare (type vneu f) (simple-vector args) (fixnum start end))
   (stat :app)
-  (let* ((m (length sp)) (n (fx+ m (- end start))) (k (hk))
-         (ob (val-bits head)) (acc (hfold-k 0 ob k)))
-    (declare (fixnum m n) (type (unsigned-byte 64) acc k)
-             (type (and fixnum unsigned-byte) ob))
-    (when (= n 0) (return-from mk-app head))
+  (when (= start end) (return-from mk-app f))
+  (let* ((k (hk))
+         (ob (val-bits f))
+         (prefixp (= (vkind f) +app+))
+         (head (if prefixp (vapp-head (truly-the vapp f)) f))
+         (sp (if prefixp (vapp-args (truly-the vapp f)) #()))
+         (m (length sp))
+         (n (fx+ m (- end start)))
+         (acc (if prefixp
+                  (vapp-hash (truly-the vapp f))
+                  (hfold-k 0 ob k))))
+    (declare (type (unsigned-byte 64) acc k)
+             (type (and fixnum unsigned-byte) ob)
+             (type vneu head)
+             (simple-vector sp)
+             (fixnum m n))
     (stat-add :app-len n) (stat-add :app-old m)
     ;; OB gathers the OPEN bits too.
-    (dotimes (i m)
-      (let ((b (val-bits (truly-the val (svref sp i)))))
-        (setf acc (hfold-k acc b k) ob (logior ob b))))
     (loop for i of-type fixnum from start below end
           do (let ((b (val-bits (truly-the val (svref args i)))))
                (setf acc (hfold-k acc b k) ob (logior ob b))))
     (let* ((h (tag-hash (hfin acc)))
-           (tab **apps**) (vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
-      (declare (type (and fixnum unsigned-byte) h) (fixnum i mask) (simple-vector vec))
-      (loop (let* ((b (* i 2)) (eh (svref vec b)))
-              (declare (fixnum b))
+           (tab **apps**) (vec (mtab-vec tab)) (mask (mtab-mask tab))
+           (i (logand h mask)) (b (* i 2)))
+      (declare (type (and fixnum unsigned-byte) h) (fixnum i mask b) (simple-vector vec))
+      (loop (let ((eh (svref vec b)))
               (cond ((eql eh 0) (return))
                     ((eq eh h)
                      (let* ((v (truly-the vapp (svref vec (1+ b)))) (va (vapp-args v)))
@@ -813,19 +826,19 @@ budgets share the outermost one."
                                         always (eq (svref va j) (svref args k))))
                          (return-from mk-app v))))))
             (stat :app-probe)
-            (setf i (logand (1+ i) mask)))
+            (setf i (logand (1+ i) mask) b (* i 2)))
       (stat :app-miss)
       (let ((va (make-array n)))
         (dotimes (j m) (raw-set va j (svref sp j)))
         (loop for j of-type fixnum from m below n
               for k of-type fixnum from start
               do (raw-set va j (svref args k)))
-        (let ((v (%vapp (value-bits +app+ (logbitp 0 ob)) head va)))
+        (let ((v (%vapp (value-bits +app+ (logbitp 0 ob)) head va acc)))
           ;; The probe ended at a free entry, still free: the allocations
           ;; since do not touch the table.
           (if (< (mtab-count tab) (mtab-limit tab))
-              (progn (setf (svref vec (* i 2)) h)
-                     (raw-set vec (1+ (* i 2)) v)
+              (progn (setf (svref vec b) h)
+                     (raw-set vec (1+ b) v)
                      (incf (mtab-count tab)))
               (vtab-insert tab h v))
           v)))))

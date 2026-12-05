@@ -21,7 +21,7 @@
    #:expr #:expr-info #:expr-hash #:expr-bvr #:expr-checked-type
    #:bvar #:bvar-p #:bvar-idx #:sort-p #:sort-level
    #:const #:const-p #:const-name #:const-levels
-   #:app #:app-p #:app-fn #:app-arg
+   #:app #:app-p #:app-fn #:app-arg #:get-app-num-args
    #:binder #:binder-dom #:binder-body #:lam #:lam-p #:pi-p
    #:let-e #:let-e-p #:let-e-type #:let-e-val #:let-e-body
    #:natlit #:natlit-p #:natlit-val #:strlit #:strlit-p #:strlit-val

@@ -60,23 +60,28 @@ cached under the same parameters carries the very list in force."
 ;;; ------------------------------------------------------------------
 ;;; Types of values
 
-(defun inst-pi-miss (p x h)
-  "The codomain of the Pi value P at X, computed and cached under hash H, or
-not cached when P is typed."
-  (declare (type vpi p) (type (and fixnum unsigned-byte) h))
+(defun inst-pi-uncached (p x)
+  "The codomain of Pi value P at X, checking the one-entry memo first."
+  (declare (type vpi p))
   (if (vpi-typed p)
       (inst-pi p x)
-      (progn (stat :inst-miss) (inst-cache-put **inst-cache** h p x (inst-pi p x)))))
+      (let* ((h (hash2 (vid p) (vid x)))
+             (result (or (inst-cache-get **inst-cache** h p x)
+                         (progn
+                           (stat :inst-miss)
+                           (inst-cache-put **inst-cache** h p x (inst-pi p x))))))
+        (setf (vpi-inst-arg p) x
+              (vpi-inst-result p) result)
+        result)))
 
 (declaim (inline inst-pi-memo))
 (defun inst-pi-memo (p x)
-  "The codomain of the Pi value P at X.  The cache probe is inline; a typed
-P is never cached (a typed codomain is inferred, see INST)."
+  "The codomain of the Pi value P at X."
   (declare (type vpi p))
-  (let ((h (hash2 (vid p) (vid x))))
-    (stat :inst)
-    (or (and (not (vpi-typed p)) (inst-cache-get **inst-cache** h p x))
-        (inst-pi-miss p x h))))
+  (stat :inst)
+  (if (eq (vpi-inst-arg p) x)
+      (vpi-inst-result p)
+      (inst-pi-uncached p x)))
 
 (defun vtype (v)
   (or (val-ty v)
@@ -160,68 +165,78 @@ every part that mentions none of them."
          (let ((b (car binds))) (%subst-locals (car b) (cdr b) nil ty)))
         (t (%subst-locals nil nil binds ty))))
 
+(declaim (inline %subst-local-val))
+(defun %subst-local-val (memo x v binds y)
+  (declare (type val y))
+  (if (not (vopen y))
+      y
+      (let ((hy (vid y)))
+        (or (zeta-memo-get memo hy y)
+            (zeta-memo-put memo hy y (%subst-local-open memo x v binds y))))))
+
+(defun %subst-local-open (memo x v binds y)
+  (declare (type val y))
+  (tick)
+  (let ((k (vkind y)))
+    (cond
+      ((>= k +const+)
+       (let* ((h (head-of y)) (args (args-of y))
+              (vs (map 'simple-vector
+                       (lambda (a) (%subst-local-val memo x v binds a)) args))
+              (nh (if binds
+                      (let ((b (and (= (vkind h) +local+)
+                                    (assoc h binds :test #'eq))))
+                        (cond (b (cdr b))
+                              ((= (vkind h) +proj+)
+                               (let ((s1 (%subst-local-val memo x v binds (vproj-struct h))))
+                                 (if (eq s1 (vproj-struct h)) h
+                                     (do-proj (vproj-sname h) (vproj-idx h) s1))))
+                              (t h)))
+                      (cond ((eq h x) v)
+                            ((= (vkind h) +proj+)
+                             (let ((s1 (%subst-local-val memo x v binds (vproj-struct h))))
+                               (if (eq s1 (vproj-struct h)) h
+                                   (do-proj (vproj-sname h) (vproj-idx h) s1))))
+                            (t h)))))
+         (cond ((and (eq nh h) (every #'eq vs args)) y)
+               ((neutral-p nh) (mk-app nh vs 0 (length vs)))
+               (t (apply-vec nh vs)))))
+      ((= k +pi+)
+       (let ((d1 (%subst-local-val memo x v binds (vpi-dom y)))
+             (env (%subst-local-env memo x v binds (vpi-env y))))
+         (if (and (eq d1 (vpi-dom y)) (eq env (vpi-env y)))
+             y
+             (mk-pi d1 env (vpi-sub y) (vpi-body y) (vpi-typed y)))))
+      ((= k +lam+)
+       (let* ((l (vlam-dom y))
+              (le (%subst-local-env memo x v binds (lazy-env l)))
+              (env (%subst-local-env memo x v binds (vlam-env y))))
+         (if (and (eq le (lazy-env l)) (eq env (vlam-env y)))
+             y
+             (mk-lam (mk-lazy le (lazy-sub l) (lazy-expr l)) env (vlam-sub y)
+                     (vlam-body y) (vlam-typed y)))))
+      (t y))))
+
+(defun %subst-local-env (memo x v binds env)
+  (declare (type env env))
+  (if (not (env-open env))
+      env
+      (if (enode-p env)
+          (let ((tail (%subst-local-env memo x v binds (enode-tail env)))
+                (head (%subst-local-val memo x v binds (enode-head env))))
+            (if (and (eq tail (enode-tail env)) (eq head (enode-head env)))
+                env
+                (env-push tail head)))
+          (let* ((vals (eframe-vals env))
+                 (vs (map 'simple-vector
+                          (lambda (a) (%subst-local-val memo x v binds a)) vals)))
+            (if (every #'eq vs vals)
+                env
+                (mk-frame vs (length vs) (some #'vopen vs)))))))
+
 (defun %subst-locals (x v binds ty)
   "The shared substitution walk.  NIL BINDS selects the single X/V hot path."
-  (let ((memo (make-zeta-memo 64)))
-    (labels ((val (y)
-               (if (not (vopen y))
-                   y
-                   (let ((hy (vid y)))
-                     (or (zeta-memo-get memo hy y)
-                         (zeta-memo-put memo hy y (val-open y))))))
-             (val-open (y)
-               (tick)
-               (let ((k (vkind y)))
-                 (cond
-                   ((>= k +const+)
-                    (let* ((h (head-of y)) (args (args-of y))
-                           (vs (map 'simple-vector #'val args))
-                           (nh (if binds
-                                   (let ((b (and (= (vkind h) +local+)
-                                                 (assoc h binds :test #'eq))))
-                                     (cond (b (cdr b))
-                                           ((= (vkind h) +proj+)
-                                            (let ((s1 (val (vproj-struct h))))
-                                              (if (eq s1 (vproj-struct h)) h
-                                                  (do-proj (vproj-sname h) (vproj-idx h) s1))))
-                                           (t h)))
-                                   (cond ((eq h x) v)
-                                         ((= (vkind h) +proj+)
-                                          (let ((s1 (val (vproj-struct h))))
-                                            (if (eq s1 (vproj-struct h)) h
-                                                (do-proj (vproj-sname h) (vproj-idx h) s1))))
-                                         (t h)))))
-                      (cond ((and (eq nh h) (every #'eq vs args)) y)
-                            ((neutral-p nh)
-                             (if (= (vkind nh) +app+)
-                                 (mk-app (vapp-head nh) (vapp-args nh) vs 0 (length vs))
-                                 (mk-app nh #() vs 0 (length vs))))
-                            (t (apply-vec nh vs)))))
-                   ((= k +pi+)
-                    (let ((d1 (val (vpi-dom y))) (env (env* (vpi-env y))))
-                      (if (and (eq d1 (vpi-dom y)) (eq env (vpi-env y)))
-                          y
-                          (mk-pi d1 env (vpi-sub y) (vpi-body y) (vpi-typed y)))))
-                   ((= k +lam+)
-                    (let* ((l (vlam-dom y)) (le (env* (lazy-env l))) (env (env* (vlam-env y))))
-                      (if (and (eq le (lazy-env l)) (eq env (vlam-env y)))
-                          y
-                          (mk-lam (mk-lazy le (lazy-sub l) (lazy-expr l)) env (vlam-sub y)
-                                  (vlam-body y) (vlam-typed y)))))
-                   (t y))))
-             (env* (env)
-               (if (not (env-open env))
-                   env
-                   (if (enode-p env)
-                       (let ((tail (env* (enode-tail env))) (head (val (enode-head env))))
-                         (if (and (eq tail (enode-tail env)) (eq head (enode-head env)))
-                             env
-                             (env-push tail head)))
-                       (let* ((vals (eframe-vals env)) (vs (map 'simple-vector #'val vals)))
-                         (if (every #'eq vs vals)
-                             env
-                             (mk-frame vs (length vs) (some #'vopen vs))))))))
-      (val ty))))
+  (%subst-local-val (make-zeta-memo 64) x v binds ty))
 
 ;;; ------------------------------------------------------------------
 ;;; Inference
@@ -247,7 +262,7 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
         (if (= (vkind v) +local+) (vlocal-type v) (vtype v)))))
   (let ((closed (= 0 (expr-bvr e))))
     (if closed
-        (let* ((h (hash2 (sub-id sub) (expr-hash e)))
+        (let* ((h (closed-expr-hash sub e))
                (ty (infer-memo-probe mode
                      (infer-closed-get **infer-closed** h e sub :check)
                      (infer-closed-get **infer-closed** h e sub :only))))
@@ -255,7 +270,7 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
           (if (app-p e)
               (infer-app **empty-env** sub e mode t h)
               (infer-slow env sub e mode t h)))
-        (let* ((h (hash3 (sub-id sub) (env-id env) (expr-hash e)))
+        (let* ((h (open-expr-hash env sub e))
                (ty (infer-memo-probe mode
                      (infer-open-get **infer-open** h e sub env :check)
                      (infer-open-get **infer-open** h e sub env :only))))
@@ -302,7 +317,7 @@ PB is E's projection bucket and H its raw open inference memo hash."
 
 (defun infer-app-store (env sub e mode closed h pb mark ty)
   "Memoize application type TY and its projection, returning TY."
-  (declare (type env env) (type sub sub) (type app e) (fixnum pb)
+  (declare (type env env) (type sub sub) (type app e) (fixnum pb mark)
            (type (and fixnum unsigned-byte) h))
   (let ((entry (cons ty (if (or (not (eq mode :check)) (= **scoped** mark)) nil **uparams**))))
     (if closed
@@ -313,69 +328,83 @@ PB is E's projection bucket and H its raw open inference memo hash."
           (raw-set vec (+ pb 3) entry) (raw-set vec (+ pb 4) mode)))
     ty))
 
-(defun infer-app-spine (env sub e mode cp op)
-  "Infer E's head and arguments left to right through the argument arena."
-  (declare (type env env) (type sub sub) (type app e)
-           (type (unsigned-byte 64) cp op))
-  (labels ((infer-argument (ft a)
-             (let ((p (if (= (vkind ft) +pi+) ft (whnf ft))))
-               (unless (= (vkind p) +pi+) (kfail "function expected"))
-               (if (bvar-p a)
-                   ;; A variable: its value and type from one environment lookup.
-                   (let ((v (env-get env (bvar-idx a))))
-                     (when (eq mode :check)
-                       (let ((at (if (= (vkind v) +local+) (vlocal-type v) (vtype v))))
-                         (unless (def-eq at (vpi-dom p)) (kfail "application type mismatch"))))
-                     (inst-pi-memo p (if (uses-arg (vpi-body p)) v **dummy**)))
-                   (if (eq mode :check)
-                       ;; INFER and EV of A inline, sharing their memo key's hash.
-                       (flet ((check (at)
-                                (unless (def-eq at (vpi-dom p)) (kfail "application type mismatch"))))
-                         (declare (inline check))
-                         (if (= 0 (expr-bvr a))
-                             (let ((h (hfin (hfold cp (expr-hash a)))))
-                               (stat :infer)
-                               (check (or (infer-memo-probe :check
-                                            (infer-closed-get **infer-closed** h a sub :check)
-                                            (infer-closed-get **infer-closed** h a sub :only))
-                                          (if (app-p a)
-                                              (infer-app **empty-env** sub a :check t h)
-                                              (infer-slow env sub a :check t h))))
-                               (inst-pi-memo
-                                p (if (uses-arg (vpi-body p))
-                                      (ev-closed-memo sub a h)
-                                      **dummy**)))
-                             (let ((h (hfin (hfold op (expr-hash a)))))
-                               (stat :infer)
-                               (check (or (infer-memo-probe :check
-                                            (infer-open-get **infer-open** h a sub env :check)
-                                            (infer-open-get **infer-open** h a sub env :only))
-                                          (if (app-p a)
-                                              (infer-app env sub a :check nil h)
-                                              (infer-slow env sub a :check nil h))))
-                               (inst-pi-memo
-                                p (if (uses-arg (vpi-body p))
-                                      (ev-open-memo env sub a h)
-                                      **dummy**)))))
-                       (inst-pi-memo p (if (uses-arg (vpi-body p))
-                                           (ev-memo env sub a cp op)
-                                           **dummy**)))))))
-    (multiple-value-bind (f n) (app-spine e)
-      (with-args (args base end n)
-        (let ((y e))
-          (loop for i of-type fixnum from (1- end) downto base
-                do (raw-set args i (app-arg (truly-the app y)))
-                   (setf y (app-fn (truly-the app y)))))
-        (let* ((start base)
-               (ft (if (and (lam-p f) (eq mode :check))
-                       (prog1 (infer-redex env sub (binder-dom f) (binder-body f)
-                                           (svref args base))
-                         (setf start (1+ start)))
-                       (locally (declare (inline infer)) (infer env sub f mode)))))
-          (declare (fixnum start))
-          (loop for i of-type fixnum from start below end
-                do (setf ft (infer-argument ft (svref args i))))
-          ft)))))
+(declaim (inline check-app-domain))
+(defun check-app-domain (at dom)
+  (unless (def-eq at dom) (kfail "application type mismatch")))
+
+(declaim (inline infer-app-argument))
+(defun infer-app-argument (env sub ft a mode cp op)
+  "Infer application argument A against FT and instantiate its codomain."
+  (declare (type env env) (type sub sub) (type val ft) (type expr a)
+           (type (and fixnum unsigned-byte) cp op))
+  (let ((p (if (= (vkind ft) +pi+) ft (whnf ft))))
+    (declare (type vpi p))
+    (unless (= (vkind p) +pi+) (kfail "function expected"))
+    (let ((dom (vpi-dom p)) (used (uses-arg (vpi-body p))))
+      (if (bvar-p a)
+          ;; Avoid even the environment lookup for an ignored :ONLY argument.
+          (if (and (not used) (not (eq mode :check)))
+              (inst-pi-memo p **dummy**)
+              (let ((v (env-get env (bvar-idx a))))
+                (when (eq mode :check)
+                  (check-app-domain
+                   (if (= (vkind v) +local+) (vlocal-type v) (vtype v)) dom))
+                (inst-pi-memo p (if used v **dummy**))))
+          (if (eq mode :check)
+              ;; INFER and EV of A share their memo key's hash.
+              (if (= 0 (expr-bvr a))
+                  (let ((h (memo-expr-hash cp a)))
+                    (stat :infer)
+                    (let ((entry (infer-closed-get **infer-closed** h a sub :check)))
+                      (check-app-domain
+                       (or (and entry (admit entry))
+                           (if (app-p a)
+                               (infer-app **empty-env** sub a :check t h)
+                               (infer-slow env sub a :check t h)))
+                       dom))
+                    (inst-pi-memo p (if used (ev-closed-memo sub a h) **dummy**)))
+                  (let ((h (memo-expr-hash op a)))
+                    (stat :infer)
+                    (let ((entry (infer-open-get **infer-open** h a sub env :check)))
+                      (check-app-domain
+                       (or (and entry (admit entry))
+                           (if (app-p a)
+                               (infer-app env sub a :check nil h)
+                               (infer-slow env sub a :check nil h)))
+                       dom))
+                    (inst-pi-memo p (if used (ev-open-memo env sub a h) **dummy**))))
+              (inst-pi-memo p (if used (ev-memo env sub a cp op) **dummy**)))))))
+
+(defun infer-app-long-spine (env sub e mode)
+  "Infer a multi-argument spine through the argument arena."
+  (declare (type env env) (type sub sub) (type app e))
+  (with-args (args base end (get-app-num-args e))
+    (let ((f e) (start base))
+      (declare (fixnum start))
+      (loop for i of-type fixnum downfrom (1- end) to base
+        do (raw-set args i (app-arg (truly-the app f)))
+           (setf f (app-fn (truly-the app f))))
+      (let ((ft (if (and (lam-p f) (eq mode :check))
+                    (prog1 (infer-redex env sub (binder-dom f) (binder-body f) (svref args base))
+                      (incf start))
+                    (locally (declare (inline infer)) (infer env sub f mode)))))
+        (with-hk (k)
+          (let* ((cp (sub-prefix sub k)) (op (env-prefix cp env k)))
+            (loop for i of-type fixnum from start below end
+              do (setf ft (infer-app-argument env sub ft (svref args i) mode cp op)))))
+        ft))))
+
+(defun infer-app-spine (env sub e mode)
+  "Infer E left to right, avoiding the arena for an immediate unary application."
+  (declare (type env env) (type sub sub) (type app e))
+  (let ((f (app-fn e)) (a (app-arg e)))
+    (cond ((app-p f) (infer-app-long-spine env sub e mode))
+          ((and (lam-p f) (eq mode :check))
+           (infer-redex env sub (binder-dom f) (binder-body f) a))
+          (t (let ((ft (locally (declare (inline infer)) (infer env sub f mode))))
+               (with-hk (k)
+                 (let* ((cp (sub-prefix sub k)) (op (env-prefix cp env k)))
+                   (infer-app-argument env sub ft a mode cp op))))))))
 
 (defun infer-app (env sub e mode closed h)
   "Infer application E on a memo miss (see INFER-SLOW; ENV is empty when
@@ -384,23 +413,21 @@ CLOSED).  Every spine is iterative and uses the shared argument arena."
            (type (and fixnum unsigned-byte) h))
   (tick)
   (stat :infer-miss)
-  (let* ((pb (if closed 0 (* 5 (logand (hash2 (expr-hash e) (sub-id sub))
-                                      (1- (ash 1 +infer-proj-bits+))))))
-         (cp (sub-prefix sub))
-         (op (env-prefix cp env))
-         (mark **scoped**))
-    (declare (fixnum pb))
+  (let ((pb (if closed 0 (* 5 (logand (hash2 (expr-hash e) (sub-id sub))
+                                     (1- (ash 1 +infer-proj-bits+))))))
+        (mark **scoped**))
+    (declare (fixnum pb mark))
     (or (and (not closed) (infer-app-projection env sub e mode h pb))
         (infer-app-store env sub e mode closed h pb mark
-                         (infer-app-spine env sub e mode cp op)))))
+                         (infer-app-spine env sub e mode)))))
 
 (defun nat-typed-p (ty)
   (and (const-p ty) (eq (const-name ty) *n-nat*)))
 
 (defun store-inferred (e sub env mode closed entry)
   (if closed
-      (infer-closed-put **infer-closed** (hash2 (sub-id sub) (expr-hash e)) e sub mode entry)
-      (infer-open-put **infer-open** (hash3 (sub-id sub) (env-id env) (expr-hash e))
+      (infer-closed-put **infer-closed** (closed-expr-hash sub e) e sub mode entry)
+      (infer-open-put **infer-open** (open-expr-hash env sub e)
                       e sub env mode entry)))
 
 (defun infer-slow (env sub e mode closed h)
@@ -414,7 +441,7 @@ table hash: of SUB and E when CLOSED, else of SUB, ENV and E."
                     ((or (lam-p e) (pi-p e) (let-e-p e)) (trim env e))
                     (t env)))
          ;; The table hash under the trimmed environment.
-         (ht (if (or closed (eq env raw)) h (hash3 (sub-id sub) (env-id env) (expr-hash e))))
+         (ht (if (or closed (eq env raw)) h (open-expr-hash env sub e)))
          (mark **scoped**))
     (declare (type (and fixnum unsigned-byte) ht))
     (when (and (not closed) (not (eq env raw)))

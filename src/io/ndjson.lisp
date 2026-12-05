@@ -13,7 +13,7 @@
                 #:make-cinfo #:make-ind-block #:make-rec-rule
                 #:mk-bvar #:mk-const #:mk-imax-core #:mk-max-core #:mk-name
                 #:mk-natlit #:mk-param #:mk-sort #:mk-strlit #:mk-succ
-                #:name #:name-decl #:name-table-reserve #:name-to-string #:nil-vector
+                #:name #:name-decl #:name-table-reserve #:name-to-string
                 #:proj-hash
                 #:raw-app #:raw-lam #:raw-node #:raw-pi #:reject-declaration
                 #:truly-the #:with-support)
@@ -282,40 +282,44 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 ;;; ------------------------------------------------------------------
 ;;; Import
 
-;;; ID tables: a simple vector and a fill count (export IDs are dense).
-;;; The expression table is the exception: only its first 2*COUNT entries
-;;; are defined, the rest is never read, so it starts as MAKE-ARRAY leaves
-;;; it and EXPR-SET fills the ids it skips with NIL.
-(defstruct (itab (:constructor make-itab (&optional (size 1024) &aux (vec (nil-vector size))))
-                 (:constructor make-open-itab (size &aux (vec (make-array (the (unsigned-byte 41) size))))))
+;;; Only the first COUNT ids have been initialized.  TABLE-STORE fills gaps
+;;; before exposing them, so unused capacity need not be initialized to NIL.
+(defstruct (itab (:constructor make-itab (&optional (size 1024) &aux (vec (make-array size)))))
   (vec nil :type simple-vector)
-  (count 0 :type fixnum))
+  (count 0 :type (and fixnum unsigned-byte)))
 
 (defstruct (importer (:copier nil) (:constructor make-importer (&optional (expr-size 1024))))
   (names (make-itab))
   (levels (make-itab))
-  (exprs (make-open-itab (* 2 (the (unsigned-byte 40) expr-size)))) ; node and info word per id, see EXPR-SET
+  (exprs (make-itab expr-size))
   (decls '() :type list))                ; top-level declarations, last first
 
-(declaim (inline itab-ensure table-set imp-name imp-level imp-expr))
-(defun itab-ensure (tab k)
-  "Make room for index K."
-  (declare (fixnum k) (optimize (speed 3) (safety 0)))
-  (let ((vec (itab-vec tab)))
-    (when (>= k (length vec))
-      (let ((new (nil-vector (max (* 2 (length vec)) (1+ k)))))
-        (replace new vec)
-        (setf (itab-vec tab) new)))))
+(declaim (inline table-set imp-name imp-level imp-expr)
+         (ftype (function (itab fixnum) (values simple-vector &optional)) grow-itab))
+(defun grow-itab (tab k)
+  "Grow TAB to hold index K, copying only its defined prefix."
+  (declare (fixnum k))
+  (let* ((vec (itab-vec tab))
+         (new (make-array (max (* 2 (length vec)) (1+ k)))))
+    (replace new vec :end2 (itab-count tab))
+    (setf (itab-vec tab) new)))
+
+(declaim (inline table-store))
+(defun table-store (tab id val what)
+  (declare (type (and fixnum unsigned-byte) id))
+  (let* ((vec (itab-vec tab))
+         (vec (if (< id (length vec)) vec (grow-itab tab id)))
+         (count (itab-count tab)))
+    (if (< id count)
+        (when (svref vec id) (kfail "duplicate ~A id ~D" what id))
+        (progn
+          (when (> id count) (fill vec nil :start count :end id))
+          (setf (itab-count tab) (1+ id))))
+    (setf (svref vec id) val)))
 
 (defun table-set (tab id val what)
-  (declare (optimize (speed 3) (safety 0)))
   (unless (typep id '(and fixnum unsigned-byte)) (kfail "bad ~A id ~S" what id))
-  (itab-ensure tab id)
-  (let ((vec (itab-vec tab)))
-    (when (svref vec id) (kfail "duplicate ~A id ~D" what id))
-    (setf (svref vec id) val)
-    (when (>= id (itab-count tab)) (setf (itab-count tab) (1+ id)))
-    val))
+  (table-store tab id val what))
 
 (declaim (inline table-get))
 (defun table-get (tab id what)
@@ -351,40 +355,21 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 (defun imp-name (imp id) (table-get (importer-names imp) id "name"))
 (defun imp-level (imp id) (table-get (importer-levels imp) id "level"))
 
-;;; The expression table keeps each node's info word next to it.
-(declaim (inline expr-set imp-expr imp-expr-info))
+(declaim (inline expr-set)
+         (ftype (function (importer t) (values expr &optional)) imp-expr))
 (defun expr-set (imp id e)
-  (declare (type expr e) (optimize (speed 3) (safety 0)))
-  (let ((tab (importer-exprs imp)))
-    (unless (typep id '(unsigned-byte 40)) (kfail "bad expr id ~S" id))
-    (itab-ensure tab (1+ (* 2 id)))
-    (let ((vec (itab-vec tab)) (count (itab-count tab)))
-      (declare (fixnum count))
-      (if (< id count)
-          (when (svref vec (* 2 id)) (kfail "duplicate expr id ~D" id))
-          ;; Ids from COUNT on are undefined: NIL for those skipped.
-          (progn (fill vec nil :start (* 2 count) :end (* 2 id))
-                 (setf (itab-count tab) (1+ id))))
-      (setf (svref vec (* 2 id)) e
-            (svref vec (1+ (* 2 id))) (expr-info e))
-      e)))
+  (declare (type expr e))
+  (unless (typep id '(unsigned-byte 40)) (kfail "bad expr id ~S" id))
+  (table-store (importer-exprs imp) id e "expr"))
 
 (defun imp-expr (imp id)
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((tab (importer-exprs imp)))
-    (or (and (typep id 'fixnum) (< -1 id (itab-count tab)) (svref (itab-vec tab) (* 2 id)))
-        (kfail "undefined expr id ~D" id))))
-
-(defun imp-expr-info (imp id)
-  "The info word of expression ID, which IMP-EXPR has found defined."
-  (declare (fixnum id) (optimize (speed 3) (safety 0)))
-  (the (unsigned-byte 62) (svref (itab-vec (importer-exprs imp)) (1+ (* 2 id)))))
+  (the expr (table-get (importer-exprs imp) id "expr")))
 
 (defmacro with-exprs (imp bindings &body body)
   "Bind each (NODE INFO ID) of BINDINGS to expression ID and its info word."
   `(let* ,(loop for (node info id) in bindings
                 for k = (gensym)
-                append `((,k ,id) (,node (imp-expr ,imp ,k)) (,info (imp-expr-info ,imp ,k))))
+                append `((,k ,id) (,node (imp-expr ,imp ,k)) (,info (expr-info ,node))))
      ,@body))
 
 (defun binder-info-of (s)
@@ -706,9 +691,8 @@ unchanged, for any other kind of line."
 ;;; only: elsewhere every line takes the slower paths.
 
 (defstruct (fast-state (:constructor make-fast-state ()) (:copier nil))
-  ;; The address of the line FAST-LINES is reading, or 0 outside it, so
-  ;; that an error can be put on its line.
-  (line 0 :type sb-ext:word))
+  ;; Byte offset of the current line, or -1 outside FAST-LINES.
+  (line -1 :type fixnum))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun literal-word (str start width)
@@ -738,10 +722,16 @@ every step stays in word arithmetic."
                      (bol (setf bol nil) (unless (member c '(32 9 13)) (incf n))))))
     n))
 
+(declaim (inline finish-fast-run))
+(defun finish-fast-run (st at n)
+  (declare (type fast-state st) (fixnum at n))
+  (setf (fast-state-line st) -1)
+  (values at n))
+
 (defun fast-lines (imp st buf pos lim)
   "Import the canonical lines from POS on; return the position of the first
 line that is not (or LIM), and the number of lines read.  While a line is
-read, the slot LINE of ST holds its address."
+read, the slot LINE of ST holds its byte offset."
   (declare (type octets buf) (fixnum pos lim) (type fast-state st)
            (ignorable imp)
            (optimize (speed 3) (safety 0) (debug 0)))
@@ -753,7 +743,7 @@ read, the slot LINE of ST holds its address."
          (n 0))
     (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n))
     (macrolet ((fail () `(return-from fast-lines
-                           (finish (sb-sys:int-sap (fast-state-line st)))))
+                           (finish-fast-run st (fast-state-line st) n)))
                ;; The literal STR at Q, which then moves past it.  Words are
                ;; compared whole: literals of 8 bytes or more as overlapping
                ;; words, shorter ones masked, both reading at most 7 bytes
@@ -838,29 +828,24 @@ read, the slot LINE of ST holds its address."
                (store (id children form)
                  `(let* ((tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
                     (declare (fixnum count))
-                    (if (and (= ,id count) (< (1+ (* 2 ,id)) (length vec))
+                    (if (and (= ,id count) (< ,id (length vec))
                              ,@(loop for (nil nil c) in children collect `(< ,c count)))
-                        (let ,(loop for (node nil c) in children collect `(,node (svref vec (* 2 ,c))))
+                        (let ,(loop for (node nil c) in children collect `(,node (svref vec ,c)))
                           (unless (and ,@(mapcar #'first children))
                             (kfail "undefined expr id ~D"
                                    (cond ,@(loop for (node nil c) in children collect `((null ,node) ,c)))))
-                          (let ,(loop for (nil info c) in children
-                                      collect `(,info (the (unsigned-byte 62) (svref vec (1+ (* 2 ,c))))))
-                            (let ((e (let ,(loop for (node) in children collect `(,node (the expr ,node)))
-                                       ,form)))
-                              (setf (svref vec (* 2 ,id)) e
-                                    (svref vec (1+ (* 2 ,id))) (expr-info e)
-                                    (itab-count tab) (1+ ,id)))))
+                          (let* ,(loop for (node info) in children
+                                      append `((,node (the expr ,node)) (,info (expr-info ,node))))
+                            (setf (svref vec ,id) ,form (itab-count tab) (1+ ,id))))
                         (with-exprs imp ,children (expr-set imp ,id ,form)))))
                (set-name (id form) `(table-set (importer-names imp) ,id ,form "name"))
-               (set-level (id form) `(table-set (importer-levels imp) ,id ,form "level"))
-               ;; Parse and import one canonical line, advancing Q.  Blank
-               ;; lines compensate for the count in the chunk loop.  Failure
-               ;; leaves the run without changing its partially read record.
-               (canonical-line ()
-                 `(let ((w (sb-sys:sap-ref-64 q 0)))
-                    (declare (type (unsigned-byte 64) w))
-                    (cond
+               (set-level (id form) `(table-set (importer-levels imp) ,id ,form "level")))
+      ;; Failure hands the entire unconsumed line back to the general parser.
+      (loop while (sb-sys:sap< q end)
+            do (setf (fast-state-line st) (truly-the fixnum (sb-sys:sap- q ptr)))
+               (let ((w (sb-sys:sap-ref-64 q 0)))
+                 (declare (type (unsigned-byte 64) w))
+                 (cond
                     ((= w #.(literal-word "{\"app\":{" 0 8))
                      ;; {"app":{"arg":A,"fn":F},"ie":I}: most lines.
                      (lit "{\"app\":{\"arg\":" 8)
@@ -983,18 +968,9 @@ read, the slot LINE of ST holds its address."
                                 (let ((b (num))) (eol "]}")
                                   (set-level id (mk-imax-core (imp-level imp a) (imp-level imp b))))))
                          (t (fail)))))
-                    (t (fail)))
-                    t)))
-      (flet ((finish (&optional (at q))
-               ;; AT: the line to return to, which a failed line has left in ST.
-               (setf (fast-state-line st) 0)
-               (values (truly-the fixnum (sb-sys:sap- at ptr)) n)))
-        (declare (inline finish))
-        (loop
-          (unless (sb-sys:sap< q end) (return (finish)))
-          (setf (fast-state-line st) (sb-sys:sap-int q))
-          (canonical-line)
-          (incf n))))))
+                    (t (fail))))
+               (incf n))
+      (finish-fast-run st (truly-the fixnum (sb-sys:sap- q ptr)) n))))
 
 
 ;;; The file is read in chunks.  Each chunk is cut after its last newline and
@@ -1031,14 +1007,13 @@ lines before this chunk; return the count after it."
                          (or (scan-line imp p sc)
                              (import-line imp (jp-object p)))))))
         (kernel-error (e)
-          ;; An error in FAST-LINES leaves its line's address in ST; the
-          ;; lines it read before are counted from where it started.
+          ;; FAST-LINES leaves the failing offset in ST; count the lines
+          ;; that it finished before that point.
           (let ((at (fast-state-line st)))
-            (unless (= at 0)
-              (setf (fast-state-line st) 0)
+            (unless (minusp at)
+              (setf (fast-state-line st) -1)
               (incf (the fixnum (car lines))
-                    (count-lines-between buf (jparser-pos p)
-                                         (- at (sb-sys:sap-int (sb-sys:vector-sap buf)))))))
+                    (count-lines-between buf (jparser-pos p) at))))
           (error (type-of e) :message (format nil "line ~D: ~A" (car lines) (kernel-error-message e))))))
     (car lines)))
 

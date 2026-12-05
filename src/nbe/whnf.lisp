@@ -17,10 +17,9 @@
   "V after beta (done by evaluation), iota, projection and let-variable steps."
   (if (< (vkind v) +const+)
       v
-      (let ((h (head-of v)))
-        (if (stuck-local-p h)
-            v
-            (or (vneu-wc (truly-the vneu v)) (whnf-core-miss v h))))))
+      (or (vneu-wc (truly-the vneu v))
+          (let ((h (head-of v)))
+            (if (stuck-local-p h) v (whnf-core-miss v h))))))
 
 (defun whnf-core-miss (v h)
   (declare (type vneu v h))
@@ -37,10 +36,12 @@
     (setf (vneu-wc v) r)))
 
 (defun whnf (v)
-  (if (or (< (vkind v) +const+) (stuck-local-p (head-of v)))
+  (if (< (vkind v) +const+)
       v
       (or (vneu-wh (truly-the vneu v))
-          (let ((path '()) (x v) (r nil))
+          (if (stuck-local-p (head-of v))
+              v
+              (let ((path '()) (x v) (r nil))
             (stat :whnf-miss)
             (loop
               (tick)
@@ -55,7 +56,7 @@
                 (let ((u (unfold-whnf x1)))
                   (if u (setf x u) (progn (setf r x1) (return))))))
             (dolist (p path) (when (neutral-p p) (setf (vneu-wh (truly-the vneu p)) r)))
-            r))))
+            r)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Delta

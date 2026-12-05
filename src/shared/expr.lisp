@@ -18,7 +18,7 @@
 
 ;;; Every node keeps its hash (32 bits), its loose bound variable range (24
 ;;; bits; Lean itself limits it to 20), its flags (4 bits) and, for binders,
-;;; the binder info (2 bits) in one fixnum, so an application takes 48 bytes.
+;;; the binder info (2 bits) in one fixnum, so an application takes 56 bytes.
 
 (defconstant +bvr-limit+ (ash 1 24))
 
@@ -48,9 +48,16 @@
 (defstruct (const (:include expr) (:constructor %mk-const (info name levels)) (:copier nil))
   (name nil :type name)
   (levels nil :type list))
-(defstruct (app (:include expr) (:constructor %mk-app (info fn arg)) (:copier nil))
+(defstruct (app (:include expr) (:constructor %mk-app (info fn arg arity)) (:copier nil))
   (fn nil :type expr)
-  (arg nil :type expr))
+  (arg nil :type expr)
+  (arity 1 :type fixnum :read-only t))
+
+(declaim (ftype (function (t) (values fixnum &optional)) get-app-num-args)
+         (inline get-app-num-args))
+(defun get-app-num-args (e)
+  (if (app-p e) (app-arity e) 0))
+
 (defstruct (binder (:include expr) (:constructor nil) (:copier nil))
   (dom nil :type expr)
   (body nil :type expr)
@@ -281,7 +288,7 @@ stay live across its allocation."
 (defun raw-app (f fi a ai)
   (declare (type expr f a) (type (unsigned-byte 62) fi ai) (inline %mk-app))
   (let ((bvr (max (info-bvr fi) (info-bvr ai))))
-    (with-support ((raw-node (lambda (info) (%mk-app info f a))
+    (with-support ((raw-node (lambda (info) (%mk-app info f a (1+ (get-app-num-args f))))
                              (app-hash (info-hash fi) (info-hash ai)) bvr
                              (logior (info-flags fi) (info-flags ai)))
                    bvr)
@@ -351,7 +358,8 @@ key caches that outlive a declaration."
   (declare (type expr f a) (type (unsigned-byte 32) hash))
   (hashcons hash app (x)
             (and (eq (app-fn x) f) (eq (app-arg x) a))
-            (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a)
+            (%mk-app (pack-info x (max (expr-bvr f) (expr-bvr a)) fl) f a
+                     (1+ (get-app-num-args f)))
             (logior (expr-flags f) (expr-flags a))))
 
 ;; Most applications built while checking were built moments before (the
@@ -475,12 +483,7 @@ so is the variable."
   (loop while (app-p e) do (setf e (app-fn e)))
   e)
 
-(declaim (ftype (function (t) (values (unsigned-byte 32) &optional)) get-app-num-args)
-         (ftype (function (t) (values t simple-vector &optional)) get-app-args))
-(defun get-app-num-args (e)
-  (let ((n 0)) (declare (fixnum n))
-    (loop while (app-p e) do (setf e (app-fn e)) (incf n))
-    n))
+(declaim (ftype (function (t) (values t simple-vector &optional)) get-app-args))
 
 (defun get-app-args (e)
   "Return (values head args-simple-vector)."
@@ -624,31 +627,69 @@ Memoisation starts once the traversal has visited 128 nodes."
          (declare (inline ,lookup ,store) (ignorable #',lookup #',store))
          ,@body))))
 
+(defmacro rebuild-expr-children (e d)
+  "Rebuild a node's children using the local DESCEND macro."
+  `(etypecase ,e
+     (app (mk-app (descend (app-fn ,e) ,d)
+                  (descend (app-arg ,e) ,d)))
+     (lam (mk-lam (descend (binder-dom ,e) ,d)
+           (descend (binder-body ,e) (1+ ,d))
+           (binder-bname ,e) (binder-bi ,e)))
+     (pi (mk-pi (descend (binder-dom ,e) ,d)
+          (descend (binder-body ,e) (1+ ,d))
+          (binder-bname ,e) (binder-bi ,e)))
+     (let-e (mk-let (descend (let-e-type ,e) ,d)
+             (descend (let-e-val ,e) ,d)
+             (descend (let-e-body ,e) (1+ ,d))
+             (let-e-bname ,e)))
+     (proj (mk-proj (proj-sname ,e) (proj-idx ,e)
+             (descend (proj-struct ,e) ,d)))))
+
+(defun lift-loose-node (e s d lookup store)
+  (declare (fixnum s d) (function lookup store)
+           (optimize (speed 3) (safety 0)))
+  (macrolet ((descend (child depth)
+               `(lift-loose-node ,child s ,depth lookup store)))
+    (if (<= (expr-bvr e) d)
+        e
+        (or (funcall lookup e d)
+            (funcall store e d
+              (etypecase e
+                (bvar (mk-bvar (+ (bvar-idx e) s)))
+                (t (rebuild-expr-children e d))))))))
+
 (defun lift-loose (e s &optional (d 0))
   "Increase loose bvars >= d by s."
   (declare (fixnum s d))
   (if (or (= s 0) (<= (expr-bvr e) d))
       e
       (with-memo (lookup store)
-        (labels ((go1 (e d)
-                   ;; E is always a node and D a binder depth (callers of
-                   ;; INSTANTIATE-REV keep START+N within SUBST).
-                   (declare (fixnum d) (optimize (speed 3) (safety 0)))
-                   (if (<= (expr-bvr e) d)
-                       e
-                       (or (lookup e d)
-                           (store e d
-                                  (etypecase e
-                                    (bvar (mk-bvar (+ (bvar-idx e) s)))
-                                    (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
-                                    (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                                 (binder-bname e) (binder-bi e)))
-                                    (pi (mk-pi (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                               (binder-bname e) (binder-bi e)))
-                                    (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
-                                                   (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
-                                    (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
-          (go1 e d)))))
+        (lift-loose-node e s d #'lookup #'store))))
+
+(defun instantiate-slice-node (e subst n start d lookup store)
+  (declare (simple-vector subst) (fixnum n start d)
+           (function lookup store))
+  (cond ((<= (expr-bvr e) d) e)
+        ((bvar-p e)
+         (let ((j (the fixnum (- (bvar-idx e) d))))
+           (if (< j n)
+               (let ((v (svref subst (the fixnum (+ start (- n 1 j))))))
+                 (if (or (zerop d) (not (has-loose-bvars-p v))) v (lift-loose v d)))
+               (mk-bvar (the fixnum (- (bvar-idx e) n))))))
+        (t (instantiate-slice-children e subst n start d lookup store))))
+
+(defun instantiate-slice-children (e subst n start d lookup store)
+  (declare (simple-vector subst) (fixnum n start d)
+           (function lookup store))
+  ;; Keep children without loose bvars at this depth without a recursive call.
+  (macrolet ((descend (child depth)
+               `(let ((child ,child) (depth ,depth))
+                  (declare (fixnum depth))
+                  (if (<= (expr-bvr child) depth)
+                      child
+                      (instantiate-slice-node child subst n start depth lookup store)))))
+    (or (funcall lookup e d)
+        (funcall store e d (rebuild-expr-children e d)))))
 
 (defun instantiate-slice (e subst n start)
   "Replace loose bvar j (relative) by subst[start+n-1-j] for j<n; lower others by n.
@@ -657,35 +698,7 @@ SUBST[START..START+N) lists the values outermost binder first."
   (if (or (= n 0) (not (has-loose-bvars-p e)))
       e
       (with-memo (lookup store)
-        (labels ((go1 (e d)
-                   (declare (fixnum d))
-                   (cond ((<= (expr-bvr e) d) e)
-                         ((bvar-p e)
-                          (let ((j (the fixnum (- (bvar-idx e) d))))
-                            (if (< j n)
-                                (let ((v (svref subst (the fixnum (+ start (- n 1 j))))))
-                                  (if (or (zerop d) (not (has-loose-bvars-p v))) v (lift-loose v d)))
-                                (mk-bvar (the fixnum (- (bvar-idx e) n))))))
-                         (t (walk e d))))
-                 (walk (e d)
-                   (declare (fixnum d))
-                   ;; A child without loose bvars at this depth is kept; test
-                   ;; that here rather than in a call.
-                   (macrolet ((sub (x dd) `(let ((y ,x) (dd ,dd))
-                                             (declare (fixnum dd))
-                                             (if (<= (expr-bvr y) dd) y (go1 y dd)))))
-                     (or (lookup e d)
-                         (store e d
-                                (etypecase e
-                                  (app (mk-app (sub (app-fn e) d) (sub (app-arg e) d)))
-                                  (lam (mk-lam (sub (binder-dom e) d) (sub (binder-body e) (1+ d))
-                                               (binder-bname e) (binder-bi e)))
-                                  (pi (mk-pi (sub (binder-dom e) d) (sub (binder-body e) (1+ d))
-                                             (binder-bname e) (binder-bi e)))
-                                  (let-e (mk-let (sub (let-e-type e) d) (sub (let-e-val e) d)
-                                                 (sub (let-e-body e) (1+ d)) (let-e-bname e)))
-                                  (proj (mk-proj (proj-sname e) (proj-idx e) (sub (proj-struct e) d)))))))))
-          (go1 e 0)))))
+        (instantiate-slice-node e subst n start 0 #'lookup #'store))))
 
 
 ;; Records contain the immutable expression, substitution length, result
@@ -748,32 +761,27 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
 (defun instantiate1 (e v)
   (let ((s (make-array 1))) (setf (svref s 0) v) (instantiate-rev e s 1)))
 
+(defun abstract-fvars-node (e fvars n d lookup store)
+  (declare (simple-vector fvars) (fixnum n d) (function lookup store)
+           (optimize (speed 3) (safety 0)))
+  (macrolet ((descend (child depth)
+               `(abstract-fvars-node ,child fvars n ,depth lookup store)))
+    (if (not (has-fvar-p e))
+        e
+        (or (funcall lookup e d)
+            (funcall store e d
+              (etypecase e
+                (fvar (let ((k (position e fvars :end n :test #'eq)))
+                        (if k (mk-bvar (+ d (- n 1 k))) e)))
+                (t (rebuild-expr-children e d))))))))
+
 (defun abstract-fvars (e fvars &optional (n (length fvars)))
   "Replace fvars[k] by bvar (d + n-1-k)."
   (declare (simple-vector fvars) (fixnum n))
   (if (or (= n 0) (not (has-fvar-p e)))
       e
       (with-memo (lookup store)
-        (labels ((go1 (e d)
-                   ;; E is always a node and D a binder depth (callers of
-                   ;; INSTANTIATE-REV keep START+N within SUBST).
-                   (declare (fixnum d) (optimize (speed 3) (safety 0)))
-                   (if (not (has-fvar-p e))
-                       e
-                       (or (lookup e d)
-                           (store e d
-                                  (etypecase e
-                                    (fvar (let ((k (position e fvars :end n :test #'eq)))
-                                            (if k (mk-bvar (+ d (- n 1 k))) e)))
-                                    (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
-                                    (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                                 (binder-bname e) (binder-bi e)))
-                                    (pi (mk-pi (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                               (binder-bname e) (binder-bi e)))
-                                    (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
-                                                   (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
-                                    (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))))))))
-          (go1 e 0)))))
+        (abstract-fvars-node e fvars n 0 #'lookup #'store))))
 
 (defun mk-binding-fvars (lamp fvars body)
   "Close BODY over FVARS (vector, outermost first) as lambdas or pis."
@@ -808,6 +816,81 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
     (if (and old (equal params (cadr old)) (equal levels (cddr old))) old
         (setf (svref *universe-keys* i) (list* hash params levels)))))
 
+(defun instantiate-level-list (old params levels)
+  (loop for level in old
+        collect (level-instantiate level params levels)))
+
+(defmacro with-lparams-descent (&body body)
+  `(macrolet ((descend (node)
+                `(instantiate-lparams-node ,node params levels cache tag seed lookup store)))
+     ,@body))
+
+(defun instantiate-lparams-app (e params levels cache tag seed lookup store)
+  (with-lparams-descent
+    (let ((fn (descend (app-fn e)))
+          (arg (descend (app-arg e))))
+      (cond ((and (eq fn (app-fn e)) (eq arg (app-arg e))) e)
+            (*intern-perm* (raw-app fn (expr-info fn) arg (expr-info arg)))
+            (t (mk-app fn arg))))))
+
+(defun instantiate-lparams-binder (e params levels cache tag seed lookup store)
+  (with-lparams-descent
+    (let ((dom (descend (binder-dom e)))
+          (body (descend (binder-body e))))
+      (cond ((and (eq dom (binder-dom e)) (eq body (binder-body e))) e)
+            (*intern-perm*
+             (if (lam-p e)
+                 (raw-lam dom (expr-info dom) body (expr-info body) (binder-bname e) (binder-bi e))
+                 (raw-pi dom (expr-info dom) body (expr-info body) (binder-bname e) (binder-bi e))))
+            ((lam-p e) (mk-lam dom body (binder-bname e) (binder-bi e)))
+            (t (mk-pi dom body (binder-bname e) (binder-bi e)))))))
+
+(defun instantiate-lparams-let (e params levels cache tag seed lookup store)
+  (with-lparams-descent
+    (let ((type (descend (let-e-type e)))
+          (value (descend (let-e-val e)))
+          (body (descend (let-e-body e))))
+      (if (and (eq type (let-e-type e)) (eq value (let-e-val e)) (eq body (let-e-body e)))
+          e
+          (mk-let type value body (let-e-bname e))))))
+
+(defun instantiate-lparams-proj (e params levels cache tag seed lookup store)
+  (with-lparams-descent
+    (let ((struct (descend (proj-struct e))))
+      (if (eq struct (proj-struct e))
+          e
+          (mk-proj (proj-sname e) (proj-idx e) struct)))))
+
+(defun instantiate-lparams-compute (e params levels cache tag seed lookup store)
+  (declare (list params levels) (fixnum seed) (function lookup store))
+  (or (funcall lookup e 0)
+      (funcall store e 0
+        (etypecase e
+          (sort (let ((level (level-instantiate (sort-level e) params levels)))
+                  (if (eq level (sort-level e)) e (mk-sort level))))
+          (const (let* ((old (const-levels e)) (new (instantiate-level-list old params levels)))
+                   (if (equal old new) e (mk-const (const-name e) new))))
+          (app (instantiate-lparams-app e params levels cache tag seed lookup store))
+          (binder (instantiate-lparams-binder e params levels cache tag seed lookup store))
+          (let-e (instantiate-lparams-let e params levels cache tag seed lookup store))
+          (proj (instantiate-lparams-proj e params levels cache tag seed lookup store))
+          (fvar e)))))
+
+(defun instantiate-lparams-node (e params levels cache tag seed lookup store)
+  (declare (list params levels) (fixnum seed) (function lookup store)
+           (optimize (speed 3) (safety 0)))
+  (if (not (has-lparam-p e))
+      e
+      (if cache
+          (let ((i (* 4 (logand 8191 (logxor (expr-hash e) seed)))))
+            (if (and (eq (svref cache i) e) (eq (svref cache (+ i 1)) tag))
+                (svref cache (+ i 2))
+                (let ((result (instantiate-lparams-compute e params levels cache tag seed lookup store)))
+                  (setf (svref cache i) e
+                        (svref cache (+ i 1)) tag
+                        (svref cache (+ i 2)) result))))
+          (instantiate-lparams-compute e params levels cache tag seed lookup store))))
+
 (defun instantiate-lparams (e params levels)
   (declare (list params levels))
   (if (or (null params) (not (has-lparam-p e))
@@ -820,76 +903,47 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
              (seed (if tag (car tag) 0)))
         (declare (fixnum seed))
         (with-memo (lookup store)
-          (labels ((lv (l) (level-instantiate l params levels))
-                   (go1 (e)
-                     (declare (optimize (speed 3) (safety 0)))
-                     (if (not (has-lparam-p e))
-                         e
-                         (if cache
-                             (let ((i (* 4 (logand 8191 (logxor (expr-hash e) seed)))))
-                               (if (and (eq (svref cache i) e) (eq (svref cache (+ i 1)) tag))
-                                   (svref cache (+ i 2))
-                                   (let ((r (compute e)))
-                                     (setf (svref cache i) e (svref cache (+ i 1)) tag
-                                           (svref cache (+ i 2)) r))))
-                             (compute e))))
-                   (compute (e)
-                     (or (lookup e 0)
-                         (store e 0 (etypecase e
-                                     (sort (let ((l (lv (sort-level e))))
-                                             (if (eq l (sort-level e)) e (mk-sort l))))
-                                     (const (let* ((old (const-levels e)) (new (mapcar #'lv old)))
-                                              (if (equal old new) e (mk-const (const-name e) new))))
-                                     (app (let ((f (go1 (app-fn e))) (a (go1 (app-arg e))))
-                                            (cond ((and (eq f (app-fn e)) (eq a (app-arg e))) e)
-                                                  (*intern-perm*
-                                                   (raw-app f (expr-info f) a (expr-info a)))
-                                                  (t (mk-app f a)))))
-                                     (binder (let ((d (go1 (binder-dom e))) (b (go1 (binder-body e))))
-                                               (cond ((and (eq d (binder-dom e)) (eq b (binder-body e))) e)
-                                                     (*intern-perm*
-                                                      (if (lam-p e)
-                                                          (raw-lam d (expr-info d) b (expr-info b) (binder-bname e) (binder-bi e))
-                                                          (raw-pi d (expr-info d) b (expr-info b) (binder-bname e) (binder-bi e))))
-                                                     ((lam-p e) (mk-lam d b (binder-bname e) (binder-bi e)))
-                                                     (t (mk-pi d b (binder-bname e) (binder-bi e))))))
-                                     (let-e (let ((ty (go1 (let-e-type e))) (v (go1 (let-e-val e))) (b (go1 (let-e-body e))))
-                                              (if (and (eq ty (let-e-type e)) (eq v (let-e-val e)) (eq b (let-e-body e))) e
-                                                  (mk-let ty v b (let-e-bname e)))))
-                                     (proj (let ((st (go1 (proj-struct e))))
-                                             (if (eq st (proj-struct e)) e (mk-proj (proj-sname e) (proj-idx e) st))))
-                                     (fvar e))))))
-            (go1 e))))))
+          (instantiate-lparams-node e params levels cache tag seed #'lookup #'store)))))
+
+(defmacro do-expr-nodes ((node root &key (prune t)) &body body)
+  "Visit unseen expression nodes depth-first, from left to right.
+PRUNE is evaluated with NODE bound before the node is recorded as seen."
+  (let ((work (gensym "WORK")) (seen (gensym "SEEN")))
+    `(let ((,work (make-array 32 :adjustable t :fill-pointer 0))
+           (,seen (make-hash-table :test 'eq)))
+       (vector-push-extend ,root ,work)
+       (loop until (zerop (fill-pointer ,work))
+             do (let ((,node (vector-pop ,work)))
+                  (when (and ,prune (not (gethash ,node ,seen)))
+                    (setf (gethash ,node ,seen) t)
+                    ,@body
+                    ;; Push rightmost children first to retain recursive order.
+                    (typecase ,node
+                      (app (vector-push-extend (app-arg ,node) ,work)
+                           (vector-push-extend (app-fn ,node) ,work))
+                      (binder (vector-push-extend (binder-body ,node) ,work)
+                              (vector-push-extend (binder-dom ,node) ,work))
+                      (let-e (vector-push-extend (let-e-body ,node) ,work)
+                             (vector-push-extend (let-e-val ,node) ,work)
+                             (vector-push-extend (let-e-type ,node) ,work))
+                      (proj (vector-push-extend (proj-struct ,node) ,work)))))))))
 
 (defun expr-has-const-p (e pred)
   "Does E contain a constant whose name satisfies PRED?"
   (declare (function pred))
-  (let ((seen (make-hash-table :test 'eq)))
-    (labels ((go1 (e)
-               (unless (gethash e seen)
-                 (setf (gethash e seen) t)
-                 (typecase e
-                   (const (when (funcall pred (const-name e)) (return-from expr-has-const-p t)))
-                   (app (go1 (app-fn e)) (go1 (app-arg e)))
-                   (binder (go1 (binder-dom e)) (go1 (binder-body e)))
-                   (let-e (go1 (let-e-type e)) (go1 (let-e-val e)) (go1 (let-e-body e)))
-                   (proj (go1 (proj-struct e)))))))
-      (go1 e) nil)))
+  (do-expr-nodes (node e)
+    (when (and (const-p node) (funcall pred (const-name node)))
+      (return-from expr-has-const-p t)))
+  nil)
 
 (defun expr-has-fvar-in (e fvset)
   "Does E contain any fvar in the list FVSET?"
   (and (has-fvar-p e)
-       (let ((seen (make-hash-table :test 'eq)))
-         (labels ((go1 (e)
-                    (when (and (has-fvar-p e) (not (gethash e seen)))
-                      (setf (gethash e seen) t)
-                      (typecase e
-                        (fvar (when (member e fvset :test #'eq) (return-from expr-has-fvar-in t)))
-                        (app (go1 (app-fn e)) (go1 (app-arg e)))
-                        (binder (go1 (binder-dom e)) (go1 (binder-body e)))
-                        (let-e (go1 (let-e-type e)) (go1 (let-e-val e)) (go1 (let-e-body e)))
-                        (proj (go1 (proj-struct e)))))))
-           (go1 e) nil))))
+       (progn
+         (do-expr-nodes (node e :prune (has-fvar-p node))
+           (when (and (fvar-p node) (member node fvset :test #'eq))
+             (return-from expr-has-fvar-in t)))
+         nil)))
 
 ;;; Structural equality (EQ fast path; full check needed across the temp-table reset).
 (defun expr-equal (a b)
@@ -916,34 +970,49 @@ predicate (LAM-P, PI-P or LET-E-P) is open-coded."
 ;;; ------------------------------------------------------------------
 ;;; Printing (for diagnostics only)
 
+(defun write-expr (e depth stream)
+  (declare (fixnum depth))
+  (if (<= depth 0)
+      (write-string "…" stream)
+      (etypecase e
+        (bvar (format stream "#~D" (bvar-idx e)))
+        (fvar (format stream "~A@~D" (or (fvar-bname e) "x") (fvar-id e)))
+        (sort (format stream "Sort ~A" (level-to-string (sort-level e))))
+        (const (format stream "~A" (name-to-string (const-name e)))
+         (when (const-levels e)
+           (format stream ".{~{~A~^, ~}}" (mapcar #'level-to-string (const-levels e)))))
+        (app (multiple-value-bind (fn args) (get-app-args-list e)
+               (write-string "(" stream)
+               (write-expr fn (1- depth) stream)
+               (dolist (arg args)
+                 (write-string " " stream)
+                 (write-expr arg (1- depth) stream))
+               (write-string ")" stream)))
+        (lam (write-string "(fun " stream)
+         (write-expr (binder-dom e) (1- depth) stream)
+         (write-string " => " stream)
+         (write-expr (binder-body e) (1- depth) stream)
+         (write-string ")" stream))
+        (pi (write-string "((" stream)
+         (write-expr (binder-dom e) (1- depth) stream)
+         (write-string ") -> " stream)
+         (write-expr (binder-body e) (1- depth) stream)
+         (write-string ")" stream))
+        (let-e (write-string "(let " stream)
+         (write-expr (let-e-type e) (1- depth) stream)
+         (write-string " := " stream)
+         (write-expr (let-e-val e) (1- depth) stream)
+         (write-string "; " stream)
+         (write-expr (let-e-body e) (1- depth) stream)
+         (write-string ")" stream))
+        (natlit (format stream "~D" (natlit-val e)))
+        (strlit (format stream "~S" (strlit-val e)))
+        (proj (write-expr (proj-struct e) (1- depth) stream)
+         (format stream ".~D" (1+ (proj-idx e)))))))
+
 (defun expr-to-string (e &optional (depth 12))
   (declare (fixnum depth))
-  (with-output-to-string (s)
-    (labels ((p (e d)
-               (declare (fixnum d))
-               (if (<= d 0)
-                   (write-string "…" s)
-                   (etypecase e
-                     (bvar (format s "#~D" (bvar-idx e)))
-                     (fvar (format s "~A@~D" (or (fvar-bname e) "x") (fvar-id e)))
-                     (sort (format s "Sort ~A" (level-to-string (sort-level e))))
-                     (const (format s "~A" (name-to-string (const-name e)))
-                      (when (const-levels e)
-                        (format s ".{~{~A~^, ~}}" (mapcar #'level-to-string (const-levels e)))))
-                     (app (multiple-value-bind (f args) (get-app-args-list e)
-                            (write-string "(" s) (p f (1- d))
-                            (dolist (a args) (write-string " " s) (p a (1- d)))
-                            (write-string ")" s)))
-                     (lam (write-string "(fun " s) (p (binder-dom e) (1- d)) (write-string " => " s)
-                      (p (binder-body e) (1- d)) (write-string ")" s))
-                     (pi (write-string "((" s) (p (binder-dom e) (1- d)) (write-string ") -> " s)
-                      (p (binder-body e) (1- d)) (write-string ")" s))
-                     (let-e (write-string "(let " s) (p (let-e-type e) (1- d)) (write-string " := " s)
-                      (p (let-e-val e) (1- d)) (write-string "; " s) (p (let-e-body e) (1- d))
-                      (write-string ")" s))
-                     (natlit (format s "~D" (natlit-val e)))
-                     (strlit (format s "~S" (strlit-val e)))
-                     (proj (p (proj-struct e) (1- d)) (format s ".~D" (1+ (proj-idx e))))))))
-      (p e depth))))
+  (with-output-to-string (stream)
+    (write-expr e depth stream)))
 
 (defmethod print-object ((e expr) s) (write-string (expr-to-string e 6) s))

@@ -387,26 +387,32 @@
     (setf ty (binder-body ty)))
   (instantiate-rev ty args np))
 
+(defun replace-pre-node (e d f lookup store)
+  (declare (fixnum d) (function f lookup store))
+  (or (funcall lookup e d)
+      (funcall store e d
+               (or (funcall f e d) (replace-pre-children e d f lookup store)))))
+
+(defun replace-pre-children (e d f lookup store)
+  (declare (fixnum d) (function f lookup store))
+  (typecase e
+    (app (mk-app (replace-pre-node (app-fn e) d f lookup store)
+          (replace-pre-node (app-arg e) d f lookup store)))
+    (lam (mk-lam (replace-pre-node (binder-dom e) d f lookup store)
+          (replace-pre-node (binder-body e) (1+ d) f lookup store) (binder-bname e) (binder-bi e)))
+    (pi (mk-pi (replace-pre-node (binder-dom e) d f lookup store)
+          (replace-pre-node (binder-body e) (1+ d) f lookup store) (binder-bname e) (binder-bi e)))
+    (let-e (mk-let (replace-pre-node (let-e-type e) d f lookup store)
+             (replace-pre-node (let-e-val e) d f lookup store)
+             (replace-pre-node (let-e-body e) (1+ d) f lookup store) (let-e-bname e)))
+    (proj (mk-proj (proj-sname e) (proj-idx e) (replace-pre-node (proj-struct e) d f lookup store)))
+    (t e)))
+
 (defun replace-pre (e f)
   "Pre-order replace: F gets (node offset) and returns a replacement or nil."
   (declare (function f))
   (with-memo (lookup store)
-    (labels ((go1 (e d)
-               (declare (fixnum d))
-               (or (lookup e d)
-                   (store e d
-                          (or (funcall f e d)
-                              (typecase e
-                                (app (mk-app (go1 (app-fn e) d) (go1 (app-arg e) d)))
-                                (lam (mk-lam (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                             (binder-bname e) (binder-bi e)))
-                                (pi (mk-pi (go1 (binder-dom e) d) (go1 (binder-body e) (1+ d))
-                                           (binder-bname e) (binder-bi e)))
-                                (let-e (mk-let (go1 (let-e-type e) d) (go1 (let-e-val e) d)
-                                               (go1 (let-e-body e) (1+ d)) (let-e-bname e)))
-                                (proj (mk-proj (proj-sname e) (proj-idx e) (go1 (proj-struct e) d)))
-                                (t e)))))))
-      (go1 e 0))))
+    (replace-pre-node e 0 f #'lookup #'store)))
 
 (declaim (ftype (function (list list fixnum) (values simple-vector list list &optional)) elim-nested))
 (defun elim-nested (types lparams nparams)
@@ -485,6 +491,31 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
 
 ;;; ------------------------------------------------------------------
 ;;; Entry point
+
+(defun restore-generated-term (e nparams aux aux-rec-map aux-ctor-map nnested)
+  (declare (fixnum nparams nnested))
+  (if (zerop nnested) e (restore-nested e nparams aux aux-rec-map aux-ctor-map)))
+
+(defun generated-recursor-signature (st name g nparams aux aux-rec-map aux-ctor-map nnested)
+  (make-cinfo :name name :kind :axiom :added t
+              :lparams (if (level-param-p (ist-elim-level st))
+                           (cons (level-a (ist-elim-level st)) (ist-lparams st))
+                           (ist-lparams st))
+              :type (restore-generated-term (car g) nparams aux aux-rec-map aux-ctor-map nnested)))
+
+(defun call-with-generated-recursor-signatures
+    (fn st final-rec-names gen nparams aux aux-rec-map aux-ctor-map nnested)
+  (declare (function fn) (fixnum nparams nnested))
+  (let ((saved nil))
+    (unwind-protect
+         (progn
+           (loop for name in final-rec-names for g in gen
+                 do (push (cons name (name-decl name)) saved)
+                    (setf (name-decl name)
+                          (generated-recursor-signature
+                           st name g nparams aux aux-rec-map aux-ctor-map nnested)))
+           (funcall fn))
+      (dolist (pair saved) (setf (name-decl (car pair)) (cdr pair))))))
 
 (defun rec-name-of (n) (mk-name n "rec"))
 
@@ -594,24 +625,10 @@ are in terms of fvars AS. aux-ctor-map: aux ctor name -> aux type name."
                  (unless (= (length exported) n)
                    (kfail "expected ~D recursors, export has ~D" n (length exported)))
                  (let ((nnested (- n (length types))))
-                   (labels ((restore (e) (if (zerop nnested) e
-                                             (restore-nested e nparams aux aux-rec-map aux-ctor-map)))
-                            (with-signatures (fn)
-                              ;; Recursive calls in a computation rule may target any
-                              ;; member of this block. Expose only generated signatures.
-                              (let ((saved nil))
-                                (unwind-protect
-                                     (progn
-                                       (loop for name in final-rec-names for g in gen
-                                             do (push (cons name (name-decl name)) saved)
-                                                (setf (name-decl name)
-                                                      (make-cinfo :name name :kind :axiom :added t
-                                                                  :lparams (if (level-param-p (ist-elim-level st))
-                                                                               (cons (level-a (ist-elim-level st)) lparams)
-                                                                               lparams)
-                                                                  :type (restore (car g)))))
-                                       (funcall fn))
-                                  (dolist (pair saved) (setf (name-decl (car pair)) (cdr pair)))))))
+                   (flet ((with-signatures (fn)
+                            ;; Recursive calls in a computation rule may target any member of this block.
+                            (call-with-generated-recursor-signatures
+                             fn st final-rec-names gen nparams aux aux-rec-map aux-ctor-map nnested)))
                      (loop for g in gen for i of-type fixnum from 0 for rn in final-rec-names
                            do (let ((rc (find rn exported :key #'cinfo-name)))
                                 (unless rc (kfail "missing recursor ~A" (name-to-string rn)))

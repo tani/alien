@@ -199,8 +199,9 @@ only a term points to would be collected), or in the heap without one."
 ;;; ------------------------------------------------------------------
 ;;; Evaluation
 
-(declaim (ftype (function (env sub expr) val) ev ev-compound ev-miss)
+(declaim (ftype (function (env sub expr) val) ev ev-compound)
          (ftype (function (t simple-vector fixnum fixnum) val) apply-args)
+         (ftype (function (env sub expr) val) ev-miss)
          (ftype (function (env sub expr t) val) infer))
 
 (declaim (inline ev))
@@ -277,11 +278,27 @@ Past a suffix they share, every later index agrees once the last is in range."
 
 (defmacro sub-prefix (sub &optional k)
   "The closed memo hash prefix for SUB, using multiplier K when supplied."
-  (if k `(hfold-k 0 (sub-id ,sub) ,k) `(hfold 0 (sub-id ,sub))))
+  `(the (and fixnum unsigned-byte)
+     (hfin ,(if k `(hfold-k 0 (sub-id ,sub) ,k)
+               `(hfold 0 (sub-id ,sub))))))
 
 (defmacro env-prefix (cp env &optional k)
   "The open memo hash prefix extending CP with ENV."
-  (if k `(hfold-k ,cp (env-id ,env) ,k) `(hfold ,cp (env-id ,env))))
+  `(the (and fixnum unsigned-byte)
+     (hfin ,(if k `(hfold-k ,cp (env-id ,env) ,k)
+               `(hfold ,cp (env-id ,env))))))
+
+(defmacro memo-expr-hash (prefix e)
+  "The raw memo hash of E salted by PREFIX."
+  `(the (and fixnum unsigned-byte)
+     (logxor (the (and fixnum unsigned-byte) ,prefix)
+             (the (and fixnum unsigned-byte) (expr-hash ,e)))))
+
+(defmacro closed-expr-hash (sub e)
+  `(memo-expr-hash (sub-prefix ,sub) ,e))
+
+(defmacro open-expr-hash (env sub e)
+  `(memo-expr-hash (env-prefix (sub-prefix ,sub) ,env) ,e))
 
 (defmacro ev-closed-memo (sub e h)
   "EV of closed E at raw memo hash H, with its probe and miss inline."
@@ -299,59 +316,42 @@ Past a suffix they share, every later index agrees once the last is in range."
        (or (eval-open-get **eval-open** ,hash ,e ,sub ,env)
            (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e ,hash))))))
 
-(defmacro ev-memo (env sub e cp op &optional k)
-  "EV of the non-variable term E, with its memo probe inline.  CP and OP are
-(SUB-PREFIX SUB) and (ENV-PREFIX CP ENV), evaluated only when needed.  The
-closed hash is HASH2(SUB-ID,EXPR-HASH), and the open hash extends that prefix
-with ENV-ID before EXPR-HASH, exactly HASH3(SUB-ID,ENV-ID,EXPR-HASH)."
+(defmacro ev-memo (env sub e cp op)
+  "EV of the non-variable term E, with its memo probe inline."
   `(if (= 0 (expr-bvr ,e))
-       (ev-closed-memo ,sub ,e
-                      ,(if k `(hfin (hfold-k ,cp (expr-hash ,e) ,k))
-                           `(hfin (hfold ,cp (expr-hash ,e)))))
-       (ev-open-memo ,env ,sub ,e
-                    ,(if k `(hfin (hfold-k ,op (expr-hash ,e) ,k))
-                         `(hfin (hfold ,op (expr-hash ,e)))))))
+       (ev-closed-memo ,sub ,e (memo-expr-hash ,cp ,e))
+       (ev-open-memo ,env ,sub ,e (memo-expr-hash ,op ,e))))
 
-(defmacro ev-inline (env sub e cp op &optional k)
+(defmacro ev-inline (env sub e cp op)
   "EV with the memo probe inline.  ENV, SUB and E are variables."
-  `(if (bvar-p ,e) (env-get ,env (bvar-idx ,e)) (ev-memo ,env ,sub ,e ,cp ,op ,k)))
+  `(if (bvar-p ,e) (env-get ,env (bvar-idx ,e)) (ev-memo ,env ,sub ,e ,cp ,op)))
 
 (defun ev-compound (env sub e)
   (with-hk (%k)
     (let ((cp (sub-prefix sub %k)))
-      (ev-memo env sub e cp (env-prefix cp env %k) %k))))
+      (ev-memo env sub e cp (env-prefix cp env %k)))))
 
-(declaim (ftype (function (app) (values expr fixnum)) app-spine)
-         (inline app-spine))
-(defun app-spine (e)
-  "The non-application head of E and its argument count."
-  (let ((n 1) (f (app-fn e)))
-    (declare (fixnum n))
-    (loop while (app-p f) do (incf n) (setf f (app-fn (truly-the app f))))
-    (values f n)))
 
-(declaim (ftype (function (env sub app) val) ev-app) (inline ev-app))
+(declaim (ftype (function (env sub app) val) ev-app)
+         (ftype (function (val val) val) apply1)
+         (inline ev-app))
 (defun ev-app (env sub e)
   (declare (type app e))
-  (multiple-value-bind (f n) (app-spine e)
-    (with-args (stk base end n)
-      (with-hk (%hk)
-        (let* ((x e) (i end) (cp (sub-prefix sub %hk)) (op (env-prefix cp env %hk)))
-          (declare (fixnum i))
-          ;; Arguments are evaluated last to first, as the spine is walked.
-          (loop (let ((a (app-arg (truly-the app x))))
-                  ;; The value first: STK and I need not survive a miss's call.
-                  (let ((v (ev-inline env sub a cp op %hk)))
-                    (decf i)
-                    (raw-set stk i v))
-                  (setf x (app-fn (truly-the app x)))
-                  (when (eq x f) (return))))
-          ;; X is the head now.  A neutral head takes the arguments at once.
-          (let* ((fv (ev-inline env sub x cp op %hk)) (vk (vkind fv)))
-            (cond ((= vk +app+)
-                   (mk-app (vapp-head (truly-the vapp fv)) (vapp-args (truly-the vapp fv)) stk base end))
-                  ((>= vk +const+) (mk-app fv #() stk base end))
-                  (t (apply-args fv stk base end)))))))))
+  (with-args (stk base end (get-app-num-args e))
+    (with-hk (%hk)
+      (let* ((x e) (cp (sub-prefix sub %hk)) (op (env-prefix cp env %hk)))
+        ;; Arguments are evaluated last to first, as the spine is walked.
+        (loop for i of-type fixnum from (1- end) downto base
+              do (let ((a (app-arg (truly-the app x))))
+                   ;; The value first: STK and I need not survive a miss's call.
+                   (let ((v (ev-inline env sub a cp op)))
+                     (raw-set stk i v))
+                   (setf x (app-fn (truly-the app x)))))
+        ;; X is the head now.  A neutral head takes the arguments at once.
+        (let ((fv (ev-inline env sub x cp op)))
+          (if (neutral-p fv)
+              (mk-app fv stk base end)
+              (apply-args fv stk base end)))))))
 
 (defun ev-open-miss (env sub e h)
   "Evaluate the open term E on a memo miss.  An application evaluated last in
@@ -413,15 +413,44 @@ an environment that agrees with ENV on every slot E reads has the same value."
 
 (defun inst (env sub body typed x)
   "The body of a closure at X."
-  (let ((env (env-push env x)))
-    (if typed
-        (locally (declare (notinline infer)) (infer env sub body :only))
-        (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))
+  (cond ((and (not typed) (bvar-p body))
+         ;; Index zero denotes X; older indices bypass the new binding.
+         ;; Typed variables need INFER to recover the value's type instead.
+         (let ((i (bvar-idx body)))
+           (if (= i 0) x (env-get env (1- i)))))
+        ((= 0 (expr-bvr body))
+         ;; A closed body reads neither X nor any captured slot.
+         (if typed
+             (locally (declare (notinline infer)) (infer **empty-env** sub body :only))
+             (ev-closed-memo sub body (closed-expr-hash sub body))))
+        (t (let ((env (env-push env x)))
+             (if typed
+                 (locally (declare (notinline infer)) (infer env sub body :only))
+                 (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))))
 
 (declaim (inline inst-pi))
 (defun inst-pi (p x)
   (declare (type vpi p))
   (inst (vpi-env p) (vpi-sub p) (vpi-body p) (vpi-typed p) x))
+
+(declaim (inline inst-lam))
+(defun inst-lam (l x)
+  (declare (type vlam l) (type val x))
+  (inst (vlam-env l) (vlam-sub l) (vlam-body l) (vlam-typed l) x))
+
+(defun apply-lam-args (l args i end)
+  "Consume at least one argument, stepping over leading untyped lambdas."
+  (declare (type vlam l) (simple-vector args) (fixnum i end))
+  (if (vlam-typed l)
+      (values (inst-lam l (svref args i)) (1+ i))
+      (let ((env (vlam-env l)) (body (vlam-body l)))
+        (loop while (and (< (1+ i) end) (lam-p body))
+              do (setf env (if (= 0 (expr-bvr body))
+                               **empty-env**
+                               (env-push env (svref args i)))
+                       body (binder-body (truly-the lam body)))
+                 (incf i))
+        (values (inst env (vlam-sub l) body nil (svref args i)) (1+ i)))))
 
 (defun apply-args (f args start end)
   "F applied to ARGS[START, END)."
@@ -432,28 +461,16 @@ an environment that agrees with ENV on every slot E reads has the same value."
       (when (>= i end) (return f))
       (let ((k (vkind f)))
         (cond ((= k +lam+)
-               (let ((l (truly-the vlam f)))
-                 (if (vlam-typed l)
-                     (setf f (inst (vlam-env l) (vlam-sub l) (vlam-body l) t (svref args i))
-                           i (1+ i))
-                     ;; Bind nested lambdas at once; evaluate only the innermost body.
-                     (let ((env (env-push (vlam-env l) (svref args i))) (body (vlam-body l)))
-                       (incf i)
-                       (loop while (and (< i end) (lam-p body))
-                             do (setf env (env-push env (svref args i))
-                                      body (binder-body (truly-the lam body)))
-                                (incf i))
-                       (setf f (let ((sub (vlam-sub l)))
-                                  (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))))
-              ((= k +app+)
-               (return (mk-app (vapp-head (truly-the vapp f)) (vapp-args (truly-the vapp f)) args i end)))
-              ((>= k +const+) (return (mk-app f #() args i end)))
+               (multiple-value-setq (f i) (apply-lam-args (truly-the vlam f) args i end)))
+              ((>= k +const+) (return (mk-app f args i end)))
               (t (kfail "function expected")))))))
 
 (defun apply1 (f x)
-  (with-args (stk base end 1)
-    (raw-set stk base x)
-    (apply-args f stk base end)))
+  (if (= (vkind f) +lam+)
+      (inst-lam (truly-the vlam f) x)
+      (with-args (stk base end 1)
+        (raw-set stk base x)
+        (apply-args f stk base end))))
 
 (defun apply-vec (f args)
   (declare (simple-vector args))

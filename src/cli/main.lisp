@@ -39,13 +39,12 @@
 
 ;;; Command line driver.
 
-(declaim (inline now))
-(defun now ()
-  "Seconds since an arbitrary origin, as a double-float."
-  ;; Inlined where it is used; only the out-of-line copy boxes its result.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (/ (float (the fixnum (get-internal-real-time)) 1d0)
-     (float internal-time-units-per-second 1d0)))
+(defmacro clock-ticks ()
+  `(the fixnum (get-internal-real-time)))
+
+(defmacro seconds-between (start end)
+  `(/ (float (the fixnum (- ,end ,start)) 1d0)
+      (float internal-time-units-per-second 1d0)))
 
 (defun init-globals ()
   (let ((*intern-perm* t))
@@ -94,7 +93,8 @@ declarations that take longer than this many seconds.")
 
 (defun check-with-timing (c)
   (if *slow-threshold*
-      (let* ((t0 (now)) (msg (check-decl-result c)) (dt (- (now) t0)))
+      (let* ((t0 (clock-ticks)) (msg (check-decl-result c))
+             (dt (seconds-between t0 (clock-ticks))))
         (when (> dt (the double-float *slow-threshold*))
           (generic-arithmetic
            (format *error-output* "~&slow ~,6F ~A~%" dt (name-to-string (cinfo-name c)))))
@@ -109,11 +109,11 @@ declarations that take longer than this many seconds.")
     (null msg)))
 
 (defun report-progress (n start)
-  (declare (fixnum n) (double-float start))
+  (declare (fixnum n start))
   (when (zerop (mod n 10000))
     (generic-arithmetic
      (format *error-output* "~&  ~D declarations checked (~,1Fs)~@[ ~A~]~%"
-             n (- (now) start) (progress-stats)))))
+             n (seconds-between start (clock-ticks)) (progress-stats)))))
 
 (declaim (ftype (function (cinfo) (values fixnum &optional)) decl-count))
 (defun decl-count (c)
@@ -137,14 +137,13 @@ declarations that take longer than this many seconds.")
 ;;; Each batch has private level tables and NbE caches. Release their arena
 ;;; references before the worker arena is rewound or destroyed.
 
-(defun call-with-worker-state (fn)
-  (declare (function fn))
-  (let ((*input-levels* *level-table*)
-        (*level-table* (make-hash-table :test 'eql))
-        (*normalize-cache* (make-hash-table :test 'eq))
-        (*leq-cache* (make-hash-table :test 'eql)))
-    (unwind-protect (progn (nbe-reset) (funcall fn))
-      (nbe-release))))
+(defmacro with-worker-state (&body body)
+  `(let ((*input-levels* *level-table*)
+         (*level-table* (make-hash-table :test 'eql))
+         (*normalize-cache* (make-hash-table :test 'eq))
+         (*leq-cache* (make-hash-table :test 'eql)))
+     (unwind-protect (progn (nbe-reset) ,@body)
+       (nbe-release))))
 
 ;;; Release the shared kernel's references to the previous import arena.
 (defun reset-state ()
@@ -193,44 +192,53 @@ declarations that take longer than this many seconds.")
                (funcall fn))
           (setf (sb-ext:bytes-consed-between-gcs) old)))))
 
+;;; Bound the retained checking arena; begin a fresh session at the boundary.
+(defconstant +worker-arena-budget+ (ash 4 30))
+
+(defun check-worker-item (item results next)
+  (declare (simple-vector results) (fixnum next))
+  (destructuring-bind (pos . c) item
+    (let* ((*visible-limit* pos) (msg (check-with-timing c)))
+      (when msg
+        (setf (svref results next)
+              (sb-vm:in-same-arena (results "worker diagnostic")
+                (copy-seq (the string msg))))))))
+
+(defun check-worker-batch (work results next arena progress completed start)
+  "Check a batch starting at NEXT, stopping at the arena budget or end of WORK."
+  (declare (simple-vector work results) (fixnum next completed start))
+  (with-worker-state
+    (loop for step of-type fixnum from 0
+          while (< next (length work))
+          do (check-worker-item (svref work next) results next)
+             (incf next)
+             (when progress (report-progress (fx+ completed next) start))
+          when (and arena (zerop (logand step 7))
+                    (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) +worker-arena-budget+))
+            do (return))
+    next))
+
+(defun check-worker-in-arena (arena work results progress completed start)
+  (declare (type sb-vm:arena arena) (simple-vector work results)
+           (fixnum completed start))
+  (advise-huge-pages (slot-value arena 'sb-vm::first-block)
+                     (slot-value arena 'sb-vm::original-size))
+  (unwind-protect
+      (loop with next of-type fixnum = 0
+        do (sb-vm:with-arena (arena)
+             (setf next (check-worker-batch work results next arena progress completed start)))
+            until (= next (length work))
+            do (sb-sys:without-gcing (sb-vm:rewind-arena arena)))
+    (sb-sys:without-gcing (sb-vm:destroy-arena arena))))
+
 (defun check-in-worker (work progress completed start)
-  "Check the (position . cinfo) pairs in WORK in one thread, returning their
-error messages (NIL for successes) in order."
-  (declare (simple-vector work) (fixnum completed) (double-float start))
-  (let* ((n (length work))
-         (results (make-array n :initial-element nil))
-         (next 0)
-         (mb (uiop:getenv "CLEAN_NBE_ARENA_MB"))
-         (budget (ash (if (and mb (plusp (length mb))) (parse-integer mb) 4096) 20))
-         (arena (and (> n 8192)
-                     (sb-vm:new-arena (+ budget (ash 1 25)) (ash 1 26) 256 :hidable t))))
-    (declare (fixnum next))
-    (labels ((batch (arena)
-               (call-with-worker-state
-                (lambda ()
-                  (loop for step of-type fixnum from 0
-                        while (< next n)
-                        do (destructuring-bind (pos . c) (svref work next)
-                             (let* ((*visible-limit* pos) (msg (check-with-timing c)))
-                               (when msg
-                                 (setf (svref results next)
-                                       (sb-vm:in-same-arena (results "worker diagnostic")
-                                         (copy-seq (the string msg)))))))
-                           (incf next)
-                           (when progress (report-progress (fx+ completed next) start))
-                        when (and arena (zerop (logand step 7))
-                                  (> (the (unsigned-byte 64) (sb-vm:arena-bytes-used arena)) budget))
-                          do (return))))))
-      (if (typep arena 'sb-vm:arena)
-          (progn
-            (advise-huge-pages (slot-value arena 'sb-vm::first-block)
-                               (slot-value arena 'sb-vm::original-size))
-            (unwind-protect
-                 (loop do (sb-vm:with-arena (arena) (batch arena))
-                       until (= next n)
-                       do (sb-sys:without-gcing (sb-vm:rewind-arena arena)))
-              (sb-sys:without-gcing (sb-vm:destroy-arena arena))))
-          (batch nil)))
+  "Check WORK in one thread, returning errors (NIL for successes) in order."
+  (declare (simple-vector work) (fixnum completed start))
+  (let* ((n (length work)) (results (make-array n :initial-element nil)))
+    (if (> n 8192)
+        (let ((arena (sb-vm:new-arena (+ +worker-arena-budget+ (ash 1 25)) (ash 1 26) 256 :hidable t)))
+          (check-worker-in-arena arena work results progress completed start))
+        (check-worker-batch work results 0 nil progress completed start))
     results))
 
 ;;; The imported terms, names and declarations live as long as the run, so
@@ -255,12 +263,60 @@ error messages (NIL for successes) in order."
             (sb-vm:unuse-arena)))
         (load-ndjson path))))
 
-(defun check-file (path &key only limit verbose (progress t) (skip 0))
-  (declare (type (or null fixnum) limit) (fixnum skip))
-  (init-globals)
-  (nbe-start)
-  (let* ((log (let ((s (uiop:getenv "CLEAN_SPECLOG"))) (and s (plusp (length s)) s)))
-         (*spec-table* (and log (make-spec-table)))
+(declaim (inline skipped-declaration-p))
+(defun skipped-declaration-p (c pos skip only-names)
+  (declare (fixnum pos skip))
+  (or (<= pos skip)
+      (and only-names (not (gethash (name-to-string (cinfo-name c)) only-names)))))
+
+(defun scan-declarations (decls only-names limit skip verbose progress start)
+  "Check declarations in order, deferring the ordinary ones on large inputs."
+  (declare (list decls) (type (or null fixnum) limit) (fixnum skip start))
+  (let ((batch-ordinary (and (> (length decls) 8192) (not verbose)))
+        (ok 0) (bad 0) (constants 0) (work '()))
+    (declare (fixnum ok bad constants))
+    (loop for c in decls for pos of-type fixnum from 1
+          while (or (null limit) (<= pos limit))
+      do (set-decl-pos c pos)
+         (cond
+           ((skipped-declaration-p c pos skip only-names) (mark-added c))
+           ((and batch-ordinary (not (special-declaration-p c)))
+            (incf constants (decl-count c))
+            (mark-added c)
+            (push (cons pos c) work))
+           (t
+            (incf constants (decl-count c))
+            (if (check-one c :verbose verbose) (incf ok) (incf bad))
+            (when progress (report-progress (fx+ ok bad) start)))))
+    (values work constants ok bad)))
+
+(defun check-batched-declarations (work progress ok bad start)
+  (declare (list work) (fixnum ok bad start))
+  (let* ((work (coerce (nreverse work) 'simple-vector))
+         (results (check-in-worker work progress (fx+ ok bad) start)))
+    (loop for (nil . c) across work for msg across results
+      do (if msg (progn (incf bad) (report-error c msg)) (incf ok))))
+  (values ok bad))
+
+(defun report-check-summary (ok constants bad start import-ticks log)
+  (declare (fixnum start import-ticks))
+  (let ((end (clock-ticks)))
+    (generic-arithmetic
+     (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
+             ok constants bad (seconds-between 0 import-ticks) (seconds-between start end))
+     (when log (write-spec-log log (round (* (seconds-between start end) 1d9)) (+ ok bad))))))
+
+(defun check-declarations (decls only-names limit skip verbose progress log import-ticks)
+  (let ((start (clock-ticks)))
+    (multiple-value-bind (work constants ok bad)
+        (scan-declarations decls only-names limit skip verbose progress start)
+      (when work
+        (multiple-value-setq (ok bad) (check-batched-declarations work progress ok bad start)))
+      (report-check-summary ok constants bad start import-ticks log)
+      (values bad ok))))
+
+(defmacro with-check-state (log &body body)
+  `(let ((*spec-table* (and ,log (make-spec-table)))
          (*spec-calls* 0) (*spec-dropped* 0)
          (*scope-tokens* (make-hash-table :test 'equal))
          (*prefix-cache* (make-array (* 4 8192) :initial-element nil))
@@ -269,58 +325,39 @@ error messages (NIL for successes) in order."
          (*universe-keys* (make-array 1024 :initial-element nil))
          (*recent-applications* (make-array 4096 :initial-element nil))
          (*materialize-cache* (make-materialize-cache))
-         (*rec-rhs-cache* (make-stab))
-         (t0 (now))
-         (decls (prog1 (load-check-input path)
-                  ;; The index was built in the import arena (small pages);
-                  ;; checking probes it at random, so move it to the heap.
-                  (dolist (tab (list *perm-tab* *const-tab*))
-                    (setf (htab-vec tab) (copy-seq (htab-vec tab))
-                          (htab-hashes tab) (copy-seq (htab-hashes tab))))))
-         (t1 (now))
-         (ok 0) (bad 0) (constants 0)
-         (only-names (when only
-                       (let ((h (make-hash-table :test 'equal)))
-                         (dolist (n only h) (setf (gethash n h) t)))))
-         (batch-ordinary (and (> (length decls) 8192) (not verbose)))
-         (work '()))
-    (declare (list decls) (fixnum ok bad constants))
-    (generic-arithmetic                 ; boxes the time for FORMAT
-     (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
-             (length decls) (htab-count *perm-tab*) (- t1 t0)))
-    (call-with-gc-headroom
-     (if (> (length decls) 8192) (ash 1 32) 0)
-     (lambda ()
-       (let ((t2 (now)) (i 0))
-         (declare (fixnum i))
-         (dolist (c decls)
-           (when (and limit (>= i limit)) (return))
-           (incf i)
-           (set-decl-pos c i)
-           (cond ((or (<= i skip)
-                      (and only-names (not (gethash (name-to-string (cinfo-name c)) only-names))))
-                  (mark-added c))
-                 ((and batch-ordinary (not (special-declaration-p c)))
-                  (incf constants (decl-count c))
-                  (mark-added c)
-                  (push (cons i c) work))
-                 (t
-                  (incf constants (decl-count c))
-                  (if (check-one c :verbose verbose) (incf ok) (incf bad))
-                  (when progress
-                    (report-progress (fx+ ok bad) t2)))))
-         (when work
-           (let* ((work (coerce (nreverse work) 'simple-vector))
-                  (results (check-in-worker work progress (fx+ ok bad) t2)))
-             (loop for (nil . c) across work
-                   for msg across results
-                   do (if msg (progn (incf bad) (report-error c msg)) (incf ok)))))
-         (let ((t3 (now)))
-           (generic-arithmetic             ; boxes the times for FORMAT
-            (format *error-output* "~&checked ~D declarations (~D constants), ~D failed; import ~,2Fs, check ~,2Fs~%"
-                    ok constants bad (- t1 t0) (- t3 t2))
-            (when log (write-spec-log log (round (* (- t3 t2) 1d9)) (+ ok bad))))
-           (values bad ok)))))))
+         (*rec-rhs-cache* (make-stab)))
+     ,@body))
+
+(defun prepare-check-input (path)
+  (prog1 (load-check-input path)
+    ;; Move the frequently probed indexes from the import arena to the heap.
+    (dolist (tab (list *perm-tab* *const-tab*))
+      (setf (htab-vec tab) (copy-seq (htab-vec tab))
+            (htab-hashes tab) (copy-seq (htab-hashes tab))))))
+
+(defun requested-names (only)
+  (when only
+    (let ((names (make-hash-table :test 'equal)))
+      (dolist (name only names) (setf (gethash name names) t)))))
+
+(defun check-file (path &key only limit verbose (progress t) (skip 0))
+  (declare (type (or null fixnum) limit) (fixnum skip))
+  (init-globals)
+  (nbe-start)
+  (let* ((spec-path (uiop:getenv "CLEAN_SPECLOG"))
+         (log (and spec-path (plusp (length (the string spec-path))) spec-path)))
+    (with-check-state log
+      (let* ((t0 (clock-ticks))
+             (decls (prepare-check-input path))
+             (t1 (clock-ticks))
+             (n (length decls))
+             (import-ticks (the fixnum (- t1 t0))))
+        (generic-arithmetic
+         (format *error-output* "~&imported ~D declarations (~D exprs in table) in ~,2Fs~%"
+                 n (htab-count *perm-tab*) (seconds-between t0 t1)))
+        (call-with-gc-headroom (if (> n 8192) (ash 1 32) 0)
+          (lambda ()
+            (check-declarations decls (requested-names only) limit skip verbose progress log import-ticks)))))))
 
 ;;; Garbage collector settings.  The run allocates about 10 GB, nearly all
 ;;; of it short-lived, so the nursery is large.  SBCL gives free pages back to
@@ -352,59 +389,22 @@ error messages (NIL for successes) in order."
       (when limit
         (setf (sb-alien:extern-alien "small_generation_limit" sb-alien:char) limit)))))
 
-;;; SBCL maps the whole dynamic space read-write-execute, because code
-;;; objects live there.  On aarch64 Linux the first touch of an executable
-;;; page also synchronises the instruction cache, which makes a page fault
-;;; about four times as expensive (0.93 s against 0.22 s per GB here); the
-;;; run touches about 1.9 GB of fresh pages.  No code is allocated while
-;;; checking (the saved core's code is pseudo-static and never moves), so
-;;; the pages not yet in use are made read-write only.  Every code allocation
-;;; goes through SB-C:ALLOCATE-CODE-OBJECT; it is wrapped to restore execute
-;;; permission on the whole space first, should anything ever compile.
-
-(defvar *heap-noexec* nil "Start and end of the range made non-executable.")
-
-(defun heap-mprotect (start end prot)
-  (declare (sb-ext:word start end) (fixnum prot))
-  (sb-alien:alien-funcall
-   (sb-alien:extern-alien "mprotect" (function sb-alien:int sb-alien:unsigned-long
-                                               sb-alien:unsigned-long sb-alien:int))
-   start (the sb-ext:word (- end start)) prot))
-
 ;;; The heap and the worker arenas are touched at random over many gigabytes;
 ;;; with 4 KiB pages about a tenth of the cycles go to page walks and faults.
 ;;; Transparent huge pages are only given to advised ranges by default.
-(defun advise-huge-pages (start length)
-  (declare (sb-ext:word start length))
-  (unless (uiop:getenv "CLEAN_NO_THP")
-    (let* ((huge (ash 1 21))
-           (a (logandc2 (+ start huge -1) (1- huge)))
-           (b (logandc2 (+ start length) (1- huge))))
-      (declare (sb-ext:word a b))
-      (when (< a b)
-        (sb-alien:alien-funcall
-         (sb-alien:extern-alien "madvise" (function sb-alien:int sb-alien:unsigned-long
-                                                    sb-alien:unsigned-long sb-alien:int))
-         a (- b a) 14)))))                ; MADV_HUGEPAGE
+#+linux
+(sb-alien:define-alien-routine ("madvise" sys-madvise) sb-alien:int
+  (start sb-alien:unsigned-long) (length sb-alien:unsigned-long) (advice sb-alien:int))
 
-(defun heap-noexec ()
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note)) ; *HEAP-NOEXEC* boxes the addresses
-  (let* ((pb sb-vm:gencgc-page-bytes)
-         (next-free (the (unsigned-byte 32) (sb-alien:extern-alien "next_free_page" sb-alien:long)))
-         (start (+ sb-vm:dynamic-space-start (* pb (+ next-free 64))))
-         (end (+ sb-vm:dynamic-space-start (the (unsigned-byte 40) (sb-ext:dynamic-space-size)))))
-    (declare (sb-ext:word start end))
-    (when (and (< start end)
-               (= 0 (heap-mprotect start end 3))) ; PROT_READ | PROT_WRITE
-      (setf *heap-noexec* (cons start end))
-      (sb-int:encapsulate 'sb-c:allocate-code-object 'heap-exec
-                          (lambda (f &rest args)
-                            (declare (function f))
-                            (let ((r *heap-noexec*))
-                              (when r
-                                (setf *heap-noexec* nil)
-                                (heap-mprotect (car r) (cdr r) 7))) ; PROT_ALL
-                            (apply f args))))))
+(defun advise-huge-pages (start length)
+  (declare (ignorable start length) (sb-ext:word start length))
+  #+linux
+  (let* ((huge (ash 1 21))
+         (a (logandc2 (+ start huge -1) (1- huge)))
+         (b (logandc2 (+ start length) (1- huge))))
+    (declare (sb-ext:word a b))
+    (when (< a b)
+      (sys-madvise a (the sb-ext:word (- b a)) 14)))) ; MADV_HUGEPAGE
 
 ;;; ------------------------------------------------------------------
 ;;; Entry points: CHECK in a REPL, TOPLEVEL in the executable.
@@ -477,7 +477,6 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
     (let ((f (uiop:getenv "CLEAN_GCFILE")))
       (when (and f (> (length (the string f)) 0)) (setf (sb-ext:gc-logfile) f)))
     (tune-gc)
-    (unless (uiop:getenv "CLEAN_HEAP_EXEC") (heap-noexec))
     (advise-huge-pages sb-vm:dynamic-space-start (sb-ext:dynamic-space-size))
     (let* ((*import-arena* (new-import-arena))
            (bad

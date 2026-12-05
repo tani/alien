@@ -14,13 +14,17 @@
 ;;; ------------------------------------------------------------------
 ;;; Verdicts: pairs decided equal, or established unequal.
 
-(declaim (inline verdict-order))
+(declaim (inline verdict-order verdict-hash verdict))
 (defun verdict-order (a b)
   (if (< (vid a) (vid b)) (values a b) (values b a)))
 
+(defun verdict-hash (a b)
+  "Hash the ordered identity pair A, B with one multiplication."
+  (hfin (hfold (ash (logand (vid a) #xFFFFFFFF) 32) (vid b))))
+
 (defun verdict (a b)
   (multiple-value-bind (x y) (verdict-order a b)
-    (verdicts-get **verdicts** (hash2 (vid x) (vid y)) x y)))
+    (verdicts-get **verdicts** (verdict-hash x y) x y)))
 
 (declaim (inline quick-kinds))
 (defun quick-kinds (a b)
@@ -36,10 +40,10 @@
 
 (defun def-eq-verdict (a b)
   (multiple-value-bind (x y) (verdict-order a b)
-    (let* ((h (hash2 (vid x) (vid y))) (k (verdicts-get **verdicts** h x y)))
+    (let* ((h (verdict-hash x y)) (k (verdicts-get **verdicts** h x y)))
       (cond ((eq k :yes) t)
             ((eq k :no) nil)
-            (t (def-eq-slow a b h))))))
+            (t (def-eq-slow a b h x y))))))
 
 (declaim (inline def-eq))
 (defun def-eq (a b)
@@ -48,9 +52,9 @@
 
 (defglobal **fuel** 0 fixnum)
 
-(defun def-eq-slow (a b h)
+(defun def-eq-slow (a b h x y)
   "Whether A and B, which are not EQ and have no verdict, are equal.  H
-hashes their ordered pair."
+hashes their ordered pair X, Y."
   (declare (type (and fixnum unsigned-byte) h))
   (tick)
   (stat :deq-slow)
@@ -59,8 +63,7 @@ hashes their ordered pair."
                (multiple-value-bind (d r) (quick-kinds a b)
                  (if d r (def-eq-reduce a b))))))
     (when (or r (and (/= (vkind a) +lam+) (/= (vkind b) +lam+)))
-      (multiple-value-bind (x y) (verdict-order a b)
-        (verdicts-put **verdicts** h x y (if r :yes :no))))
+      (verdicts-put **verdicts** h x y (if r :yes :no)))
     r))
 
 ;;; ------------------------------------------------------------------
@@ -543,9 +546,8 @@ all proofs or unit-like, are all equal."
                  (eq (vproj-sname an) (vproj-sname bn)) (= (vproj-idx an) (vproj-idx bn))
                  (def-eq (vproj-struct an) (vproj-struct bn)))
         (return-from def-eq-reduce t)))
-    (let ((ann (whnf-core an)) (bnn (whnf-core bn)))
-      (when (or (not (eq ann an)) (not (eq bnn bn)))
-        (return-from def-eq-reduce (def-eq-core ann bnn))))
+    ;; LAZY-DELTA only returns its WHNF-CORE inputs or UNFOLD-CORE results,
+    ;; so both sides are already core-normal here.
     (when (or (def-eq-app an bn) (eta an bn) (eta bn an)
               (eta-struct an bn) (eta-struct bn an) (eta-partial an bn))
       (return-from def-eq-reduce t))

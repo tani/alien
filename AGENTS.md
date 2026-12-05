@@ -4,6 +4,31 @@
 
 Compare successful full checks of the same NDJSON export, including import and checking, using `perf stat -e instructions:u` on the same machine and CPU core. Run both checkers single-threaded and disable `nano-lean`'s cache. Use smaller inputs during development; only the full Mathlib comparison establishes whether the target is met.
 
+Choose one generally applicable implementation based on correctness and measured
+performance. Do not use environment variables to switch between checking or
+execution strategies. Environment variables may control diagnostics.
+
+## Common Lisp: 20–16–120 rule
+
+- **20:** Function and macro definitions may contain at most 20 lines. Do not
+  count blank or comment-only lines.
+- **16:** Indentation may use at most 16 characters. A tab counts as four spaces.
+- **120:** A line may contain at most 120 characters, including indentation.
+
+Use named top-level helpers or loops instead of large local functions. Do not
+meet the limits by splitting functions unnaturally, compressing expressions, or
+shortening identifiers.
+
+```sh
+find . -name '*.lisp' -exec awk -f check.awk {} +
+```
+
+`check.awk` checks `defun`, `defmethod`, `defmacro`, `lambda`, and local
+definitions in `flet`, `labels`, and `macrolet`. It reports each violation with
+its file and line and exits 1 if any are found. This is a lexical check, not a
+full Common Lisp reader; quoted forms and custom readtables can produce false
+positives.
+
 # Compilation policy
 
 A clean build must produce zero optimization notes, warnings (including style warnings), and compilation errors. Resolve diagnostics at their source rather than suppressing them globally.
