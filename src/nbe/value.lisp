@@ -1071,14 +1071,17 @@ budgets share the outermost one."
         value)
       (vtab-insert tab hash value)))
 
-(defun make-spined-app (head prefix args start size acc open)
-  "Allocate a value with the merged arguments and their raw prefix hash."
-  (declare (simple-vector prefix args) (fixnum start size) (type (unsigned-byte 64) acc))
+(defun make-spined-app (head prefix args start size acc bits)
+  "Allocate an application and determine openness while copying new arguments."
+  (declare (simple-vector prefix args) (fixnum start size) (type (unsigned-byte 64) acc)
+           (type (and fixnum unsigned-byte) bits))
   (let ((values (make-array size)) (old (length prefix)))
     (dotimes (i old) (raw-set values i (svref prefix i)))
     (loop for i of-type fixnum from old below size for j of-type fixnum from start
-          do (raw-set values i (svref args j)))
-    (%vapp (value-bits +app+ open) head values acc)))
+          for arg = (svref args j)
+          do (raw-set values i arg)
+             (setf bits (logior bits (val-bits (truly-the val arg)))))
+    (%vapp (value-bits +app+ (logbitp 0 bits)) head values acc)))
 
 (declaim (inline intern-spined-app))
 (defun intern-spined-app (head prefix args start end acc bits k)
@@ -1089,13 +1092,12 @@ budgets share the outermost one."
     (stat-add :app-len size)
     (stat-add :app-old (length prefix))
     (loop for i of-type fixnum from start below end
-      do (let ((b (val-bits (truly-the val (svref args i)))))
-           (setf acc (hfold-k acc b k) bits (logior bits b))))
+      do (setf acc (hfold-k acc (val-bits (truly-the val (svref args i))) k)))
     (let* ((hash (tag-hash (hfin acc))) (tab **apps**) (vec (mtab-vec tab)))
       (multiple-value-bind (hit slot) (probe-app vec (mtab-mask tab) hash head prefix args start size)
         (when hit (return-from intern-spined-app hit))
         (stat :app-miss)
-        (let ((value (make-spined-app head prefix args start size acc (logbitp 0 bits))))
+        (let ((value (make-spined-app head prefix args start size acc bits)))
           (store-vtab-value tab vec slot hash value))))))
 
 (defun mk-app (f args start end)
@@ -1104,11 +1106,12 @@ budgets share the outermost one."
   (stat :app)
   (when (= start end) (return-from mk-app f))
   (with-hk (k)
-    (let* ((bits (val-bits f)) (applied (= (vkind f) +app+))
-           (head (if applied (vapp-head (truly-the vapp f)) f))
-           (prefix (if applied (vapp-args (truly-the vapp f)) #()))
-           (acc (if applied (vapp-hash (truly-the vapp f)) (hfold-k 0 bits k))))
-      (intern-spined-app head prefix args start end acc bits k))))
+    (let ((bits (val-bits f)))
+      (multiple-value-bind (head prefix acc)
+          (if (= (ldb (byte 4 1) bits) +app+)
+              (let ((app (truly-the vapp f))) (values (vapp-head app) (vapp-args app) (vapp-hash app)))
+              (values f #() (hfold-k 0 bits k)))
+        (intern-spined-app head prefix args start end acc bits k)))))
 
 (declaim (ftype (function (simple-vector fixnum t (and fixnum unsigned-byte)) eframe) mk-frame-hashed))
 

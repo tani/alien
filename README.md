@@ -59,7 +59,7 @@ Both checkers verified the same [Lean Kernel Arena Mathlib export][arena-mathlib
 in one run each on the same ARM64 Linux core. Wall time and retired user-space
 instructions include startup, NDJSON import, and kernel verification.
 [nano-lean](https://github.com/sdiehl/nano-lean) v0.4.4 ran with its cache
-disabled (`--no-cache --import-threads 1 -j 1`). Alien ran under a
+disabled (`--no-cache --import-threads 1 -j 1`). Both checkers ran under a
 16,000,000,000-byte memory limit with no swap. These are local measurements,
 not results from the Arena's x86-64 runner.
 
@@ -76,15 +76,15 @@ config:
 xychart-beta horizontal
     x-axis ["Alien", "nano-lean"]
     y-axis "Mathlib instructions (billions; lower is better)" 0 --> 500
-    bar [402.207, 414.357]
+    bar [391.460, 414.388]
 ```
 
 | Checker | Wall time | Peak RSS |
 | --- | ---: | ---: |
-| Alien | 110.49 s | 13.14 GiB |
-| nano-lean | 71.43 s | 4.99 GiB |
+| Alien | 108.72 s | 13.14 GiB |
+| nano-lean | 77.06 s | 5.01 GiB |
 
-Alien retired 2.93% fewer instructions, but nano-lean finished sooner and used
+Alien retired 5.53% fewer instructions, but nano-lean finished sooner and used
 less memory.
 
 ## Development

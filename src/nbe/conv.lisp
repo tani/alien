@@ -64,6 +64,7 @@
               ((= k +str+) (values t (string= (vstr-s a) (vstr-s b))))
               (t (values nil nil))))))
 
+(declaim (inline def-eq-verdict))
 (defun def-eq-verdict (a b)
   "Compare A and B using an existing verdict or compute a new one."
   (multiple-value-bind (x y) (verdict-order a b)

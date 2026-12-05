@@ -359,6 +359,7 @@ cursor (environment and its index) to continue from."
           (setf a a1 ia ia1 b b1 ib ib1))))
     t))
 
+(declaim (inline agree))
 (defun agree (a b support)
   "Whether both environments contain the same value at every supported index."
   (declare (type env a b))
@@ -535,6 +536,7 @@ cursor (environment and its index) to continue from."
       (let ((env (lazy-env l)) (sub (lazy-sub l)) (e (lazy-expr l)))
         (setf (lazy-val l) (ev-inline env sub e (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))
 
+(declaim (inline inst))
 (defun inst (env sub body typed x)
   "The body of a closure at X."
   (cond ((and (not typed) (bvar-p body))

@@ -453,9 +453,13 @@ and A substituted into its type."
       (let ((hash (memo-expr-hash cp a)))
         (check-app-domain (infer-closed-at-hash env sub a :check hash) domain)
         (if used (ev-closed-memo sub a hash) **dummy**))
-      (progn
-        (check-app-domain (infer-open-memo env sub a :check (memo-expr-hash op a)) domain)
-        (if used (ev-open-memo env sub a (memo-expr-hash op a)) **dummy**))))
+      (if used
+          (let ((hash (memo-expr-hash op a)))
+            (check-app-domain (infer-open-memo env sub a :check hash) domain)
+            (ev-open-memo env sub a hash))
+          (progn
+            (check-app-domain (infer-open-memo env sub a :check (memo-expr-hash op a)) domain)
+            **dummy**))))
 
 (defun bound-app-argument (env a mode p used)
   "Check a bound argument in :CHECK mode and return its value when used."
@@ -494,8 +498,11 @@ and A substituted into its type."
   (declare (simple-vector args) (fixnum start end))
   (with-hk (k)
     (let* ((cp (sub-prefix sub k)) (op (env-prefix cp env k)))
-      (loop for i of-type fixnum from start below end
-        do (setf ty (infer-app-argument env sub ty (svref args i) mode cp op)))))
+      (if (eq mode :check)
+          (loop for i of-type fixnum from start below end
+            do (setf ty (infer-app-argument env sub ty (svref args i) :check cp op)))
+          (loop for i of-type fixnum from start below end
+            do (setf ty (infer-app-argument env sub ty (svref args i) :only cp op))))))
   ty)
 
 (defun infer-app-long-spine (env sub e mode)
@@ -516,7 +523,9 @@ and A substituted into its type."
   (let ((type (locally (declare (inline infer)) (infer env sub f mode))))
     (with-hk (k)
       (let* ((cp (sub-prefix sub k)) (op (env-prefix cp env k)))
-        (infer-app-argument env sub type a mode cp op)))))
+        (if (eq mode :check)
+            (infer-app-argument env sub type a :check cp op)
+            (infer-app-argument env sub type a :only cp op))))))
 
 (defun infer-app-spine (env sub e mode)
   "Infer E from head to arguments, checking lambda redexes under canonical locals."
