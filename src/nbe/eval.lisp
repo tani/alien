@@ -1,4 +1,29 @@
-(in-package #:clean-nbe)
+(defpackage #:clean/src/nbe/eval
+  (:use #:common-lisp)
+  (:import-from #:clean/src/shared/package #:*import-arena* #:fx+ #:kfail)
+  (:import-from #:clean/src/shared/name #:name-to-string)
+  (:shadowing-import-from #:clean/src/shared/expr #:pi #:sort)
+  (:import-from #:clean/src/shared/expr #:app #:app-arg #:app-fn #:app-p #:binder #:binder-body #:binder-dom
+    #:bvar #:bvar-idx #:bvar-p #:const #:const-levels #:const-name #:expr #:expr-bvr #:expr-checked-type
+    #:expr-hash #:get-app-num-args #:lam #:lam-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit
+    #:natlit-val #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val #:truly-the)
+  (:import-from #:clean/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type #:find-const)
+  (:import-from #:clean/src/nbe/package #:infer)
+  (:import-from #:clean/src/nbe/value #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
+    #:**eval-proj** #:**prune-cache** #:**trim-buf** #:+const+ #:+eval-proj-bits+ #:+lam+ #:args-of #:eframe
+    #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-push
+    #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:hash2 #:head-of
+    #:hfin #:hfold #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-frame
+    #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:neutral-p
+    #:prune-cache-get #:prune-cache-put #:raw-set #:stat #:sub #:sub-id #:subst-level #:subst-levels #:tick
+    #:unbound-bvar #:val #:val-bits #:val-ty #:vconst #:vconst-levels #:vconst-name #:vkind #:vlam #:vlam-body
+    #:vlam-env #:vlam-sub #:vlam-typed #:vopen #:vpi #:vpi-body #:vpi-env #:vpi-sub #:vpi-typed #:with-args
+    #:with-hk)
+  (:export #:agree #:apply-args #:apply-vec #:apply1 #:closed-expr-hash #:const-type #:do-proj #:env-prefix #:ev
+    #:ev-closed-memo #:ev-memo #:ev-open-memo #:force #:inst #:inst-pi #:memo-expr-hash #:open-expr-hash
+    #:sub-prefix #:support #:support-list #:trim #:uses-arg))
+
+(in-package #:clean/src/nbe/eval)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Evaluation of syntax into values.
@@ -18,6 +43,7 @@
 
 (declaim (inline support))
 (defun support (e)
+  "Return the cached set of loose bound-variable indices read by E."
   (if (= 0 (expr-bvr e))
       0
       (or (expr-checked-type e) (store-support e))))
@@ -28,18 +54,13 @@
       (loop for i of-type fixnum from 0 below +mask-bits+ when (logbitp i s) collect i)
       (coerce (the simple-vector s) 'list)))
 
-(defun support-from-list (indices bvr)
-  "The support for the increasing INDICES of a term whose bound variable
-range is BVR."
-  (declare (list indices) (fixnum bvr))
-  (cond ((<= bvr +mask-bits+)
-         (let ((m 0))
-           (declare (fixnum m))
-           (dolist (i indices m) (setf m (logior m (ash 1 (the (integer 0 #.(1- +mask-bits+)) i)))))))
-        ((> (length indices) +exact+) :wide)
-        (t (coerce indices 'simple-vector))))
+(defun support-from-indices (indices)
+  "Represent a wide term's increasing INDICES or mark it as too wide."
+  (declare (list indices))
+  (if (> (length indices) +exact+) :wide (coerce indices 'simple-vector)))
 
 (defun merge-indices (a b)
+  "Merge increasing index lists A and B, eliminating duplicates."
   (let ((out '()))
     (loop (cond ((null a) (return (nreconc out b)))
                 ((null b) (return (nreconc out a)))
@@ -47,58 +68,77 @@ range is BVR."
                 ((> (the fixnum (car a)) (the fixnum (car b))) (push (pop b) out))
                 (t (push (pop a) out) (pop b))))))
 
+(declaim (inline support-mask shifted-support-mask))
+(defun support-mask (e)
+  "Return E's support when its bound-variable range fits the fixnum mask."
+  (the (unsigned-byte #.+mask-bits+) (support e)))
+
+(defun shifted-support-mask (e)
+  "Remove index zero and shift E's support out of one binder into a mask."
+  (let ((support (support e)))
+    (cond ((typep support '(unsigned-byte #.+mask-bits+)) (ash support -1))
+          ((eq support :wide)
+           (1- (ash 1 (1- (the (integer 1 #.(1+ +mask-bits+)) (expr-bvr e))))))
+          (t
+           (let ((mask 0))
+             (declare (type (unsigned-byte #.+mask-bits+) mask))
+             (loop for index of-type (integer 0 #.+mask-bits+) across (the simple-vector support)
+               unless (= index 0) do (setf mask (logior mask (ash 1 (1- index)))))
+             mask)))))
+
+(declaim (inline compute-support-mask))
+(defun compute-support-mask (e)
+  "Compute the loose-variable mask of E, whose whole range fits in a fixnum."
+  (expr-case e
+    (bvar (ash 1 (the (integer 0 #.(1- +mask-bits+)) (bvar-idx e))))
+    (app (logior (support-mask (app-fn e)) (support-mask (app-arg e))))
+    (binder (logior (support-mask (binder-dom e)) (shifted-support-mask (binder-body e))))
+    (let-e
+     (logior (support-mask (let-e-type e)) (support-mask (let-e-val e)) (shifted-support-mask (let-e-body e))))
+    (proj (support-mask (proj-struct e)))
+    (t 0)))
+
+(defmacro exact-support-indices (e)
+  "Read E's support as indices, exiting COMPUTE-SUPPORT-VECTOR when it is too wide."
+  (let ((support (gensym "SUPPORT")))
+    `(let ((,support (support ,e)))
+       (when (eq ,support :wide) (return-from compute-support-vector :wide))
+       (support-list ,support))))
+
+(defun indices-under-binder (indices)
+  "Drop index zero and subtract one from the remaining loose indices."
+  (loop for index of-type fixnum in indices when (> index 0) collect (1- index)))
+
+(declaim (inline compute-support-vector))
+(defun compute-support-vector (e)
+  "Compute E's wide support as a sorted vector or the conservative :WIDE sentinel."
+  (support-from-indices
+   (expr-case e
+     (bvar (list (bvar-idx e)))
+     (app (merge-indices (exact-support-indices (app-fn e)) (exact-support-indices (app-arg e))))
+     (binder
+      (let ((dom (exact-support-indices (binder-dom e)))
+            (body (indices-under-binder (exact-support-indices (binder-body e)))))
+        (merge-indices dom body)))
+     (let-e
+      (let ((type (exact-support-indices (let-e-type e)))
+            (value (exact-support-indices (let-e-val e)))
+            (body (indices-under-binder (exact-support-indices (let-e-body e)))))
+        (merge-indices (merge-indices type value) body)))
+     (proj (exact-support-indices (proj-struct e)))
+     (t nil))))
+
 (defun compute-support (e)
+  "Compute E's support in mask or wide form according to its bound-variable range."
   (declare (type expr e))
-  (let ((bvr (expr-bvr e)))
-    (if (<= bvr +mask-bits+)
-        ;; Fast path: every child's support below a binder may still be wide
-        ;; (range BVR + 1), so binders go through SHIFTED.  A child's support
-        ;; is :WIDE when a term below it reads too many variables; it then
-        ;; stands for every index below the child's range.
-        (flet ((mask (x)
-                 (let ((s (support x)))
-                   (the fixnum
-                        (cond ((typep s 'fixnum) s)
-                              ((eq s :wide) (1- (ash 1 (the (integer 0 #.+mask-bits+) (expr-bvr x)))))
-                              (t (support-from-list (support-list s) +mask-bits+))))))
-               (shifted (x)
-                 (let ((s (support x)))
-                   (cond
-                     ((typep s 'fixnum) (ash s -1))
-                     ((eq s :wide) (1- (ash 1 (1- (the (integer 1 #.(1+ +mask-bits+)) (expr-bvr x))))))
-                     (t
-                       (let ((m 0))
-                         (declare (fixnum m))
-                         (dolist (i (support-list s) m)
-                           (when (< 0 (the fixnum i) (1+ +mask-bits+))
-                             (setf m (logior m (ash 1 (1- (the fixnum i)))))))))))))
-          (declare (ftype (function (expr) (values fixnum &optional)) mask shifted))
-          (expr-case e
-            (app (logior (mask (app-fn e)) (mask (app-arg e))))
-            (bvar (ash 1 (the (integer 0 #.(1- +mask-bits+)) (bvar-idx e))))
-            (binder (logior (mask (binder-dom e)) (shifted (binder-body e))))
-            (let-e (logior (mask (let-e-type e)) (mask (let-e-val e)) (shifted (let-e-body e))))
-            (proj (mask (proj-struct e)))
-            (t 0)))
-        (flet ((sl (x) (let ((s (support x))) (if (eq s :wide) (return-from compute-support :wide) (support-list s))))
-               (under (l) (loop for i in l when (> (the fixnum i) 0) collect (1- (the fixnum i)))))
-          (support-from-list
-           (typecase e
-             (bvar (list (bvar-idx e)))
-             (app (merge-indices (sl (app-fn e)) (sl (app-arg e))))
-             (binder (merge-indices (sl (binder-dom e)) (under (sl (binder-body e)))))
-             (let-e (merge-indices (merge-indices (sl (let-e-type e)) (sl (let-e-val e)))
-                                   (under (sl (let-e-body e)))))
-             (proj (sl (proj-struct e)))
-             (t '()))
-           bvr)))))
+  (if (<= (expr-bvr e) +mask-bits+) (compute-support-mask e) (compute-support-vector e)))
 
 (defun permanent-copy (v)
   "A copy of the vector V that lives as long as the imported terms: in the
 import arena, which the collector does not trace (so a heap object that
 only a term points to would be collected), or in the heap without one."
   (declare (simple-vector v))
-  (let ((imp clean::*import-arena*))
+  (let ((imp *import-arena*))
     (if (typep imp 'sb-vm:arena)
         ;; SBCL switches between an arena and the heap only.
         (let ((cur (sb-vm::thread-current-arena)))
@@ -110,6 +150,7 @@ only a term points to would be collected), or in the heap without one."
         (sb-vm:without-arena (copy-seq v)))))
 
 (defun store-support (e)
+  "Compute and cache E's support for the lifetime of the imported term."
   (let ((s (compute-support e)))
     ;; The term outlives a worker arena, so a wide support is copied.
     (setf (expr-checked-type e) (if (simple-vector-p s) (permanent-copy s) s))))
@@ -131,64 +172,92 @@ only a term points to would be collected), or in the heap without one."
 (defconstant +wide-floor+ 128)
 (defconstant +sparse+ 4)
 
+(defmacro fold-trim-slot ((buf index mask hash open multiplier dummy dummy-bits) value)
+  "Store VALUE if MASK's low bit is set and fold the slot into the frame hash."
+  (let ((v (gensym "VALUE")) (bits (gensym "BITS")))
+    `(if (oddp ,mask)
+         (let* ((,v ,value) (,bits (val-bits ,v)))
+           (raw-set ,buf ,index ,v)
+           (setf ,hash (hfold-k ,hash ,bits ,multiplier) ,open (logior ,open ,bits)))
+         (progn
+           (raw-set ,buf ,index ,dummy)
+           (setf ,hash (hfold-k ,hash ,dummy-bits ,multiplier))))))
+
+(defmacro fold-trim-run ((env index count mask) &body body)
+  "Walk ENV's linked run and consume one MASK bit per slot while executing BODY."
+  `(loop while (and (< ,index ,count) (/= 0 (env-depth ,env)))
+     do ,@body
+        (setf ,env (enode-tail (truly-the enode ,env)) ,mask (ash ,mask -1))
+        (incf ,index)))
+
+(defmacro fold-trim-frame ((env index count mask vals offset) &body body)
+  "Walk the frame below ENV's run, consuming one MASK bit for each visited slot."
+  `(when (< ,index ,count)
+     (let ((,vals (eframe-vals (truly-the eframe ,env))) (,offset ,index))
+       (declare (fixnum ,offset))
+       (loop while (< ,index ,count)
+         do ,@body
+            (setf ,mask (ash ,mask -1))
+            (incf ,index)))))
+
+(declaim (inline trim-frame-slot))
+(defun trim-frame-slot (vals index base)
+  "Return the value in the frame below BASE, or signal an unbound index."
+  (declare (simple-vector vals) (fixnum index base))
+  (let ((i (the fixnum (- index base))))
+    (if (< i (length vals)) (svref vals i) (unbound-bvar index))))
+
+(declaim (inline build-trimmed-frame compact-env-p))
+(defun build-trimmed-frame (env mask count)
+  "Copy retained mask slots and hash the resulting compact capture in one pass."
+  (declare (type env env) (fixnum count) (type (and fixnum unsigned-byte) mask))
+  (with-hk (k)
+    (let* ((buf **trim-buf**) (dummy **dummy**) (db (val-bits dummy))
+           (index 0) (hash count) (open-bits 0))
+      (declare (fixnum index) (type (unsigned-byte 64) hash)
+               (type (and fixnum unsigned-byte) db open-bits))
+      (fold-trim-run (env index count mask)
+        (fold-trim-slot (buf index mask hash open-bits k dummy db)
+          (enode-head (truly-the enode env))))
+      (fold-trim-frame (env index count mask vals base)
+        (fold-trim-slot (buf index mask hash open-bits k dummy db)
+          (truly-the val (trim-frame-slot vals index base))))
+      (mk-frame-hashed buf count (logbitp 0 open-bits) (hfin hash)))))
+
+(defun compact-env-p (env count size)
+  "Whether ENV already has exactly the retained contiguous slots."
+  (declare (type env env) (fixnum count size))
+  (and (= count size) (= (env-size env) size) (<= (env-depth env) +shallow+)))
+
 (defun trim-mask (env mask)
-  (declare (type env env) (fixnum mask))
-  (let ((n (integer-length mask)) (len (logcount mask)))
-    (declare (fixnum n len))
-    (when (and (= len n) (= (env-size env) n) (<= (env-depth env) +shallow+))
-      (return-from trim-mask env))
+  "Intern a compact environment retaining precisely MASK's selected slots."
+  (declare (type env env) (type (and fixnum unsigned-byte) mask))
+  (let ((size (integer-length mask)))
+    (declare (fixnum size))
+    (when (compact-env-p env (logcount mask) size) (return-from trim-mask env))
     (let* ((h (hash2 (env-id env) mask)) (cache **prune-cache**))
       (or (prune-cache-get cache h env mask)
-          ;; One walk down the run, then the frame below it, hashing as
-          ;; MK-FRAME does; OB gathers the OPEN bits.
-          (let* ((buf **trim-buf**) (dummy **dummy**) (db (val-bits dummy)) (ob 0)
-                 (e env) (j 0) (k (hk)) (acc n) (mm mask))
-            ;; MM is MASK shifted right by J.
-            (declare (fixnum j) (type env e) (type (unsigned-byte 64) k acc)
-                     (type (and fixnum unsigned-byte) db ob mm))
+          (progn
             (stat :prune-miss)
-            (loop while (and (< j n) (/= 0 (env-depth e)))
-                  do (if (oddp mm)
-                         (let* ((v (enode-head (truly-the enode e))) (b (val-bits v)))
-                           (raw-set buf j v)
-                           (setf acc (hfold-k acc b k) ob (logior ob b)))
-                         (progn (raw-set buf j dummy)
-                                (setf acc (hfold-k acc db k))))
-                     (setf e (enode-tail (truly-the enode e)) mm (ash mm -1))
-                     (incf j))
-            (when (< j n)
-              (let ((vals (eframe-vals (truly-the eframe e))) (j0 j))
-                (declare (fixnum j0))
-                (loop while (< j n)
-                      do (if (oddp mm)
-                             (let ((i (- j j0)))
-                               (declare (fixnum i))
-                               (let* ((v (if (< i (length vals)) (svref vals i) (unbound-bvar j)))
-                                      (b (val-bits (truly-the val v))))
-                                 (raw-set buf j v)
-                                 (setf acc (hfold-k acc b k) ob (logior ob b))))
-                             (progn (raw-set buf j dummy)
-                                    (setf acc (hfold-k acc db k))))
-                         (setf mm (ash mm -1))
-                         (incf j))))
-            (prune-cache-put cache h env mask
-                             (mk-frame-hashed buf n (logbitp 0 ob) (hfin acc))))))))
+            (prune-cache-put cache h env mask (build-trimmed-frame env mask size)))))))
 
 (defun trim-wide (env idx)
+  "Keep only the exact wide support IDX, unless the result would be too sparse."
   (declare (type env env) (simple-vector idx))
   (let* ((len (length idx)) (n (1+ (the fixnum (svref idx (1- len))))))
     (declare (fixnum len n))
     (when (or (and (>= n +wide-floor+) (> n (* +sparse+ len)))
-              (and (= len n) (= (env-size env) n) (<= (env-depth env) +shallow+)))
+              (compact-env-p env len n))
       (return-from trim-wide env))
     (let ((buf (make-array n :initial-element **dummy**)) (open nil))
       (loop for j across idx
-            do (let ((v (env-get env j)))
-                 (raw-set buf j v)
-                 (when (vopen v) (setf open t))))
+        do (let ((v (env-get env j)))
+             (raw-set buf j v)
+             (when (vopen v) (setf open t))))
       (mk-frame buf n open))))
 
 (defun trim (env e)
+  "Keep only the environment slots that E may read."
   (stat :trim)
   (let ((s (support e)))
     (cond ((eql s 0) **empty-env**)
@@ -206,6 +275,7 @@ only a term points to would be collected), or in the heap without one."
 
 (declaim (inline ev))
 (defun ev (env sub e)
+  "Evaluate E in environment ENV with universe substitution SUB."
   (if (bvar-p e)
       (env-get env (bvar-idx e))
       (ev-compound env sub e)))
@@ -214,15 +284,17 @@ only a term points to would be collected), or in the heap without one."
   "Run BODY with J bound to each index of the support S (not :WIDE), increasing."
   (let ((m (gensym)) (ss (gensym)))
     `(let ((,ss ,s))
-       (if (typep ,ss 'fixnum)
-           (let ((,m ,ss))
-             (declare (type (unsigned-byte #.+mask-bits+) ,m))
-             (loop while (/= ,m 0)
-                   do (let ((,j (1- (integer-length (logand ,m (- ,m))))))
-                        (declare (fixnum ,j))
-                        (setf ,m (logand ,m (1- ,m)))
-                        ,@body)))
-           (loop for ,j of-type fixnum across (the simple-vector ,ss) do (progn ,@body))))))
+       (cond
+         ((typep ,ss 'fixnum)
+          (let ((,m ,ss))
+            (declare (type (unsigned-byte #.+mask-bits+) ,m))
+            (loop while (/= ,m 0)
+              do
+              (let ((,j (1- (integer-length (logand ,m (- ,m))))))
+                (declare (fixnum ,j))
+                (setf ,m (logand ,m (1- ,m)))
+                ,@body))))
+         (t (loop for ,j of-type fixnum across (the simple-vector ,ss) do (progn ,@body)))))))
 
 (declaim (inline env-seek))
 (defun env-seek (e at j)
@@ -236,42 +308,53 @@ cursor (environment and its index) to continue from."
              (loop repeat k do (setf e (enode-tail (truly-the enode e))))
              (return (values (enode-head (truly-the enode e)) e j)))
             ((/= d 0) (setf e (enode-base (truly-the enode e)) at (+ at d)))
-            (t (let ((vals (eframe-vals (truly-the eframe e))))
-                 (return (values (if (< k (length vals)) (svref vals k) nil) e at))))))))
+            (t
+             (let ((vals (eframe-vals (truly-the eframe e))))
+               (return (values (and (< k (length vals)) (svref vals k)) e at))))))))
 
-(defun agree (a b s)
-  "Whether environments A and B hold the same value at every index of S.
-Past a suffix they share, every later index agrees once the last is in range."
-  (declare (type env a b))
-  (when (eq s :wide) (return-from agree nil))
-  ;; Every index in both runs: walk them in step.  A node is at its run's
-  ;; depth minus the steps taken, so the walk never leaves the runs.
-  (when (typep s 'fixnum)
-    (let ((m s) (max (1- (integer-length s))))
-      (declare (type (unsigned-byte #.+mask-bits+) m) (fixnum max))
-      (when (and (< max (env-depth a)) (< max (env-depth b)))
-        (loop
-          (when (eq a b) (return-from agree t))
-          (when (and (oddp m)
-                     (not (eq (enode-head (truly-the enode a)) (enode-head (truly-the enode b)))))
-            (return-from agree nil))
-          (setf m (ash m -1))
-          (when (= m 0) (return-from agree t))
-          (setf a (enode-tail (truly-the enode a)) b (enode-tail (truly-the enode b)))))))
-  (let ((ia 0) (ib 0)
-        (max (if (typep s 'fixnum) (1- (integer-length s)) (svref s (1- (length s))))))
-    (declare (fixnum ia ib max))
-    (do-support (j s)
-      (when (and (= ia ib) (eq a b)) (return-from agree (< (- max ia) (env-size a))))
+(declaim (inline agree-mask-runs agree-by-seeking))
+(defun agree-mask-runs (a b mask)
+  "Compare masked slots already known to lie inside both linked runs."
+  (declare (type env a b) (type (unsigned-byte #.+mask-bits+) mask))
+  (loop
+    (when (eq a b) (return t))
+    (when (and (oddp mask)
+               (not (eq (enode-head (truly-the enode a)) (enode-head (truly-the enode b)))))
+      (return nil))
+    (setf mask (ash mask -1))
+    (when (= mask 0) (return t))
+    (setf a (enode-tail (truly-the enode a)) b (enode-tail (truly-the enode b)))))
+
+(defun agree-by-seeking (a b support last)
+  "Compare selected slots using cursors that can cross from runs into frames."
+  (declare (type env a b) (fixnum last))
+  (let ((ia 0) (ib 0))
+    (declare (fixnum ia ib))
+    (do-support (j support)
+      (when (and (= ia ib) (eq a b)) (return-from agree-by-seeking (< (- last ia) (env-size a))))
       (multiple-value-bind (x a1 ia1) (env-seek a ia j)
         (multiple-value-bind (y b1 ib1) (env-seek b ib j)
-          (unless (and x (eq x y)) (return-from agree nil))
+          (unless (and x (eq x y)) (return-from agree-by-seeking nil))
           (setf a a1 ia ia1 b b1 ib ib1))))
     t))
+
+(defun agree (a b support)
+  "Whether both environments contain the same value at every supported index."
+  (declare (type env a b))
+  (cond
+    ((eq support :wide) nil)
+    ((eql support 0) t)
+    ((typep support 'fixnum)
+     (let ((last (the fixnum (1- (integer-length support)))))
+       (if (and (< last (env-depth a)) (< last (env-depth b)))
+           (agree-mask-runs a b support)
+           (agree-by-seeking a b support last))))
+    (t (agree-by-seeking a b support (svref support (1- (length (the simple-vector support))))))))
 
 
 (declaim (ftype (function (env sub expr (and fixnum unsigned-byte)) val) ev-open-miss))
 (defun ev-closed-miss (sub e h)
+  "Evaluate closed E on a cache miss and store it under H and SUB."
   (declare (type (and fixnum unsigned-byte) h))
   (stat :ev-closed-miss)
   (eval-closed-put **eval-closed** h e sub (ev-miss **empty-env** sub e)))
@@ -295,9 +378,11 @@ Past a suffix they share, every later index agrees once the last is in range."
              (the (and fixnum unsigned-byte) (expr-hash ,e)))))
 
 (defmacro closed-expr-hash (sub e)
+  "Build the closed-expression memo hash of SUB and E."
   `(memo-expr-hash (sub-prefix ,sub) ,e))
 
 (defmacro open-expr-hash (env sub e)
+  "Build the open-expression memo hash of ENV, SUB and E."
   `(memo-expr-hash (env-prefix (sub-prefix ,sub) ,env) ,e))
 
 (defmacro ev-closed-memo (sub e h)
@@ -327,6 +412,7 @@ Past a suffix they share, every later index agrees once the last is in range."
   `(if (bvar-p ,e) (env-get ,env (bvar-idx ,e)) (ev-memo ,env ,sub ,e ,cp ,op)))
 
 (defun ev-compound (env sub e)
+  "Evaluate a non-variable expression with the appropriate memo key."
   (with-hk (%k)
     (let ((cp (sub-prefix sub %k)))
       (ev-memo env sub e cp (env-prefix cp env %k)))))
@@ -335,60 +421,76 @@ Past a suffix they share, every later index agrees once the last is in range."
 (declaim (ftype (function (env sub app) val) ev-app)
          (ftype (function (val val) val) apply1)
          (inline ev-app))
+(declaim (inline evaluate-spine-arguments))
+(defun evaluate-spine-arguments (env sub e stk base end cp op)
+  "Evaluate a spine's arguments right to left, returning its unevaluated head."
+  (declare (simple-vector stk) (fixnum base end) (type (and fixnum unsigned-byte) cp op))
+  (loop for i of-type fixnum from (1- end) downto base
+    do (let* ((arg (app-arg (truly-the app e))) (value (ev-inline env sub arg cp op)))
+         (raw-set stk i value)
+         (setf e (app-fn (truly-the app e)))))
+  e)
+
 (defun ev-app (env sub e)
+  "Evaluate application E using the argument stack."
   (declare (type app e))
   (with-args (stk base end (get-app-num-args e))
-    (with-hk (%hk)
-      (let* ((x e) (cp (sub-prefix sub %hk)) (op (env-prefix cp env %hk)))
-        ;; Arguments are evaluated last to first, as the spine is walked.
-        (loop for i of-type fixnum from (1- end) downto base
-              do (let ((a (app-arg (truly-the app x))))
-                   ;; The value first: STK and I need not survive a miss's call.
-                   (let ((v (ev-inline env sub a cp op)))
-                     (raw-set stk i v))
-                   (setf x (app-fn (truly-the app x)))))
-        ;; X is the head now.  A neutral head takes the arguments at once.
-        (let ((fv (ev-inline env sub x cp op)))
-          (if (neutral-p fv)
-              (mk-app fv stk base end)
-              (apply-args fv stk base end)))))))
+    (with-hk (k)
+      (let* ((cp (sub-prefix sub k)) (op (env-prefix cp env k))
+             (head (evaluate-spine-arguments env sub e stk base end cp op))
+             (value (ev-inline env sub head cp op)))
+        (if (neutral-p value) (mk-app value stk base end) (apply-args value stk base end))))))
+
+(declaim (inline eval-projected-app))
+(defun eval-projected-app (env sub e)
+  "Reuse an application value under an environment that agrees on its support."
+  (let* ((vec **eval-proj**) (mask (1- (ash 1 +eval-proj-bits+)))
+         (index (* 4 (logand (hash2 (expr-hash e) (sub-id sub)) mask))))
+    (declare (fixnum index))
+    (stat :eproj)
+    (when (and (eq (svref vec index) e) (eq (svref vec (+ index 1)) sub)
+               (agree (svref vec (+ index 2)) env (support e)))
+      (stat :eproj-hit)
+      (return-from eval-projected-app (svref vec (+ index 3))))
+    (tick)
+    (let ((value (ev-app env sub e)))
+      (raw-set vec index e)
+      (raw-set vec (+ index 1) sub)
+      (raw-set vec (+ index 2) env)
+      (raw-set vec (+ index 3) value)
+      value)))
 
 (defun ev-open-miss (env sub e h)
-  "Evaluate the open term E on a memo miss.  An application evaluated last in
-an environment that agrees with ENV on every slot E reads has the same value."
+  "Evaluate open E on a raw memo miss and remember its value under H."
   (declare (type (and fixnum unsigned-byte) h))
-  (if (app-p e)
-      (let* ((vec **eval-proj**)
-             (b (* 4 (logand (hash2 (expr-hash e) (sub-id sub)) (1- (ash 1 +eval-proj-bits+))))))
-        (declare (fixnum b))
-        (stat :eproj)
-        (if (and (eq (svref vec b) e) (eq (svref vec (+ b 1)) sub)
-                 (agree (svref vec (+ b 2)) env (support e)))
-            (let ((v (svref vec (+ b 3))))
-              (stat :eproj-hit)
-              (eval-open-put **eval-open** h e sub env v))
-            (let ((v (progn (tick) (ev-app env sub e))))
-              (raw-set vec b e)
-              (raw-set vec (+ b 1) sub)
-              (raw-set vec (+ b 2) env)
-              (raw-set vec (+ b 3) v)
-              (eval-open-put **eval-open** h e sub env v))))
-      (eval-open-put **eval-open** h e sub env (ev-miss env sub e))))
+  (let ((value (if (app-p e) (eval-projected-app env sub e) (ev-miss env sub e))))
+    (eval-open-put **eval-open** h e sub env value)))
+
+(declaim (inline ev-lambda ev-pi))
+(defun ev-lambda (env sub e)
+  "Close a lambda over its supported environment, delaying its domain."
+  (let ((env (trim env e)))
+    (mk-lam (mk-lazy env sub (binder-dom e)) env sub (binder-body e) nil)))
+
+(defun ev-pi (env sub e)
+  "Evaluate a Pi domain and close its codomain over its supported environment."
+  (let* ((env (trim env e)) (domain (ev env sub (binder-dom e))))
+    (mk-pi domain env sub (binder-body e) nil)))
 
 (defun ev-miss (env sub e)
+  "Evaluate uncached expression E, trimming binder environments as needed."
   (declare (notinline ev-app))
   (tick)
   (expr-case e
     (app (ev-app env sub e))
-    (lam (let ((env (trim env e)))
-           (mk-lam (mk-lazy env sub (binder-dom e)) env sub (binder-body e) nil)))
-    (pi (let* ((env (trim env e)) (d (ev env sub (binder-dom e))))
-          (mk-pi d env sub (binder-body e) nil)))
+    (lam (ev-lambda env sub e))
+    (pi (ev-pi env sub e))
     (const (konst (const-name e) (subst-levels (const-levels e) sub)))
     (sort (mk-sort (subst-level (sort-level e) sub)))
     (proj (do-proj (proj-sname e) (proj-idx e) (ev env sub (proj-struct e))))
-    (let-e (let ((v (ev env sub (let-e-val e))))
-             (ev (env-push env v) sub (let-e-body e))))
+    (let-e
+     (let ((v (ev env sub (let-e-val e))))
+       (ev (env-push env v) sub (let-e-body e))))
     (natlit (mk-nat (natlit-val e)))
     (strlit (mk-str (strlit-val e)))
     (bvar (env-get env (bvar-idx e)))
@@ -406,10 +508,11 @@ an environment that agrees with ENV on every slot E reads has the same value."
   (mk-proj-head sname idx s))
 
 (defun force (l)
+  "Evaluate and memoize lazy value L."
   (declare (type lazy l))
   (or (lazy-val l)
-      (setf (lazy-val l) (let ((env (lazy-env l)) (sub (lazy-sub l)) (e (lazy-expr l)))
-                           (ev-inline env sub e (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))
+      (let ((env (lazy-env l)) (sub (lazy-sub l)) (e (lazy-expr l)))
+        (setf (lazy-val l) (ev-inline env sub e (sub-prefix sub) (env-prefix (sub-prefix sub) env))))))
 
 (defun inst (env sub body typed x)
   "The body of a closure at X."
@@ -423,18 +526,21 @@ an environment that agrees with ENV on every slot E reads has the same value."
          (if typed
              (locally (declare (notinline infer)) (infer **empty-env** sub body :only))
              (ev-closed-memo sub body (closed-expr-hash sub body))))
-        (t (let ((env (env-push env x)))
-             (if typed
-                 (locally (declare (notinline infer)) (infer env sub body :only))
-                 (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))))
+        (t
+         (let ((env (env-push env x)))
+           (if typed
+               (locally (declare (notinline infer)) (infer env sub body :only))
+               (ev-inline env sub body (sub-prefix sub) (env-prefix (sub-prefix sub) env)))))))
 
 (declaim (inline inst-pi))
 (defun inst-pi (p x)
+  "Instantiate the codomain of Pi value P at X."
   (declare (type vpi p))
   (inst (vpi-env p) (vpi-sub p) (vpi-body p) (vpi-typed p) x))
 
 (declaim (inline inst-lam))
 (defun inst-lam (l x)
+  "Instantiate lambda L's body at value X."
   (declare (type vlam l) (type val x))
   (inst (vlam-env l) (vlam-sub l) (vlam-body l) (vlam-typed l) x))
 
@@ -445,11 +551,9 @@ an environment that agrees with ENV on every slot E reads has the same value."
       (values (inst-lam l (svref args i)) (1+ i))
       (let ((env (vlam-env l)) (body (vlam-body l)))
         (loop while (and (< (1+ i) end) (lam-p body))
-              do (setf env (if (= 0 (expr-bvr body))
-                               **empty-env**
-                               (env-push env (svref args i)))
-                       body (binder-body (truly-the lam body)))
-                 (incf i))
+          do (setf env (if (= 0 (expr-bvr body)) **empty-env** (env-push env (svref args i))))
+             (setf body (binder-body (truly-the lam body)))
+             (incf i))
         (values (inst env (vlam-sub l) body nil (svref args i)) (1+ i)))))
 
 (defun apply-args (f args start end)
@@ -466,6 +570,7 @@ an environment that agrees with ENV on every slot E reads has the same value."
               (t (kfail "function expected")))))))
 
 (defun apply1 (f x)
+  "Apply F to one value X without allocating an argument vector."
   (if (= (vkind f) +lam+)
       (inst-lam (truly-the vlam f) x)
       (with-args (stk base end 1)
@@ -473,6 +578,7 @@ an environment that agrees with ENV on every slot E reads has the same value."
         (apply-args f stk base end))))
 
 (defun apply-vec (f args)
+  "Apply F to every argument in the simple vector ARGS."
   (declare (simple-vector args))
   (apply-args f args 0 (length args)))
 
@@ -484,5 +590,5 @@ an environment that agrees with ENV on every slot E reads has the same value."
         (unless c (kfail "unknown constant '~A'" (name-to-string (vconst-name h))))
         (unless (= (length (vconst-levels h)) (length (cinfo-lparams c)))
           (kfail "incorrect number of universe levels for ~A" (name-to-string (vconst-name h))))
-        (setf (val-ty h) (ev **empty-env** (mk-sub (cinfo-lparams c) (vconst-levels h))
-                             (cinfo-type c))))))
+        (let ((sub (mk-sub (cinfo-lparams c) (vconst-levels h))))
+          (setf (val-ty h) (ev **empty-env** sub (cinfo-type c)))))))

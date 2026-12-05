@@ -3,13 +3,12 @@
 ;;;; The entry point is (lean:check "file.ndjson") in a REPL; the executable
 ;;;; build/clean runs the same checker from the command line (src/cli/main.lisp).
 
-(defpackage #:clean
-  (:nicknames #:lean)
+(defpackage #:clean/src/shared/package
   (:use #:common-lisp)
-  (:shadow #:sort #:pi)
-  (:export #:check))
+  (:export #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration #:kernel-error #:kernel-error-message
+    #:kfail #:mix #:nat= #:reject-declaration))
 
-(in-package #:clean)
+(in-package #:clean/src/shared/package)
 
 (defvar *import-arena* nil)
 
@@ -18,11 +17,8 @@
 ;;; its own (speed 3) (safety 0) (debug 0).  Inputs are validated explicitly
 ;;; (KFAIL); safety 0 drops the implicit type and bounds checks, which cut the
 ;;; instructions of a Std check by 8.5% and its cycles by 4%.
-(declaim (optimize (speed 3)
-                   (safety 0)
-                   (debug 0)
-                   (space 0)
-                   (compilation-speed 0)))
+(declaim (optimize (speed 3) (safety 0) (debug 0)
+          (space 0) (compilation-speed 0)))
 
 (define-condition kernel-error (error)
   ((message :initarg :message :reader kernel-error-message))
@@ -31,10 +27,12 @@
 (define-condition invalid-declaration (kernel-error) ())
 
 (defun reject-declaration (fmt &rest args)
+  "Reject a declaration with a message formatted from FMT and ARGS."
   (error 'invalid-declaration :message (apply #'format nil fmt args)))
 
 (declaim (ftype (function (t &rest t) nil) kfail)) ; never returns
 (defun kfail (fmt &rest args)
+  "Signal a kernel error with a message formatted from FMT and ARGS."
   (error 'kernel-error :message (apply #'format nil fmt args)))
 
 (declaim (inline mix))
@@ -71,4 +69,6 @@ about it are muffled."
         (dolist (a (rest args) r)
           (setf r `(the fixnum (+ ,r (the fixnum ,a))))))))
 
-(defmacro while (test &body body) `(loop (unless ,test (return)) ,@body))
+(defmacro while (test &body body)
+  "Evaluate BODY repeatedly while TEST is true."
+  `(loop (unless ,test (return)) ,@body))

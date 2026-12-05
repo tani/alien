@@ -1,4 +1,28 @@
-(in-package #:clean-nbe)
+(defpackage #:clean/src/nbe/whnf
+  (:use #:common-lisp)
+  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic)
+  (:import-from #:clean/src/shared/name #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat*
+    #:*n-list-cons* #:*n-list-nil* #:*n-nat-succ* #:*n-nat-zero* #:*n-quot-mk* #:*n-string-oflist* #:name
+    #:name-hash #:name-nat-op #:name-prefix)
+  (:import-from #:clean/src/shared/level #:*level-zero*)
+  (:import-from #:clean/src/shared/expr #:truly-the)
+  (:import-from #:clean/src/shared/env #:cinfo #:cinfo-ctors #:cinfo-hints #:cinfo-k #:cinfo-kind #:cinfo-lparams
+    #:cinfo-name #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams
+    #:cinfo-quot-kind #:cinfo-rules #:cinfo-value #:find-const #:is-structure-like #:rec-rule-ctor
+    #:rec-rule-nfields #:rec-rule-rhs)
+  (:import-from #:clean/src/inductive/tc #:rec-major-induct)
+  (:import-from #:clean/src/nbe/package #:def-eq #:derive #:derive-check #:fire #:is-prop #:vtype)
+  (:import-from #:clean/src/nbe/value #:**deriving** #:**empty-env** #:**rec-inducts** #:**rec-rules** #:+app+
+    #:+const+ #:+local+ #:+nat+ #:+proj+ #:+str+ #:args-of #:hash3 #:head-of #:konst #:levels-hash #:mk-nat
+    #:mk-proj-head #:mk-sub #:nargs #:neutral-p #:rec-inducts-get #:rec-inducts-put #:rec-rules-get
+    #:rec-rules-put #:stat #:tick #:val #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta
+    #:vconst-hot #:vconst-levels #:vconst-name #:vkind #:vlocal #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf
+    #:vneu-wc #:vneu-wh #:vopen #:vproj #:vproj-idx #:vproj-struct #:vstr #:vstr-s)
+  (:import-from #:clean/src/nbe/eval #:apply-args #:apply-vec #:apply1 #:do-proj #:ev)
+  (:export #:*derive-checking* #:const-body #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
+    #:structure-ctor #:unfold #:unfold-plain #:whnf #:whnf-core))
+
+(in-package #:clean/src/nbe/whnf)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Weak head normal forms of values.
@@ -11,6 +35,7 @@
 
 (declaim (inline stuck-local-p))
 (defun stuck-local-p (h)
+  "Whether H is a neutral local without a let-bound value."
   (and (= (vkind h) +local+) (null (vlocal-value (truly-the vlocal h)))))
 
 (defun whnf-core (v)
@@ -21,42 +46,62 @@
           (let ((h (head-of v)))
             (if (stuck-local-p h) v (whnf-core-miss v h))))))
 
+(declaim (inline whnf-core-step))
+(defun whnf-core-step (v head)
+  "Perform a recursor, projection or let-variable step at the neutral head."
+  (declare (type vneu v head))
+  (let ((kind (vkind head)))
+    (cond
+      ((= kind +const+)
+       (let ((result (reduce-rec (truly-the vconst head) (args-of v))))
+         (if result (whnf-core result) v)))
+      ((= kind +proj+)
+       (let ((field (reduce-proj (vproj-idx head) (vproj-struct head))))
+         (if field (whnf-core (apply-vec field (args-of v))) v)))
+      (t (whnf-core (apply-vec (vlocal-value (truly-the vlocal head)) (args-of v)))))))
+
 (defun whnf-core-miss (v h)
+  "Compute and memoize the non-delta weak-head normal form of V."
   (declare (type vneu v h))
   (tick)
   (stat :whnf-core-miss)
-  (let ((r (let ((k (vkind h)))
-             (cond ((= k +const+)
-                    (let ((r (reduce-rec (truly-the vconst h) (args-of v))))
-                      (if r (whnf-core r) v)))
-                   ((= k +proj+)
-                    (let ((f (reduce-proj (vproj-idx (truly-the vproj h)) (vproj-struct (truly-the vproj h)))))
-                      (if f (whnf-core (apply-vec f (args-of v))) v)))
-                   (t (whnf-core (apply-vec (vlocal-value (truly-the vlocal h)) (args-of v))))))))
-    (setf (vneu-wc v) r)))
+  (setf (vneu-wc v) (whnf-core-step v h)))
+
+(declaim (inline cache-whnf-path finish-whnf whnf-uncached))
+(defun cache-whnf-path (path result)
+  "Store RESULT as the weak-head normal form of every neutral value in PATH."
+  (dolist (v path result)
+    (when (neutral-p v) (setf (vneu-wh (truly-the vneu v)) result))))
+
+(defun finish-whnf (v path result)
+  "Cache the final value and the earlier unfoldings without consing a final path cell."
+  (when (neutral-p v) (setf (vneu-wh (truly-the vneu v)) result))
+  (cache-whnf-path path result))
+
+(defun whnf-uncached (v)
+  "Reduce V until it is stuck, memoizing traversed values except during a blocked derivation."
+  (stat :whnf-miss)
+  (let ((path nil))
+    (loop
+      (tick)
+      (when (and path (neutral-p v))
+        (let ((memo (vneu-wh (truly-the vneu v))))
+          (when memo (return (cache-whnf-path path memo)))))
+      (let* ((core (whnf-core v)) (literal (reduce-nat core)))
+        (when literal (return (finish-whnf v path literal)))
+        ;; A rule leaves Nat operations on open locals for literal arithmetic.
+        (when (and **deriving** (opaque-nat-p core)) (return core))
+        (let ((unfolded (unfold-whnf core)))
+          (unless unfolded (return (finish-whnf v path core)))
+          (push v path)
+          (setf v unfolded))))))
 
 (defun whnf (v)
+  "Reduce V by core steps, literal arithmetic and unfolding to weak-head normal form."
   (if (< (vkind v) +const+)
       v
       (or (vneu-wh (truly-the vneu v))
-          (if (stuck-local-p (head-of v))
-              v
-              (let ((path '()) (x v) (r nil))
-            (stat :whnf-miss)
-            (loop
-              (tick)
-              (let ((m (and (neutral-p x) (vneu-wh (truly-the vneu x)))))
-                (when m (setf r m) (return)))
-              (push x path)
-              (let* ((x1 (whnf-core x)) (n (reduce-nat x1)))
-                (when n (setf r n) (return))
-                ;; While deriving, Nat operations on locals stay folded: the
-                ;; rule leaves them to literal arithmetic.  Nothing is memoized.
-                (when (and **deriving** (opaque-nat-p x1)) (return-from whnf x1))
-                (let ((u (unfold-whnf x1)))
-                  (if u (setf x u) (progn (setf r x1) (return))))))
-            (dolist (p path) (when (neutral-p p) (setf (vneu-wh (truly-the vneu p)) r)))
-            r)))))
+          (if (stuck-local-p (head-of v)) v (whnf-uncached v)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Delta
@@ -66,13 +111,14 @@
 ;;; checks declarations in order, and its kind and parameters never change.
 
 (defun unfoldable-miss (h)
+  "Look up H's unfoldable declaration and memoize it once H is visible."
   (declare (type vconst h))
   (let ((c (find-const (vconst-name h))))
-    (and c
-         (setf (vconst-delta h)
-               (and (member (cinfo-kind c) '(:def :thm))
-                    (= (length (cinfo-lparams c)) (length (vconst-levels h)))
-                    c)))))
+    (when c
+      (setf (vconst-delta h)
+        (and (member (cinfo-kind c) '(:def :thm))
+             (= (length (cinfo-lparams c)) (length (vconst-levels h)))
+             c)))))
 
 (declaim (inline unfoldable delta-hint))
 (defun unfoldable (h)
@@ -82,9 +128,11 @@
          (if (eql d 0) (unfoldable-miss h) d))))
 
 (defun delta-hint (v)
+  "Return the unfolding hint for the head of V, when it is unfoldable."
   (let ((c (unfoldable (head-of v)))) (and c (cinfo-hints c))))
 
 (defun const-body (h c)
+  "Evaluate and memoize constant H's body at H's universe arguments."
   (declare (type vconst h))
   (let ((b (vconst-body h)))
     (if (eql b 0)
@@ -95,6 +143,7 @@
 
 (declaim (inline count-unfolding))
 (defun count-unfolding (h)
+  "Count an unfolding of H outside rule exploration."
   (declare (type vconst h))
   (let ((n (vconst-hot h)))
     (when (and (typep n 'fixnum) (not **deriving**))
@@ -107,18 +156,22 @@
   (let ((b (const-body h c)))
     (if (= (vkind v) +app+) (apply-vec b (vapp-args v)) b)))
 
+(declaim (inline unfold-miss))
+(defun unfold-miss (v)
+  "Unfold an uncached neutral value by its definition only."
+  (let* ((head (head-of v)) (definition (unfoldable head)))
+    (when definition
+      (count-unfolding head)
+      (unfold-plain v head definition))))
+
 (defun unfold (v)
   "V with its head definition unfolded, or NIL."
   (if (< (vkind v) +const+)
       nil
-      (let ((m (vneu-uf (truly-the vneu v))))
-        (if (eql m 0)
-            (setf (vneu-uf v)
-                  (let* ((h (head-of v)) (c (unfoldable h)))
-                    (and c (progn
-                             (count-unfolding h)
-                             (unfold-plain v h c)))))
-            m))))
+      (let ((memo (vneu-uf (truly-the vneu v))))
+        (if (eql memo 0)
+            (setf (vneu-uf v) (unfold-miss v))
+            memo))))
 
 ;;; Derived rules (derive.lisp).  A definition unfolded +HOT+ times gets a
 ;;; rule that may jump several steps at once.  Only WHNF fires rules: lazy
@@ -126,6 +179,7 @@
 ;;; is not kept as V's unfolding for the same reason.
 
 (defun opaque-nat-p (v)
+  "Whether V is an open Nat operation that rule exploration must leave folded."
   (and (vopen v) (>= (vkind v) +const+)
        (let ((h (head-of v)))
          (and (= (vkind h) +const+) (name-nat-op (vconst-name (truly-the vconst h)))))))
@@ -134,7 +188,7 @@
   "Whether N is a Nat primitive or one of its auxiliaries, which a rule would
 evaluate structurally where literal arithmetic declined."
   (or (name-nat-op n)
-      (let ((p (clean::name-prefix n))) (and (typep p 'name) (name-nat-op p)))))
+      (let ((p (name-prefix n))) (and (typep p 'name) (name-nat-op p)))))
 
 ;; DERIVE-CHECK binds this while comparing against plain unfolding, so its
 ;; reference cannot recursively fire the rule being checked (or another one).
@@ -152,24 +206,29 @@ evaluate structurally where literal arithmetic declined."
                (setf (vconst-hot h) (or r :never))
                r)))))
 
+(declaim (inline try-hot-rule unfold-whnf-miss))
+(defun try-hot-rule (v h c)
+  "Try the derived unfolding of V's head H, leaving the plain unfolding memo alone."
+  (let ((rule (hot-rule h c)))
+    (when rule
+      #-nbe-derivecheck (fire rule (args-of v))
+      #+nbe-derivecheck (derive-check v h c (fire rule (args-of v))))))
+
+(defun unfold-whnf-miss (v)
+  "Unfold V, caching only the plain fallback when no derived rule fires."
+  (let* ((head (head-of v)) (definition (unfoldable head)))
+    (if definition
+        (progn
+          (count-unfolding head)
+          (or (try-hot-rule v head definition)
+              (setf (vneu-uf v) (unfold-plain v head definition))))
+        (setf (vneu-uf v) nil))))
+
 (defun unfold-whnf (v)
-  "V unfolded one step for WHNF: by the plain unfolding when known, else by
-its head's derived rule when that fires, else by plain unfolding."
-  (if (< (vkind v) +const+)
-      nil
-      (let ((m (vneu-uf (truly-the vneu v))))
-        (if (eql m 0)
-            (let* ((h (head-of v)) (c (unfoldable h)))
-              (if (null c)
-                  (setf (vneu-uf v) nil)
-                  (progn
-                    (count-unfolding h)
-                    (let ((rule (hot-rule h c)))
-                      (or (and rule
-                               #-nbe-derivecheck (fire rule (args-of v))
-                               #+nbe-derivecheck (derive-check v h c (fire rule (args-of v))))
-                          (setf (vneu-uf v) (unfold-plain v h c)))))))
-            m))))
+  "Unfold neutral V by its memo, derived rule, or head definition."
+  (when (>= (vkind v) +const+)
+    (let ((memo (vneu-uf (truly-the vneu v))))
+      (if (eql memo 0) (unfold-whnf-miss v) memo))))
 
 ;;; ------------------------------------------------------------------
 ;;; Projections, recursors and quotients
@@ -181,6 +240,7 @@ its head's derived rule when that fires, else by plain unfolding."
          (and c (eq (cinfo-kind c) :ctor) c))))
 
 (defun reduce-proj (idx s)
+  "Reduce projection IDX of subject S once its constructor is visible."
   (declare (fixnum idx))
   (let ((c (whnf s)))
     (when (= (vkind c) +str+) (setf c (whnf (str-to-ctor c))))
@@ -190,6 +250,7 @@ its head's derived rule when that fires, else by plain unfolding."
           (when (< i (length args)) (svref args i)))))))
 
 (defun reduce-rec (h args)
+  "Try to reduce the inductive or quotient recursor headed by H."
   (declare (type vconst h) (simple-vector args))
   (let ((c (find-const (vconst-name h))))
     (when c
@@ -198,6 +259,7 @@ its head's derived rule when that fires, else by plain unfolding."
         (:quot (reduce-quot c args))))))
 
 (defun reduce-quot (c args)
+  "Reduce a quotient recursor around a visible Quot.mk application."
   (declare (simple-vector args))
   (let ((mk-pos (case (cinfo-quot-kind c) (:lift 5) (:ind 4) (t (return-from reduce-quot nil)))))
     (declare (fixnum mk-pos))
@@ -213,7 +275,7 @@ its head's derived rule when that fires, else by plain unfolding."
     (let ((r (rec-inducts-get tab h n)))
       (if r
           (if (eq r :none) nil r)
-          (let ((i (clean::rec-major-induct rec)))
+          (let ((i (rec-major-induct rec)))
             (rec-inducts-put tab h n (or i :none))
             i)))))
 
@@ -223,164 +285,205 @@ its head's derived rule when that fires, else by plain unfolding."
        (find-const (first (cinfo-ctors (find-const ind))))))
 
 (defun rule-rhs (rec idx rule levels)
+  "Evaluate or retrieve recursor rule IDX's right-hand side at LEVELS."
   (declare (fixnum idx))
   (let* ((n (cinfo-name rec)) (h (hash3 (name-hash n) idx (levels-hash levels))))
     (or (rec-rules-get **rec-rules** h n idx levels)
-        (rec-rules-put **rec-rules** h n idx levels
-                       (ev **empty-env** (mk-sub (cinfo-lparams rec) levels) (rec-rule-rhs rule))))))
+        (let ((rhs (ev **empty-env** (mk-sub (cinfo-lparams rec) levels) (rec-rule-rhs rule))))
+          (rec-rules-put **rec-rules** h n idx levels rhs)))))
+
+(declaim (inline reduce-ind-major apply-rec-rule reduce-ind-rec-rule))
+(defun reduce-ind-major (rec levels args major)
+  "Expose the recursor's major as a constructor application, where possible."
+  (when (cinfo-k rec)
+    (setf major (expose-ctor-when-k rec major)))
+  (let ((eta (eta-major rec levels args major)))
+    (when eta (return-from reduce-ind-major eta)))
+  (let* ((v (whnf major)) (kind (vkind v)))
+    (cond ((= kind +nat+) (nat-to-ctor (vnat-n (truly-the vnat v))))
+          ((= kind +str+) (whnf (str-to-ctor v)))
+          (t (let ((ind (rec-induct rec))) (if ind (expose-ctor-when-structure ind v) v))))))
+
+(defun apply-rec-rule (rhs args pmm mi fields nf)
+  "Apply RHS to parameters, motives, minors, constructor fields and trailing arguments."
+  (declare (simple-vector args fields) (fixnum pmm mi nf))
+  (let* ((tail (fx+ mi 1))
+         (remaining (the fixnum (- (length args) tail)))
+         (n (fx+ pmm nf remaining))
+         (all (make-array n)))
+    (declare (dynamic-extent all))
+    (replace all args :end2 pmm)
+    (replace all fields :start1 pmm :start2 (- (length fields) nf))
+    (replace all args :start1 (fx+ pmm nf) :start2 tail)
+    (apply-args rhs all 0 n)))
+
+(declaim (inline apply-matching-rec-rule))
+(defun apply-matching-rec-rule (rec rule index levels major args pmm mi)
+  "Instantiate a matched rule if its constructor fields and universe arity are available."
+  (declare (list levels) (simple-vector args) (fixnum index pmm mi))
+  (let ((fields (args-of major)) (count (rec-rule-nfields rule)))
+    (when (and (<= count (length fields)) (= (length levels) (length (cinfo-lparams rec))))
+      (apply-rec-rule (rule-rhs rec index rule levels) args pmm mi fields count))))
+
+(defun reduce-ind-rec-rule (rec levels major args pmm mi)
+  "Find the constructor rule for MAJOR and instantiate its right-hand side."
+  (declare (list levels) (simple-vector args) (fixnum pmm mi))
+  (let ((head (head-of major)))
+    (unless (= (vkind head) +const+) (return-from reduce-ind-rec-rule nil))
+    (let ((name (vconst-name head)))
+      (loop for rule in (cinfo-rules rec) for i of-type fixnum from 0
+        when (eq name (rec-rule-ctor rule))
+          return (apply-matching-rec-rule rec rule i levels major args pmm mi)))))
 
 (defun reduce-ind-rec (rec h args)
+  "Reduce an inductive recursor once its major argument and rule are known."
   (declare (type vconst h) (simple-vector args))
-  (let* ((np (cinfo-nparams rec))
-         (pmm (fx+ np (cinfo-nmotives rec) (cinfo-nminors rec)))
+  (let* ((pmm (fx+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec)))
          (mi (fx+ pmm (cinfo-nindices rec))))
-    (declare (fixnum np pmm mi))
     (when (< mi (length args))
-      (let ((major (svref args mi)) (levels (vconst-levels h)))
-        (when (cinfo-k rec) (setf major (expose-ctor-when-k rec major)))
-        (let ((m (eta-major rec levels args major)))
-          (if m
-              (setf major m)
-              (progn
-                (setf major (whnf major))
-                (let ((k (vkind major)))
-                  (cond ((= k +nat+) (setf major (nat-to-ctor (vnat-n (truly-the vnat major)))))
-                        ((= k +str+) (setf major (whnf (str-to-ctor major))))
-                        (t (let ((ind (rec-induct rec)))
-                             (when ind (setf major (expose-ctor-when-structure ind major))))))))))
-        (let ((mh (head-of major)))
-          (when (= (vkind mh) +const+)
-            (let* ((rules (cinfo-rules rec))
-                   (ri (position (vconst-name mh) rules :key #'rec-rule-ctor :test #'eq)))
-              (when ri
-                (let* ((rule (nth ri rules)) (nf (rec-rule-nfields rule))
-                       (margs (args-of major)) (nm (length margs)))
-                  (declare (fixnum nf nm))
-                  (when (and (<= nf nm) (= (length levels) (length (cinfo-lparams rec))))
-                    (let* ((rhs (rule-rhs rec ri rule levels))
-                           (rest (- (length args) (1+ mi)))
-                           (n (fx+ pmm nf rest))
-                           (all (make-array n)))
-                      (declare (dynamic-extent all) (fixnum rest n))
-                      (replace all args :end2 pmm)
-                      (replace all margs :start1 pmm :start2 (- nm nf))
-                      (replace all args :start1 (fx+ pmm nf) :start2 (1+ mi))
-                      (apply-args rhs all 0 n))))))))))))
+      (let* ((levels (vconst-levels h))
+             (major (reduce-ind-major rec levels args (svref args mi))))
+        (reduce-ind-rec-rule rec levels major args pmm mi)))))
+
+(defmacro with-constructor-args ((all params np nf) &body body)
+  "Copy NP parameters from PARAMS into stack storage with NF more field slots."
+  `(let ((,all (make-array (fx+ ,np ,nf))))
+     (declare (dynamic-extent ,all))
+     (replace ,all ,params :end2 ,np)
+     ,@body))
 
 (defun eta-major (rec levels args major)
-  "For a structure eliminated into any sort, the major MAJOR as its
-constructor applied to its projections, so a major without a weak head
-normal form still reduces."
-  (declare (simple-vector args))
-  (let ((k (vkind major)))
-    (when (or (= k +nat+) (= k +str+) (ctor-info (head-of major))
-              ;; The type of a local is a placeholder while deriving.
+  "Expand a neutral structure major into its constructor and projected fields."
+  (declare (list levels) (simple-vector args))
+  (let ((kind (vkind major)))
+    (when (or (= kind +nat+) (= kind +str+) (ctor-info (head-of major))
               (and **deriving** (vopen major)))
       (return-from eta-major nil)))
   (let* ((ind (rec-induct rec)) (ctor (and ind (structure-ctor ind))))
-    (when ctor
-      (let ((ic (find-const ind)))
-        (when (= (length levels) (1+ (length (cinfo-lparams ic))))
-          (let* ((np (cinfo-nparams ic)) (nf (cinfo-nfields ctor))
-                 (all (make-array (fx+ np nf))))
-            (declare (fixnum np nf) (dynamic-extent all))
-            (replace all args :end2 np)
+    (unless ctor (return-from eta-major nil))
+    (let ((ic (find-const ind)))
+      (when (= (length levels) (1+ (length (cinfo-lparams ic))))
+        (let ((np (cinfo-nparams ic)) (nf (cinfo-nfields ctor)))
+          (with-constructor-args (all args np nf)
             (dotimes (f nf) (setf (svref all (fx+ np f)) (do-proj ind f major)))
             (apply-vec (konst (cinfo-name ctor) (cdr levels)) all)))))))
 
 (defun expose-ctor-when-k (rec e)
+  "Use the K computation rule when E has the candidate constructor's exact type."
   ;; CONV is loaded later; keep this intentional early call out of line.
   (declare (notinline def-eq))
-  (let ((ind (rec-induct rec)))
-    (if (or (null ind) (null (cinfo-rules rec)) (and **deriving** (vopen e)))
-        e
-        (let* ((ty (whnf (vtype e))) (th (head-of ty)) (np (cinfo-nparams rec)))
-          (if (not (and (= (vkind th) +const+) (eq (vconst-name th) ind) (>= (nargs ty) np)))
-              e
-              (let* ((c (konst (rec-rule-ctor (first (cinfo-rules rec))) (vconst-levels th)))
-                     (nc (apply-args c (args-of ty) 0 np)))
-                (if (def-eq ty (vtype nc)) nc e)))))))
+  (let ((ind (rec-induct rec)) (rules (cinfo-rules rec)))
+    (when (or (null ind) (null rules) (and **deriving** (vopen e)))
+      (return-from expose-ctor-when-k e))
+    (let* ((ty (whnf (vtype e))) (head (head-of ty)) (np (cinfo-nparams rec)))
+      (unless (and (= (vkind head) +const+) (eq (vconst-name head) ind) (>= (nargs ty) np))
+        (return-from expose-ctor-when-k e))
+      (let* ((ctor (konst (rec-rule-ctor (first rules)) (vconst-levels head)))
+             (value (apply-args ctor (args-of ty) 0 np)))
+        (if (def-eq ty (vtype value)) value e)))))
 
 (defun expose-ctor-when-structure (ind e)
+  "Expand E by structure eta unless its type is in Prop or is unsuitable for expansion."
   (let ((ctor (structure-ctor ind)))
-    (if (or (null ctor) (ctor-info (head-of e)) (and **deriving** (vopen e)))
-        e
-        (let* ((ty (whnf (vtype e))) (th (head-of ty)))
-          (if (or (not (and (= (vkind th) +const+) (eq (vconst-name th) ind))) (is-prop ty))
-              e
-              (let* ((np (min (cinfo-nparams (find-const ind)) (nargs ty)))
-                     (nf (cinfo-nfields ctor))
-                     (all (make-array (fx+ np nf))))
-                (declare (fixnum np nf) (dynamic-extent all))
-                (replace all (args-of ty) :end2 np)
-                (dotimes (f nf) (setf (svref all (fx+ np f)) (mk-proj-head ind f e)))
-                (apply-vec (konst (cinfo-name ctor) (vconst-levels th)) all)))))))
+    (when (or (null ctor) (ctor-info (head-of e)) (and **deriving** (vopen e)))
+      (return-from expose-ctor-when-structure e))
+    (let* ((ty (whnf (vtype e))) (head (head-of ty)))
+      (unless (and (= (vkind head) +const+) (eq (vconst-name head) ind) (not (is-prop ty)))
+        (return-from expose-ctor-when-structure e))
+      (let ((np (min (cinfo-nparams (find-const ind)) (nargs ty))) (nf (cinfo-nfields ctor)))
+        (with-constructor-args (all (args-of ty) np nf)
+          (dotimes (f nf) (setf (svref all (fx+ np f)) (mk-proj-head ind f e)))
+          (apply-vec (konst (cinfo-name ctor) (vconst-levels head)) all))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Literals
 
 (defun nat-to-ctor (n)
+  "Expand N to Nat.zero or a single visible Nat.succ over a literal predecessor."
   (declare (type unsigned-byte n))
   (if (eql n 0)
       (konst *n-nat-zero* '())
       (apply1 (konst *n-nat-succ* '()) (mk-nat (generic-arithmetic (1- n))))))
 
+(defun prepend-char-literal (char chars cons char-type of-nat)
+  "Apply List.cons to CHAR and CHARS at the Char element type."
+  (let ((head (apply1 of-nat (mk-nat (char-code char))))
+        (args (make-array 3)))
+    (declare (dynamic-extent args))
+    (setf (svref args 0) char-type (svref args 1) head (svref args 2) chars)
+    (apply-args cons args 0 3)))
+
 (defun str-to-ctor (v)
+  "Expand a string literal to String.ofList applied to its character list."
   (declare (type vstr v))
   (let* ((l0 (list *level-zero*))
-         (ch (konst *n-char* '()))
+         (char-type (konst *n-char* '()))
          (of-nat (konst *n-char-ofnat* '()))
          (cons (konst *n-list-cons* l0))
-         (out (apply1 (konst *n-list-nil* l0) ch))
+         (out (apply1 (konst *n-list-nil* l0) char-type))
          (s (vstr-s v)))
     (loop for i from (1- (length s)) downto 0
-          do (let ((x (apply1 of-nat (mk-nat (char-code (char s i)))))
-                   (args (make-array 3)))
-               (declare (dynamic-extent args))
-               (setf (svref args 0) ch (svref args 1) x (svref args 2) out)
-               (setf out (apply-args cons args 0 3))))
+      do (setf out (prepend-char-literal (char s i) out cons char-type of-nat)))
     (apply1 (konst *n-string-oflist* '()) out)))
 
 (defun nat-val (v)
+  "Return a Nat literal's numeric value, including a visible Nat.zero."
   (let ((w (whnf v)))
     (cond ((= (vkind w) +nat+) (vnat-n (truly-the vnat w)))
           ((and (= (vkind w) +const+) (eq (vconst-name (truly-the vconst w)) *n-nat-zero*)) 0)
           (t nil))))
 
-(defun nat-bool (b) (konst (if b *n-bool-true* *n-bool-false*) '()))
+(defun nat-bool (b)
+  "Return Lean's Bool.true or Bool.false for the Lisp truth value B."
+  (konst (if b *n-bool-true* *n-bool-false*) '()))
+
+(defconstant +max-nat-shift+ (ash 1 24))
+(defconstant +max-nat-power-bits+ (ash 1 26))
+
+(defun reduce-nat-bits (op x y)
+  "Fold a Nat bit operation or power, limiting the largest allocated integer."
+  (generic-arithmetic
+    (case op
+      (:land (mk-nat (logand x y)))
+      (:lor (mk-nat (logior x y)))
+      (:xor (mk-nat (logxor x y)))
+      (:shl
+       (cond ((= x 0) (mk-nat 0))
+             ((<= y +max-nat-shift+) (mk-nat (ash x y)))))
+      (:shr (mk-nat (if (> y (integer-length x)) 0 (ash x (- y)))))
+      (:pow (when (and (<= y +max-nat-shift+) (<= (* (integer-length x) y) +max-nat-power-bits+))
+              (mk-nat (expt x y)))))))
+
+(defun reduce-nat-binary (op x y)
+  "Fold a binary primitive on two Nat literals."
+  (generic-arithmetic
+    (case op
+      (:add (mk-nat (+ x y)))
+      (:sub (mk-nat (max 0 (- x y))))
+      (:mul (mk-nat (* x y)))
+      (:div (mk-nat (if (= y 0) 0 (floor x y))))
+      (:mod (mk-nat (if (= y 0) x (mod x y))))
+      (:gcd (mk-nat (gcd x y)))
+      (:beq (nat-bool (= x y)))
+      (:ble (nat-bool (<= x y)))
+      (otherwise (reduce-nat-bits op x y)))))
+
+(declaim (inline fold-nat-application))
+(defun fold-nat-application (op args)
+  "Read the operation's literal arguments and return the folded value if available."
+  (declare (simple-vector args))
+  (if (= (length args) 1)
+      (when (eq op :succ)
+        (let ((x (nat-val (svref args 0))))
+          (when x (mk-nat (generic-arithmetic (1+ x))))))
+      (unless (eq op :succ)
+        (let* ((x (nat-val (svref args 0))) (y (and x (nat-val (svref args 1)))))
+          (when y (reduce-nat-binary op x y))))))
 
 (defun reduce-nat (v)
-  "Literal arithmetic on V, a Nat operation applied to literals."
+  "Fold a fully applied supported Nat operation with literal arguments."
   (when (= (vkind v) +app+)
-    (let* ((args (vapp-args (truly-the vapp v))) (n (length args)) (h (vapp-head (truly-the vapp v))))
-      (when (and (<= n 2) (= (vkind h) +const+))
-        (let ((op (name-nat-op (vconst-name (truly-the vconst h)))))
-          (when op
-            (if (= n 1)
-                (when (eq op :succ)
-                  (let ((x (nat-val (svref args 0))))
-                    (when x (mk-nat (generic-arithmetic (1+ x))))))
-                (unless (eq op :succ)
-                  (let ((x (nat-val (svref args 0))))
-                    (when x
-                      (let ((y (nat-val (svref args 1))))
-                        (when y
-                          (generic-arithmetic
-                            (case op
-                              (:add (mk-nat (+ x y)))
-                              (:sub (mk-nat (max 0 (- x y))))
-                              (:mul (mk-nat (* x y)))
-                              (:div (mk-nat (if (= y 0) 0 (floor x y))))
-                              (:mod (mk-nat (if (= y 0) x (mod x y))))
-                              (:gcd (mk-nat (gcd x y)))
-                              (:beq (nat-bool (= x y)))
-                              (:ble (nat-bool (<= x y)))
-                              (:land (mk-nat (logand x y)))
-                              (:lor (mk-nat (logior x y)))
-                              (:xor (mk-nat (logxor x y)))
-                              (:shl (cond ((= x 0) (mk-nat 0))
-                                          ((<= y (expt 2 24)) (mk-nat (ash x y)))))
-                              (:shr (mk-nat (if (> y (integer-length x)) 0 (ash x (- y)))))
-                              (:pow (when (and (<= y (expt 2 24))
-                                               (<= (* (integer-length x) y) (expt 2 26)))
-                                      (mk-nat (expt x y))))))))))))))))))
+    (let ((args (vapp-args (truly-the vapp v))) (head (vapp-head (truly-the vapp v))))
+      (when (and (<= (length args) 2) (= (vkind head) +const+))
+        (let ((op (name-nat-op (vconst-name (truly-the vconst head)))))
+          (when op (fold-nat-application op args)))))))

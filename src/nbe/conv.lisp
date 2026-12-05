@@ -1,4 +1,28 @@
-(in-package #:clean-nbe)
+(defpackage #:clean/src/nbe/conv
+  (:use #:common-lisp)
+  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic #:kfail #:nat=)
+  (:import-from #:clean/src/shared/name #:*n-bool-true* #:*n-nat-succ* #:*n-nat-zero* #:*n-string-oflist* #:name
+    #:name-hash)
+  (:import-from #:clean/src/shared/level #:level-a #:level-b #:level-equiv #:level-kind)
+  (:import-from #:clean/src/shared/expr #:app-fn #:app-p #:binder-body #:binder-dom #:bvar-idx #:bvar-p
+    #:const-name #:const-p #:lam-p #:pi-p #:sort-level #:sort-p)
+  (:import-from #:clean/src/shared/env #:cinfo-induct #:cinfo-k #:cinfo-kind #:cinfo-nfields #:cinfo-nindices
+    #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams #:cinfo-type #:cinfo-value #:find-const #:is-structure-like)
+  (:import-from #:clean/src/nbe/package #:def-eq #:is-prop #:vtype)
+  (:import-from #:clean/src/nbe/value #:**arg-masks** #:**conv-locals** #:**depth** #:**dummy** #:**fails**
+    #:**probing** #:**verdicts** #:+app+ #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+
+    #:arg-masks-get #:arg-masks-put #:args-of #:conv-locals-get #:conv-locals-put #:defglobal #:enode-head
+    #:enode-p #:enode-tail #:env-get #:env-size #:fails-get #:fails-put #:fresh-local #:hash2 #:head-of #:hfin
+    #:hfold #:lazy-env #:lazy-expr #:lazy-sub #:levels= #:mk-nat #:nargs #:stat #:tick #:val #:vapp-args
+    #:vapp-head #:vconst-levels #:vconst-name #:verdicts-get #:verdicts-put #:vid #:vkind #:vlam-body #:vlam-dom
+    #:vlam-env #:vlam-sub #:vlam-typed #:vlocal-type #:vnat-n #:vopen #:vpi-body #:vpi-dom #:vpi-env #:vpi-sub
+    #:vpi-typed #:vproj-idx #:vproj-sname #:vproj-struct #:vsort-level #:vstr-s #:with-budget)
+  (:import-from #:clean/src/nbe/eval #:apply1 #:do-proj #:force #:inst #:support #:support-list #:uses-arg)
+  (:import-from #:clean/src/nbe/whnf #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
+    #:structure-ctor #:unfold #:whnf #:whnf-core)
+  (:export #:binder-local #:rec-major-index #:restoring-depth))
+
+(in-package #:clean/src/nbe/conv)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Definitional equality of values.
@@ -16,6 +40,7 @@
 
 (declaim (inline verdict-order verdict-hash verdict))
 (defun verdict-order (a b)
+  "Order A and B by identity so both argument orders share one verdict."
   (if (< (vid a) (vid b)) (values a b) (values b a)))
 
 (defun verdict-hash (a b)
@@ -23,6 +48,7 @@
   (hfin (hfold (ash (logand (vid a) #xFFFFFFFF) 32) (vid b))))
 
 (defun verdict (a b)
+  "Look up any established definitional equality verdict for A and B."
   (multiple-value-bind (x y) (verdict-order a b)
     (verdicts-get **verdicts** (verdict-hash x y) x y)))
 
@@ -39,6 +65,7 @@
               (t (values nil nil))))))
 
 (defun def-eq-verdict (a b)
+  "Compare A and B using an existing verdict or compute a new one."
   (multiple-value-bind (x y) (verdict-order a b)
     (let* ((h (verdict-hash x y)) (k (verdicts-get **verdicts** h x y)))
       (cond ((eq k :yes) t)
@@ -47,6 +74,7 @@
 
 (declaim (inline def-eq))
 (defun def-eq (a b)
+  "Whether A and B are definitionally equal."
   (stat :deq)
   (or (eq a b) (def-eq-verdict a b)))
 
@@ -58,10 +86,11 @@ hashes their ordered pair X, Y."
   (declare (type (and fixnum unsigned-byte) h))
   (tick)
   (stat :deq-slow)
-  (let ((r (or (progn (setf **fuel** +same-fuel+) (same a b))
-               ;; DEF-EQ-CORE, but QUICK's tests are known to fail.
-               (multiple-value-bind (d r) (quick-kinds a b)
-                 (if d r (def-eq-reduce a b))))))
+  (setf **fuel** +same-fuel+)
+  (let ((r
+          (or (same a b)
+              (multiple-value-bind (d r) (quick-kinds a b)
+                (if d r (def-eq-reduce a b))))))
     (when (or r (and (/= (vkind a) +lam+) (/= (vkind b) +lam+)))
       (verdicts-put **verdicts** h x y (if r :yes :no)))
     r))
@@ -73,52 +102,75 @@ hashes their ordered pair X, Y."
 
 (declaim (inline same-clo))
 (defun same-clo (body1 typed1 sub1 env1 body2 typed2 sub2 env2)
+  "Whether two closures share syntax, universe substitution and equivalent environments."
   (and (eq body1 body2) (eq typed1 typed2) (eq sub1 sub2) (same-env env1 env2)))
 
+(declaim (inline same-neutral-application same-pi same-lambda))
+(defun same-neutral-application (a b)
+  "Compare applications structurally, including head and every argument."
+  (let ((xs (vapp-args a)) (ys (vapp-args b)))
+    (and (= (length xs) (length ys))
+         (same (vapp-head a) (vapp-head b))
+         (every #'same xs ys))))
+
+(defun same-pi (a b)
+  "Compare Pi values structurally, without applying their closures."
+  (and (same (vpi-dom a) (vpi-dom b))
+       (same-clo
+        (vpi-body a) (vpi-typed a) (vpi-sub a) (vpi-env a)
+        (vpi-body b) (vpi-typed b) (vpi-sub b) (vpi-env b))))
+
+(declaim (inline same-lazy-domain))
+(defun same-lazy-domain (a b)
+  "Compare suspended domains without forcing them."
+  (and (eq (lazy-expr a) (lazy-expr b)) (eq (lazy-sub a) (lazy-sub b))
+       (same-env (lazy-env a) (lazy-env b))))
+
+(defun same-lambda (a b)
+  "Compare lazy domains and lambda closures structurally."
+  (let* ((d (vlam-dom a)) (e (vlam-dom b))
+         (same-domain (or (eq d e) (same-lazy-domain d e))))
+    (and same-domain
+         (same-clo
+          (vlam-body a) (vlam-typed a) (vlam-sub a) (vlam-env a)
+          (vlam-body b) (vlam-typed b) (vlam-sub b) (vlam-env b)))))
+
 (defun same (a b)
-  (or (eq a b)
-      (and (> **fuel** 0)
-           (progn (decf **fuel**) t)
-           (let ((k (vkind a)))
-             (and (= k (vkind b))
-                  (cond
-                    ((= k +sort+) (eq (vsort-level a) (vsort-level b)))
-                    ((= k +nat+) (nat= (vnat-n a) (vnat-n b)))
-                    ((= k +str+) (string= (vstr-s a) (vstr-s b)))
-                    ((= k +const+) (and (eq (vconst-name a) (vconst-name b))
-                                        (levels= (vconst-levels a) (vconst-levels b))))
-                    ((= k +local+) nil)
-                    ((= k +proj+) (and (eq (vproj-sname a) (vproj-sname b))
-                                       (= (vproj-idx a) (vproj-idx b))
-                                       (same (vproj-struct a) (vproj-struct b))))
-                    ((= k +app+)
-                     (let ((xs (vapp-args a)) (ys (vapp-args b)))
-                       (and (= (length xs) (length ys))
-                            (same (vapp-head a) (vapp-head b))
-                            (every #'same xs ys))))
-                    ((= k +pi+)
-                     (and (same (vpi-dom a) (vpi-dom b))
-                          (same-clo (vpi-body a) (vpi-typed a) (vpi-sub a) (vpi-env a)
-                                    (vpi-body b) (vpi-typed b) (vpi-sub b) (vpi-env b))))
-                    ((= k +lam+)
-                     (let ((d (vlam-dom a)) (e (vlam-dom b)))
-                       (and (or (eq d e)
-                                (and (eq (lazy-expr d) (lazy-expr e)) (eq (lazy-sub d) (lazy-sub e))
-                                     (same-env (lazy-env d) (lazy-env e))))
-                            (same-clo (vlam-body a) (vlam-typed a) (vlam-sub a) (vlam-env a)
-                                      (vlam-body b) (vlam-typed b) (vlam-sub b) (vlam-env b)))))
-                    (t nil)))))))
+  "Prove structural equality within the remaining fuel; NIL is inconclusive."
+  (when (eq a b) (return-from same t))
+  (unless (> **fuel** 0) (return-from same nil))
+  (decf **fuel**)
+  (let ((k (vkind a)))
+    (when (= k (vkind b))
+      (cond
+        ((= k +sort+) (eq (vsort-level a) (vsort-level b)))
+        ((= k +nat+) (nat= (vnat-n a) (vnat-n b)))
+        ((= k +str+) (string= (vstr-s a) (vstr-s b)))
+        ((= k +const+)
+         (and (eq (vconst-name a) (vconst-name b)) (levels= (vconst-levels a) (vconst-levels b))))
+        ((= k +proj+)
+         (and (eq (vproj-sname a) (vproj-sname b)) (= (vproj-idx a) (vproj-idx b))
+              (same (vproj-struct a) (vproj-struct b))))
+        ((= k +app+) (same-neutral-application a b))
+        ((= k +pi+) (same-pi a b))
+        ((= k +lam+) (same-lambda a b))))))
+
+(declaim (inline same-env-slots))
+(defun same-env-slots (a b)
+  "Compare the corresponding de Bruijn slots of equal-length environments."
+  (let ((count (env-size a)))
+    (and (= count (env-size b))
+         (dotimes (i count t)
+           (unless (same (env-get a i) (env-get b i)) (return nil))))))
 
 (defun same-env (a b)
+  "Compare captured environments structurally using the same fuel."
   (loop
-    (when (eq a b) (return t))
-    (if (and (enode-p a) (enode-p b))
-        (progn (unless (same (enode-head a) (enode-head b)) (return nil))
-               (setf a (enode-tail a) b (enode-tail b)))
-        (let ((n (env-size a)))
-          (return (and (= n (env-size b))
-                       (dotimes (i n t)
-                         (unless (same (env-get a i) (env-get b i)) (return nil)))))))))
+    (cond ((eq a b) (return t))
+          ((and (enode-p a) (enode-p b))
+           (unless (same (enode-head a) (enode-head b)) (return nil))
+           (setf a (enode-tail a) b (enode-tail b)))
+          (t (return (same-env-slots a b))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Binders
@@ -131,6 +183,7 @@ scopes share one; nested scopes never do."
         (conv-locals-put **conv-locals** h depth d (fresh-local d)))))
 
 (defun binder-local (d)
+  "Return a canonical local for type D and enter its binder depth."
   (prog1 (conv-local d) (incf **depth**)))
 
 (defmacro restoring-depth (&body body)
@@ -149,41 +202,55 @@ and a rejection ends the declaration (NBE-DECLARATION-RESET zeroes it)."
 
 (declaim (inline identical-clo-p))
 (defun identical-clo-p (body1 typed1 sub1 env1 body2 typed2 sub2 env2)
+  "Whether two closures share all their fields by identity."
   (and (eq body1 body2) (eq typed1 typed2) (eq sub1 sub2) (eq env1 env2)))
 
+(declaim (inline binding-closure equal-binding-step))
+(defun binding-closure (value lambda-p)
+  "Return a Pi or lambda closure's executable fields."
+  (if lambda-p
+      (values (vlam-body value) (vlam-typed value) (vlam-sub value) (vlam-env value))
+      (values (vpi-body value) (vpi-typed value) (vpi-sub value) (vpi-env value))))
+
+(defun equal-binding-step (a b lambda-p)
+  "Decide one binder comparison or return its instantiated bodies."
+  (multiple-value-bind (body-a typed-a sub-a env-a) (binding-closure a lambda-p)
+    (multiple-value-bind (body-b typed-b sub-b env-b) (binding-closure b lambda-p)
+      (let ((same (identical-clo-p body-a typed-a sub-a env-a body-b typed-b sub-b env-b)))
+        (when (and lambda-p same (eq (vlam-dom a) (vlam-dom b)))
+          (return-from equal-binding-step (values :yes nil nil)))
+        (let ((dom-a (if lambda-p (force (vlam-dom a)) (vpi-dom a)))
+              (dom-b (if lambda-p (force (vlam-dom b)) (vpi-dom b))))
+          (unless (or (eq dom-a dom-b) (def-eq dom-a dom-b))
+            (return-from equal-binding-step (values :no nil nil)))
+          (when same (return-from equal-binding-step (values :yes nil nil)))
+          (let ((x (if (or (uses-arg body-a) (uses-arg body-b)) (conv-local dom-b) **dummy**)))
+            (incf **depth**)
+            (values nil (inst env-a sub-a body-a typed-a x) (inst env-b sub-b body-b typed-b x))))))))
+
 (defun def-eq-binding (a b)
+  "Compare aligned binders iteratively, sharing the same canonical local."
   (restoring-depth
     (loop
-      (let ((ka (vkind a)) td sd tbody ttyped tsub tenv sbody styped ssub senv)
-        (cond ((and (= ka +pi+) (= (vkind b) +pi+))
-               (setf td (vpi-dom a) sd (vpi-dom b)
-                     tbody (vpi-body a) ttyped (vpi-typed a) tsub (vpi-sub a) tenv (vpi-env a)
-                     sbody (vpi-body b) styped (vpi-typed b) ssub (vpi-sub b) senv (vpi-env b)))
-              ((and (= ka +lam+) (= (vkind b) +lam+))
-               (setf tbody (vlam-body a) ttyped (vlam-typed a) tsub (vlam-sub a) tenv (vlam-env a)
-                     sbody (vlam-body b) styped (vlam-typed b) ssub (vlam-sub b) senv (vlam-env b))
-               (when (and (eq (vlam-dom a) (vlam-dom b))
-                          (identical-clo-p tbody ttyped tsub tenv sbody styped ssub senv))
-                 (return t))
-               (setf td (force (vlam-dom a)) sd (force (vlam-dom b))))
-              (t (return (def-eq a b))))
-        (unless (or (eq td sd) (def-eq td sd)) (return nil))
-        (when (identical-clo-p tbody ttyped tsub tenv sbody styped ssub senv) (return t))
-        (let ((x (if (or (uses-arg tbody) (uses-arg sbody)) (conv-local sd) **dummy**)))
-          (incf **depth**)
-          (setf a (inst tenv tsub tbody ttyped x)
-                b (inst senv ssub sbody styped x)))))))
+      (let ((kind (vkind a)))
+        (unless (and (= kind (vkind b)) (or (= kind +pi+) (= kind +lam+)))
+          (return (def-eq a b)))
+        (multiple-value-bind (verdict lhs rhs) (equal-binding-step a b (= kind +lam+))
+          (when verdict (return (eq verdict :yes)))
+          (setf a lhs b rhs))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Proof irrelevance
 
 (defun strip-pis (ty n)
+  "Drop N Pi binders from TY, or return NIL when TY has fewer binders."
   (declare (fixnum n))
   (dotimes (i n ty)
     (unless (pi-p ty) (return nil))
     (setf ty (binder-body ty))))
 
 (defun positive-level-p (l)
+  "Whether the syntax of universe L guarantees it is positive."
   (case (level-kind l)
     (1 t)
     (2 (or (positive-level-p (level-a l)) (positive-level-p (level-b l))))
@@ -191,6 +258,7 @@ and a rejection ends the declaration (NBE-DECLARATION-RESET zeroes it)."
     (t nil)))
 
 (defun zero-level-p (l)
+  "Whether the syntax of universe L guarantees it is zero."
   (case (level-kind l)
     (0 t)
     (2 (and (zero-level-p (level-a l)) (zero-level-p (level-b l))))
@@ -198,42 +266,48 @@ and a rejection ends the declaration (NBE-DECLARATION-RESET zeroes it)."
     (t nil)))
 
 (defun expr-head-args (e)
+  "Return the head of expression E and its application argument count."
   (let ((n 0))
     (declare (fixnum n))
     (loop while (app-p e) do (incf n) (setf e (app-fn e)))
     (values e n)))
 
 (defun const-decl-type (h)
+  "Return constant head H's declared type syntax, if available."
   (let ((c (find-const (vconst-name h)))) (and c (cinfo-type c))))
 
+(defun return-sort (name nargs)
+  "Read the result of a constant type after dropping NARGS binders."
+  (let* ((c (find-const name)) (result (and c (strip-pis (cinfo-type c) nargs))))
+    (and (sort-p result) result)))
+
+(defun nonproof-constant-p (v head)
+  "Whether the syntax of constant-headed V's type rules out a proof."
+  (let* ((dty (const-decl-type head)) (ty (and dty (strip-pis dty (nargs v)))))
+    (unless ty (return-from nonproof-constant-p nil))
+    (or (sort-p ty)
+        (multiple-value-bind (result-head count) (expr-head-args ty)
+          (when (const-p result-head)
+            (let ((result (return-sort (const-name result-head) count)))
+              (and result (positive-level-p (sort-level result)))))))))
+
+(defun nonproof-local-p (local)
+  "Whether LOCAL has a type whose syntax rules out a proof."
+  (let* ((ty (vlocal-type local)) (head (head-of ty)))
+    (cond ((= (vkind ty) +sort+) t)
+          ((= (vkind head) +const+)
+           (let ((result (return-sort (vconst-name head) (nargs ty))))
+             (and result (positive-level-p (sort-level result))))))))
+
 (defun statically-not-proof (v)
-  "True when V's type is syntactically a sort or a type family into a
-nonzero sort, so V is not a proof."
-  (let ((k (vkind v)))
-    (cond ((or (= k +sort+) (= k +pi+) (= k +nat+) (= k +str+)) t)
-          ((>= k +const+)
-           (let ((h (head-of v)))
-             (cond ((= (vkind h) +const+)
-                    (let* ((dty (const-decl-type h))
-                           (ty (and dty (strip-pis dty (nargs v)))))
-                      (cond ((null ty) nil)
-                            ((sort-p ty) t)
-                            (t (multiple-value-bind (hd n) (expr-head-args ty)
-                                 (and (const-p hd)
-                                      (let* ((c (find-const (const-name hd)))
-                                             (s (and c (strip-pis (cinfo-type c) n))))
-                                        (and s (sort-p s) (positive-level-p (sort-level s))))))))))
-                   ((and (= (vkind h) +local+) (= k +local+))
-                    (let ((ty (vlocal-type h)))
-                      (cond ((= (vkind ty) +sort+) t)
-                            ((let ((th (head-of ty)))
-                               (and (= (vkind th) +const+)
-                                    (let* ((dty (const-decl-type th))
-                                           (s (and dty (strip-pis dty (nargs ty)))))
-                                      (and s (sort-p s) (positive-level-p (sort-level s)))))))
-                            (t nil))))
-                   (t nil))))
-          (t nil))))
+  "Prove from type syntax that V is not a proof, without reduction."
+  (let ((kind (vkind v)))
+    (cond
+      ((or (= kind +sort+) (= kind +pi+) (= kind +nat+) (= kind +str+)) t)
+      ((>= kind +const+)
+       (let ((head (head-of v)))
+         (cond ((= (vkind head) +const+) (nonproof-constant-p v head))
+               ((= kind +local+) (nonproof-local-p head))))))))
 
 (defun proof-irrel (a b)
   "(VALUES DECIDED RESULT)"
@@ -258,67 +332,83 @@ a proposition, cannot."
               (arg-masks-put **arg-masks** key n count (compute-relevant n count)))))))
 
 (defun prop-type-p (e doms)
-  (if (pi-p e)
-      (prop-type-p (binder-body e) (cons (binder-dom e) doms))
-      (multiple-value-bind (hd n) (expr-head-args e)
-        (let ((ty (cond ((const-p hd) (let ((c (find-const (const-name hd)))) (and c (cinfo-type c))))
-                        ((bvar-p hd) (nth (bvar-idx hd) doms))
-                        (t nil))))
-          (and ty (let ((s (strip-pis ty n))) (and s (sort-p s) (zero-level-p (sort-level s)))))))))
+  "Whether E is syntactically a proposition relative to binder domains DOMS."
+  (loop while (pi-p e)
+    do (push (binder-dom e) doms) (setf e (binder-body e)))
+  (multiple-value-bind (head count) (expr-head-args e)
+    (let ((result
+            (cond
+              ((const-p head) (return-sort (const-name head) count))
+              ((bvar-p head) (strip-pis (nth (bvar-idx head) doms) count)))))
+      (and (sort-p result) (zero-level-p (sort-level result))))))
+
+(defun mark-unused-arguments (mask body count)
+  "Clear MASK entries not read by BODY after peeling at most COUNT lambdas."
+  (declare (fixnum count) (simple-vector mask))
+  (let ((consumed 0))
+    (declare (fixnum consumed))
+    (loop while (and (< consumed count) (lam-p body))
+      do (setf body (binder-body body)) (incf consumed))
+    (let ((support (support body)))
+      (unless (eq support :wide)
+        (fill mask nil :end consumed)
+        (dolist (j (support-list support))
+          (let ((i (the fixnum (- consumed (the fixnum j) 1))))
+            (when (>= i 0) (setf (svref mask i) t))))))))
+
+(defun mark-proof-arguments (mask type count)
+  "Clear MASK entries whose corresponding TYPE binders have propositional domains."
+  (declare (fixnum count) (simple-vector mask))
+  (let ((doms nil))
+    (dotimes (i count)
+      (unless (pi-p type) (return))
+      (let ((domain (binder-dom type)))
+        (when (and (svref mask i) (prop-type-p domain doms))
+          (setf (svref mask i) nil))
+        (push domain doms))
+      (setf type (binder-body type)))))
 
 (defun compute-relevant (n count)
+  "Construct a relevance mask for COUNT arguments of constant N."
   (declare (fixnum count))
-  (let ((mask (make-array count :initial-element t))
-        (c (find-const n)))
-    (when (and c (member (cinfo-kind c) '(:def :thm)))
-      (let ((body (cinfo-value c)) (consumed 0))
-        (declare (fixnum consumed))
-        (loop while (and (< consumed count) (lam-p body))
-              do (setf body (binder-body body)) (incf consumed))
-        (let ((s (support body)))
-          (unless (eq s :wide)
-            (fill mask nil :end consumed)
-            (dolist (j (support-list s))
-              (let ((i (- consumed (the fixnum j) 1)))
-                (when (>= i 0) (setf (svref mask i) t))))))))
+  (let ((mask (make-array count :initial-element t)) (c (find-const n)))
     (when c
-      (let ((ty (cinfo-type c)) (doms '()))
-        (dotimes (i count)
-          (unless (pi-p ty) (return))
-          (when (and (svref mask i) (prop-type-p (binder-dom ty) doms))
-            (setf (svref mask i) nil))
-          (push (binder-dom ty) doms)
-          (setf ty (binder-body ty)))))
+      (when (member (cinfo-kind c) '(:def :thm))
+        (mark-unused-arguments mask (cinfo-value c) count))
+      (mark-proof-arguments mask (cinfo-type c) count))
     mask))
 
 (defun args-eq (a b)
+  "Compare the relevant arguments of two applications with the same head."
   (let ((xs (args-of a)) (ys (args-of b)))
-    (and (= (length xs) (length ys))
-         (let ((rel (relevant-args a (length xs))))
-           (dotimes (i (length xs) t)
-             (when (and (or (null rel) (svref rel i))
-                        (not (def-eq (svref xs i) (svref ys i))))
-               (return nil)))))))
+    (unless (= (length xs) (length ys)) (return-from args-eq nil))
+    (let ((rel (relevant-args a (length xs))))
+      (dotimes (i (length xs) t)
+        (when (and (or (null rel) (svref rel i)) (not (def-eq (svref xs i) (svref ys i))))
+          (return nil))))))
 
-(defun fail-key (a b) (hash2 (vid a) (vid b)))
+(defun fail-key (a b)
+  "Hash the ordered pair of application identities for probe failures."
+  (hash2 (vid a) (vid b)))
 
 (defun probe-args (a b &optional (budget +probe-budget+))
   "Whether the arguments of A and B, same-head applications, are equal,
 within BUDGET steps."
-  (cond ((fails-get **fails** (fail-key a b) a b) nil)
-        (**probing** (args-eq a b))
-        (t (stat :probe)
-           (let* ((depth **depth**)
-                  (r (with-budget (budget) (args-eq a b))))
-             (setf **depth** depth)
-             (let ((equal (and r (not (eq r :exhausted)))))
-               (unless equal
-                 (stat :probe-fail)
-                 (fails-put **fails** (fail-key a b) a b t)
-                 (fails-put **fails** (fail-key b a) b a t))
-               equal)))))
+  (when (fails-get **fails** (fail-key a b) a b) (return-from probe-args nil))
+  (when **probing** (return-from probe-args (args-eq a b)))
+  (stat :probe)
+  (let* ((depth **depth**) (r (with-budget (budget) (args-eq a b))))
+    (setf **depth** depth)
+    (if (and r (not (eq r :exhausted)))
+        t
+        (progn
+          (stat :probe-fail)
+          (fails-put **fails** (fail-key a b) a b t)
+          (fails-put **fails** (fail-key b a) b a t)
+          nil))))
 
 (defun probe-budget (hint)
+  "Choose the probe budget indicated by a definition's unfolding hint."
   (if (typep hint 'fixnum) +probe-budget+ +cheap-probe-budget+))
 
 ;;; ------------------------------------------------------------------
@@ -333,11 +423,13 @@ within BUDGET steps."
         (t -1)))
 
 (defun nat-zero-value-p (v)
+  "Recognize the literal zero and the Nat.zero constructor."
   (let ((k (vkind v)))
     (or (and (= k +nat+) (eql (vnat-n v) 0))
         (and (= k +const+) (eq (vconst-name v) *n-nat-zero*)))))
 
 (defun nat-pred (v)
+  "Return the predecessor of a visible successor or positive Nat literal."
   (let ((k (vkind v)))
     (cond ((and (= k +nat+) (not (eql (vnat-n v) 0))) (mk-nat (generic-arithmetic (1- (vnat-n v)))))
           ((and (= k +app+) (= (length (vapp-args v)) 1)
@@ -346,6 +438,7 @@ within BUDGET steps."
           (t nil))))
 
 (defun offset (a b)
+  "Decide equality for visible Nat offsets, or report that this pair is unknown."
   (if (and (nat-zero-value-p a) (nat-zero-value-p b))
       (values t t)
       (let ((x (nat-pred a)))
@@ -355,6 +448,7 @@ within BUDGET steps."
             (values nil nil)))))
 
 (defun unfold-core (v)
+  "Unfold a definition once and reduce its result to core weak-head normal form."
   (let ((u (unfold v)))
     (unless u (kfail "internal: delta hint without unfolding"))
     (whnf-core u)))
@@ -370,63 +464,90 @@ arguments (at least one)."
               (levels-equiv* (vconst-levels ha) (vconst-levels hb))))))
 
 (defun levels-equiv* (a b)
+  "Whether the ordered universe argument lists pairwise denote the same levels."
   (loop (cond ((null a) (return (null b)))
               ((null b) (return nil))
               ((not (let ((x (pop a)) (y (pop b))) (or (eq x y) (level-equiv x y)))) (return nil)))))
 
 (defun met-past (a b past)
+  "Whether a current side matches an earlier unfolding candidate on that side."
   (loop for (right . p) in past
         for cur = (if right a b)
         thereis (and (same-const-app-p cur p) (probe-args cur p))))
 
+(declaim (inline remember-unfolding delta-expansion closed-nat-comparison))
+(defun remember-unfolding (value right hint past count)
+  "Record a reducible constant application for the unfolding-cycle probe."
+  (declare (fixnum count))
+  (if (and (< count +past+) (typep hint 'fixnum) (= (vkind value) +app+)
+           (= (vkind (vapp-head value)) +const+))
+      (values (acons right value past) (fx+ count 1))
+      (values past count)))
+
+(defun delta-expansion (a b ha hb past count)
+  "Expand the preferred side, or report equality or lack of an available unfolding."
+  (declare (fixnum count))
+  (cond ((and (null ha) (null hb)) (values :stuck a b past count))
+        ((null hb) (values nil (unfold-core a) b past count))
+        ((null ha) (values nil a (unfold-core b) past count))
+        (t
+         (let ((order (unfold-order ha hb)))
+           (declare (fixnum order))
+           (cond
+             ((< order 0)
+              (multiple-value-setq (past count) (remember-unfolding a nil ha past count))
+              (values nil (unfold-core a) b past count))
+             ((> order 0)
+              (multiple-value-setq (past count) (remember-unfolding b t hb past count))
+              (values nil a (unfold-core b) past count))
+             ((and (typep ha 'fixnum) (same-const-app-p a b) (probe-args a b))
+              (values :equal a b past count))
+             (t (values nil (unfold-core a) (unfold-core b) past count)))))))
+
+(defun closed-nat-comparison (a b)
+  "Decide equality by reducing a closed Nat operation on either side."
+  (unless (or (vopen a) (vopen b))
+    (let ((av (reduce-nat a)))
+      (when av (return-from closed-nat-comparison (values t (def-eq-core av b)))))
+    (let ((bv (reduce-nat b)))
+      (when bv (values t (def-eq-core a bv))))))
+
 (defun lazy-delta (a b)
-  "(VALUES DECIDED RESULT A B): a decision, or the two sides where no
-unfolding applies."
-  (let ((past '()) (npast 0))
-    (declare (fixnum npast))
-    (flet ((remember (right v hint)
-             (when (and (< npast +past+) (typep hint 'fixnum) (= (vkind v) +app+)
-                        (= (vkind (vapp-head v)) +const+))
-               (push (cons right v) past)
-               (incf npast))))
-      (loop
-        (multiple-value-bind (d r) (offset a b)
-          (when d (return (values t r))))
-        (unless (or (vopen a) (vopen b))
-          (let ((av (reduce-nat a)))
-            (when av (return (values t (def-eq-core av b)))))
-          (let ((bv (reduce-nat b)))
-            (when bv (return (values t (def-eq-core a bv))))))
-        (let ((ha (delta-hint a)) (hb (delta-hint b)))
-          (when (and past (met-past a b past)) (return (values t t)))
-          (cond ((and (null ha) (null hb)) (return (values nil nil a b)))
-                ((null hb) (setf a (unfold-core a)))
-                ((null ha) (setf b (unfold-core b)))
-                (t (let ((o (unfold-order ha hb)))
-                     (declare (fixnum o))
-                     (cond ((< o 0) (remember nil a ha) (setf a (unfold-core a)))
-                           ((> o 0) (remember t b hb) (setf b (unfold-core b)))
-                           (t (when (and (typep ha 'fixnum) (same-const-app-p a b) (probe-args a b))
-                                (return (values t t)))
-                              (setf a (unfold-core a) b (unfold-core b))))))))
-        (multiple-value-bind (d r) (quick a b)
-          (when d (return (values t r))))))))
+  "Decide equality by unfolding; otherwise return the two core-normal forms."
+  (let ((past nil) (count 0) (status nil))
+    (declare (fixnum count))
+    (loop
+      (multiple-value-bind (decided result) (offset a b)
+        (when decided (return (values t result))))
+      (multiple-value-bind (decided result) (closed-nat-comparison a b)
+        (when decided (return (values t result))))
+      (let ((ha (delta-hint a)) (hb (delta-hint b)))
+        (when (and past (met-past a b past)) (return (values t t)))
+        (multiple-value-setq (status a b past count) (delta-expansion a b ha hb past count))
+        (case status
+          (:equal (return (values t t)))
+          (:stuck (return (values nil nil a b)))))
+      (multiple-value-bind (decided result) (quick a b)
+        (when decided (return (values t result)))))))
 
 ;;; ------------------------------------------------------------------
 ;;; The core
 
 (defun heads-eq (a b)
+  "Compare neutral heads, using conversion for the subjects of matching projections."
   (let ((k (vkind a)))
-    (and (= k (vkind b))
-         (cond ((= k +local+) (eq a b))
-               ((= k +const+) (and (eq (vconst-name a) (vconst-name b))
-                                   (levels-equiv* (vconst-levels a) (vconst-levels b))))
-               ((= k +proj+) (and (eq (vproj-sname a) (vproj-sname b))
-                                  (= (vproj-idx a) (vproj-idx b))
-                                  (def-eq (vproj-struct a) (vproj-struct b))))
-               (t nil)))))
+    (when (= k (vkind b))
+      (cond
+        ((= k +local+) (eq a b))
+        ((= k +const+)
+         (and (eq (vconst-name a) (vconst-name b))
+              (levels-equiv* (vconst-levels a) (vconst-levels b))))
+        ((= k +proj+)
+         (and (eq (vproj-sname a) (vproj-sname b)) (= (vproj-idx a) (vproj-idx b))
+              (def-eq (vproj-struct a) (vproj-struct b))))))))
 
 (defun def-eq-app (a b)
+  "Compare neutral applications, ignoring irrelevant arguments of constants."
   (and (= (vkind a) +app+) (= (vkind b) +app+)
        (= (length (vapp-args a)) (length (vapp-args b)))
        (heads-eq (vapp-head a) (vapp-head b))
@@ -435,17 +556,21 @@ unfolding applies."
            (every #'def-eq (vapp-args a) (vapp-args b)))))
 
 (defun eta (a b)
-  (and (= (vkind a) +lam+) (/= (vkind b) +lam+)
-       (let ((st (whnf (vtype b))))
-         (and (= (vkind st) +pi+)
-              (let ((d (vpi-dom st)) (td (force (vlam-dom a))))
-                (and (or (eq td d) (def-eq td d))
-                     (restoring-depth
-                       (let ((x (binder-local d)))
-                         (def-eq (inst (vlam-env a) (vlam-sub a) (vlam-body a) (vlam-typed a) x)
-                                 (apply1 b x))))))))))
+  "Compare lambda A with the eta expansion of non-lambda B."
+  (unless (and (= (vkind a) +lam+) (/= (vkind b) +lam+))
+    (return-from eta nil))
+  (let ((type (whnf (vtype b))))
+    (unless (= (vkind type) +pi+) (return-from eta nil))
+    (let ((domain (vpi-dom type)) (lambda-domain (force (vlam-dom a))))
+      (when (or (eq lambda-domain domain) (def-eq lambda-domain domain))
+        (restoring-depth
+          (let ((x (binder-local domain)))
+            (def-eq
+             (inst (vlam-env a) (vlam-sub a) (vlam-body a) (vlam-typed a) x)
+             (apply1 b x))))))))
 
 (defun eta-struct (a b)
+  "Compare A against the structure constructor application B field by field."
   (let ((ci (ctor-info (head-of b))))
     (and ci
          (= (nargs b) (fx+ (cinfo-nparams ci) (cinfo-nfields ci)))
@@ -456,101 +581,106 @@ unfolding applies."
              (unless (def-eq (do-proj (cinfo-induct ci) i a) (svref args (fx+ np i)))
                (return nil)))))))
 
+(defun string-ctor-headed-p (v)
+  "Whether V is headed by String.ofList."
+  (let ((head (head-of v)))
+    (and (= (vkind head) +const+) (eq (vconst-name head) *n-string-oflist*))))
+
 (defun string-expand (a b)
-  (flet ((of-list-p (v) (let ((h (head-of v)))
-                          (and (= (vkind h) +const+) (eq (vconst-name h) *n-string-oflist*)))))
-    (cond ((and (= (vkind a) +str+) (of-list-p b)) (values t (def-eq-core (str-to-ctor a) b)))
-          ((and (= (vkind b) +str+) (of-list-p a)) (values t (def-eq-core a (str-to-ctor b))))
-          (t (values nil nil)))))
+  "Compare a string literal and String.ofList by expanding the literal."
+  (cond ((and (= (vkind a) +str+) (string-ctor-headed-p b)) (values t (def-eq-core (str-to-ctor a) b)))
+        ((and (= (vkind b) +str+) (string-ctor-headed-p a)) (values t (def-eq-core a (str-to-ctor b))))
+        (t (values nil nil))))
+
+(declaim (inline rec-major-index))
+(defun rec-major-index (rec)
+  "Index of the major argument in the recursor REC's spine."
+  (fx+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec) (cinfo-nindices rec)))
 
 (defun partial-p (v)
-  "A constructor of a structure, or a recursor with eta or K, short of
-arguments."
-  (let ((h (head-of v)))
-    (and (= (vkind h) +const+)
-         (let ((c (find-const (vconst-name h))))
-           (and c
-                (case (cinfo-kind c)
-                  (:ctor (and (< (nargs v) (fx+ (cinfo-nparams c) (cinfo-nfields c)))
-                              (is-structure-like (cinfo-induct c))))
-                  (:rec (and (<= (nargs v) (fx+ (cinfo-nparams c) (cinfo-nmotives c)
-                                                (cinfo-nminors c) (cinfo-nindices c)))
-                             (or (cinfo-k c)
-                                 (let ((i (rec-induct c))) (and i (is-structure-like i))))))))))))
+  "Whether V is a partially applied constructor or recursor admitting eta or K."
+  (let* ((head (head-of v)) (c (and (= (vkind head) +const+) (find-const (vconst-name head)))))
+    (when c
+      (case (cinfo-kind c)
+        (:ctor
+         (and (< (nargs v) (fx+ (cinfo-nparams c) (cinfo-nfields c)))
+              (is-structure-like (cinfo-induct c))))
+        (:rec
+         (and (<= (nargs v) (rec-major-index c))
+              (or (cinfo-k c) (let ((ind (rec-induct c))) (and ind (is-structure-like ind))))))))))
 
 (defun eta-partial (a b)
-  (and (or (partial-p a) (partial-p b))
-       (let ((ta (whnf (vtype a))))
-         (and (= (vkind ta) +pi+)
-              (let ((tb (whnf (vtype b))))
-                (and (= (vkind tb) +pi+)
-                     (let ((d (vpi-dom ta)) (e (vpi-dom tb)))
-                       (and (or (eq d e) (def-eq d e))
-                            (restoring-depth
-                              (let ((x (binder-local d)))
-                                (def-eq (apply1 a x) (apply1 b x))))))))))))
+  "Compare underapplied eta- or K-enabled functions on a fresh common local."
+  (unless (or (partial-p a) (partial-p b)) (return-from eta-partial nil))
+  (let ((ta (whnf (vtype a))))
+    (unless (= (vkind ta) +pi+) (return-from eta-partial nil))
+    (let ((tb (whnf (vtype b))))
+      (unless (= (vkind tb) +pi+) (return-from eta-partial nil))
+      (let ((d (vpi-dom ta)) (e (vpi-dom tb)))
+        (when (or (eq d e) (def-eq d e))
+          (restoring-depth
+            (let ((x (binder-local d)))
+              (def-eq (apply1 a x) (apply1 b x)))))))))
+
+(defun unit-structure-value-p (v type)
+  "Whether every field of structure value V is a proof or recursively unit-valued."
+  (let ((head (head-of type)))
+    (when (= (vkind head) +const+)
+      (let* ((name (vconst-name head)) (ctor (structure-ctor name)))
+        (when ctor
+          (dotimes (i (cinfo-nfields ctor) t)
+            (let ((field (do-proj name i v)))
+              (unless (or (is-prop (vtype field)) (unit-valued field))
+                (return nil)))))))))
 
 (defun unit-valued (v)
-  "Values of a Pi into a unit-like type, or of a structure whose fields are
-all proofs or unit-like, are all equal."
+  "Whether all values of V's type are equal, including functions with unit-like results."
   (let ((ty (whnf (vtype v))))
     (cond ((= (vkind ty) +pi+)
            (restoring-depth
-             (let ((x (binder-local (vpi-dom ty))))
-               (unit-valued (apply1 v x)))))
-          ((>= (vkind ty) +const+)
-           (let ((h (head-of ty)))
-             (and (= (vkind h) +const+)
-                  (let ((ctor (structure-ctor (vconst-name h))))
-                    (and ctor
-                         (dotimes (i (cinfo-nfields ctor) t)
-                           (let ((p (do-proj (vconst-name h) i v)))
-                             (unless (or (is-prop (vtype p)) (unit-valued p))
-                               (return nil)))))))))
-          (t nil))))
+             (let ((x (binder-local (vpi-dom ty)))) (unit-valued (apply1 v x)))))
+          ((>= (vkind ty) +const+) (unit-structure-value-p v ty)))))
 
 (defun unit-like (a b)
+  "Whether A and B have the same unit-like type."
   (and (unit-valued a)
        (def-eq-core (vtype a) (vtype b))))
 
 (defun def-eq-core (a b)
+  "Compare A and B after the outer identity and memo handling."
   (multiple-value-bind (d r) (quick a b)
     (if d r (def-eq-reduce a b))))
 
+(declaim (inline evaluates-to-true-p equal-app-probe-p def-eq-normal-forms))
+(defun evaluates-to-true-p (a b)
+  "Whether B is Bool.true and reducing closed A yields Bool.true."
+  (and (not (vopen a))
+       (= (vkind b) +const+) (eq (vconst-name b) *n-bool-true*)
+       (let ((w (whnf a))) (and (= (vkind w) +const+) (eq (vconst-name w) *n-bool-true*)))))
+
+(defun equal-app-probe-p (a b)
+  "Whether the bounded argument probe proves equal unfoldable applications."
+  (and (same-const-app-p a b)
+       (let ((hint (delta-hint a))) (and hint (probe-args a b (probe-budget hint))))))
+
+(defun def-eq-normal-forms (a b)
+  "Compare core-normal values using congruence, eta and unit-like conversion."
+  (let ((ka (vkind a)) (kb (vkind b)))
+    (when (and (= ka kb) (or (= ka +const+) (= ka +proj+)) (heads-eq a b))
+      (return-from def-eq-normal-forms t)))
+  (or (def-eq-app a b) (eta a b) (eta b a) (eta-struct a b) (eta-struct b a) (eta-partial a b)
+      (multiple-value-bind (decided result) (string-expand a b)
+        (if decided result (unit-like a b)))))
+
 (defun def-eq-reduce (a b)
-  "DEF-EQ-CORE past QUICK."
-  ;; Bool.true on the right: compare by evaluating the left.
-  (when (and (not (vopen a))
-             (= (vkind b) +const+) (eq (vconst-name b) *n-bool-true*)
-             (let ((w (whnf a))) (and (= (vkind w) +const+) (eq (vconst-name w) *n-bool-true*))))
-    (return-from def-eq-reduce t))
-  (when (and (same-const-app-p a b)
-             (let ((h (delta-hint a))) (and h (probe-args a b (probe-budget h)))))
-    (return-from def-eq-reduce t))
+  "Compare A and B when the cheap cases have not decided their equality."
+  (when (or (evaluates-to-true-p a b) (equal-app-probe-p a b)) (return-from def-eq-reduce t))
   (unless (statically-not-proof a)
-    (multiple-value-bind (d r) (proof-irrel a b)
-      (when d (return-from def-eq-reduce r))))
+    (multiple-value-bind (decided result) (proof-irrel a b)
+      (when decided (return-from def-eq-reduce result))))
   (let ((an (whnf-core a)) (bn (whnf-core b)))
     (when (or (not (eq an a)) (not (eq bn b)))
-      (multiple-value-bind (d r) (quick an bn)
-        (when d (return-from def-eq-reduce r))))
-    (multiple-value-bind (d r an1 bn1) (lazy-delta an bn)
-      (when d (return-from def-eq-reduce r))
-      (setf an an1 bn bn1))
-    (let ((ka (vkind an)) (kb (vkind bn)))
-      (when (and (= ka +const+) (= kb +const+)
-                 (eq (vconst-name an) (vconst-name bn))
-                 (levels-equiv* (vconst-levels an) (vconst-levels bn)))
-        (return-from def-eq-reduce t))
-      (when (and (= ka +proj+) (= kb +proj+)
-                 (eq (vproj-sname an) (vproj-sname bn)) (= (vproj-idx an) (vproj-idx bn))
-                 (def-eq (vproj-struct an) (vproj-struct bn)))
-        (return-from def-eq-reduce t)))
-    ;; LAZY-DELTA only returns its WHNF-CORE inputs or UNFOLD-CORE results,
-    ;; so both sides are already core-normal here.
-    (when (or (def-eq-app an bn) (eta an bn) (eta bn an)
-              (eta-struct an bn) (eta-struct bn an) (eta-partial an bn))
-      (return-from def-eq-reduce t))
-    (multiple-value-bind (d r) (string-expand an bn)
-      (when d (return-from def-eq-reduce r)))
-    (unit-like an bn)))
+      (multiple-value-bind (decided result) (quick an bn)
+        (when decided (return-from def-eq-reduce result))))
+    (multiple-value-bind (decided result an bn) (lazy-delta an bn)
+      (if decided result (def-eq-normal-forms an bn)))))

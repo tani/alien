@@ -1,30 +1,23 @@
 (defpackage #:clean/src/io/ndjson
   (:use #:common-lisp)
-  (:import-from #:clean
-                #:%mk-let #:%mk-proj
-                #:*anonymous* #:*intern-perm* #:*level-zero*
-                #:binder-bvr
-                #:cinfo-block #:cinfo-quot-kind
-                #:expr #:expr-info
-                #:generic-arithmetic
-                #:info-bvr #:info-flags #:info-hash
-                #:kernel-error #:kernel-error-message #:kfail
-                #:let-hash
-                #:make-cinfo #:make-ind-block #:make-rec-rule
-                #:mk-bvar #:mk-const #:mk-imax-core #:mk-max-core #:mk-name
-                #:mk-natlit #:mk-param #:mk-sort #:mk-strlit #:mk-succ
-                #:name #:name-decl #:name-table-reserve #:name-to-string
-                #:proj-hash
-                #:raw-app #:raw-lam #:raw-node #:raw-pi #:reject-declaration
-                #:truly-the #:with-support)
+  (:import-from #:clean/src/shared/package #:generic-arithmetic #:kernel-error #:kernel-error-message #:kfail
+    #:reject-declaration)
+  (:import-from #:clean/src/shared/name #:*anonymous* #:mk-name #:name #:name-decl #:name-table-reserve
+    #:name-to-string)
+  (:import-from #:clean/src/shared/level #:*level-zero* #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ)
+  (:import-from #:clean/src/shared/expr #:%mk-let #:%mk-proj #:*intern-perm* #:binder-bvr #:expr #:expr-info
+    #:info-bvr #:info-flags #:info-hash #:let-hash #:mk-bvar #:mk-const #:mk-natlit #:mk-sort #:mk-strlit
+    #:proj-hash #:raw-app #:raw-lam #:raw-node #:raw-pi #:truly-the #:with-support)
+  (:import-from #:clean/src/shared/env #:cinfo-block #:cinfo-quot-kind #:make-cinfo #:make-ind-block
+    #:make-rec-rule)
   (:export #:load-ndjson #:reset-keys))
 
 (in-package #:clean/src/io/ndjson)
 (declaim (optimize (speed 3)
-                   (safety 0)
-                   (debug 0)
-                   (space 0)
-                   (compilation-speed 0))) ; see package.lisp
+                (safety 0)
+                (debug 0)
+                (space 0)
+                (compilation-speed 0))) ; see package.lisp
 
 ;;; A small, allocation-conscious JSON reader specialised for the
 ;;; olean-export NDJSON format (versions 3.1.0 and 3.2.0).  Each line goes
@@ -39,81 +32,105 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
 (defparameter *keys*
-  '(:meta :in :il :ie :str :num :pre :i :param :succ :max :imax :bvar :sort :const :name :us
-    :app :fn :arg :lam :forallE :letE :binderInfo :body :type :value :nondep :mdata :expr
-    :proj :typeName :idx :struct :natVal :strVal :def :thm :axiom :opaque :quot :inductive
-    :all :hints :regular :levelParams :safety :isUnsafe :kind :ctors :recs :types :cidx
-    :induct :numFields :numParams :k :numIndices :numMinors :numMotives :rules :ctor :nfields
-    :rhs :isRec :isReflexive :numNested :exporter :format :lean :version :githash
-    :isImpredicative :isK :hasProjections :hasEta :hasLargeElim))
+  '(:meta :in :il :ie :str :num :pre :i :param :succ :max :imax :bvar :sort :const
+    :name :us :app :fn :arg :lam :forallE :letE :binderInfo :body :type :value :nondep
+    :mdata :expr :proj :typeName :idx :struct :natVal :strVal :def :thm :axiom :opaque
+    :quot :inductive :all :hints :regular :levelParams :safety :isUnsafe :kind :ctors :recs
+    :types :cidx :induct :numFields :numParams :k :numIndices :numMinors :numMotives :rules
+    :ctor :nfields :rhs :isRec :isReflexive :numNested :exporter :format :lean :version
+    :githash :isImpredicative :isK :hasProjections :hasEta :hasLargeElim))
 
-(defun key-index-of (k) (or (position k (the list *keys*) :test #'eq) (error "unknown key ~S" k))))
+(defun key-index-of (k)
+  "Return the fixed scanner index of known keyword K."
+  (or (position k (the list *keys*) :test #'eq)
+      (error "unknown key ~S" k))))
 
 
 (defun key-name (k)
+  "Return K's case-sensitive JSON spelling when it differs from lowercasing."
   ;; JSON keys are case sensitive; map from the canonical spelling.
   (ecase k
-    (:forallE "forallE") (:letE "letE") (:binderInfo "binderInfo") (:typeName "typeName")
-    (:natVal "natVal") (:strVal "strVal") (:levelParams "levelParams") (:isUnsafe "isUnsafe")
-    (:numFields "numFields") (:numParams "numParams") (:numIndices "numIndices")
-    (:numMinors "numMinors") (:numMotives "numMotives") (:isRec "isRec")
-    (:isReflexive "isReflexive") (:numNested "numNested") (:isImpredicative "isImpredicative")
-    (:isK "isK") (:hasProjections "hasProjections") (:hasEta "hasEta") (:hasLargeElim "hasLargeElim")))
+    (:forallE "forallE") (:letE "letE") (:binderInfo "binderInfo")
+    (:typeName "typeName") (:natVal "natVal") (:strVal "strVal")
+    (:levelParams "levelParams") (:isUnsafe "isUnsafe")
+    (:numFields "numFields") (:numParams "numParams")
+    (:numIndices "numIndices") (:numMinors "numMinors")
+    (:numMotives "numMotives") (:isRec "isRec")
+    (:isReflexive "isReflexive") (:numNested "numNested")
+    (:isImpredicative "isImpredicative") (:isK "isK")
+    (:hasProjections "hasProjections") (:hasEta "hasEta")
+    (:hasLargeElim "hasLargeElim")))
 
 ;;; Keys are resolved to their index in *KEYS* straight from the input
 ;;; buffer: a small open-addressed table compared byte by byte, so looking
 ;;; a key up allocates nothing.
 
-(defmacro kx (k) (key-index-of k))
+(defmacro kx (k)
+  "Expand known key K to its fixed scanner index."
+  (key-index-of k))
 
 (defconstant +key-slots+ 512)
 (defvar *key-kws* (coerce (the list *keys*) 'simple-vector))
 (defvar *key-slot-bytes* (make-array +key-slots+ :initial-element nil))
 (defvar *key-slot-idx* (make-array +key-slots+ :element-type 'fixnum :initial-element -1))
 (declaim (type simple-vector *key-kws* *key-slot-bytes*)
-         (type (simple-array fixnum (#.+key-slots+)) *key-slot-idx*))
+  (type (simple-array fixnum (#.+key-slots+)) *key-slot-idx*))
 
 (declaim (inline key-hash))
 (defun key-hash (buf start end)
-  (declare (type (simple-array (unsigned-byte 8) (*)) buf) (fixnum start end)
-           (optimize (speed 3) (safety 0)))
+  "Hash BUF[START,END) to a key-table slot using only input bytes."
+  (declare (type octets buf) (fixnum start end)
+    (optimize (speed 3) (safety 0)))
   (let ((h (- end start)))
     (declare (type (unsigned-byte 24) h))
     (loop for i of-type fixnum from start below end
-          do (setf h (logand (+ (* h 33) (aref buf i)) #xFFFFFF)))
+      do (setf h (logand (+ (* h 33) (aref buf i)) #xFFFFFF)))
     (logand (logxor h (ash h -9)) (1- +key-slots+))))
 
 (defun reset-keys ()
   "Release the key byte vectors retained by the previous input."
   (fill *key-slot-bytes* nil))
 
+(defun init-key-slot (k idx)
+  "Install K at scanner index IDX in the byte-comparing hash table."
+  (let* ((s (handler-case (key-name k)
+              (error () (string-downcase (symbol-name k)))))
+         (b (sb-ext:string-to-octets s :external-format :utf-8))
+         (slot (key-hash b 0 (length b))))
+    (loop while (svref *key-slot-bytes* slot)
+      do (setf slot (logand (1+ slot) (1- +key-slots+))))
+    (setf (svref *key-slot-bytes* slot) b
+      (aref *key-slot-idx* slot) idx)))
+
 (defun init-keys ()
+  "Rebuild the key lookup table for a new input file."
   (reset-keys)
   (fill *key-slot-idx* -1)
   (loop for k in *keys* for idx of-type fixnum from 0
-        do (let* ((s (handler-case (key-name k) (error () (string-downcase (symbol-name k)))))
-                  (b (sb-ext:string-to-octets s :external-format :utf-8))
-                  (slot (key-hash b 0 (length b))))
-             (loop while (svref *key-slot-bytes* slot)
-                   do (setf slot (logand (1+ slot) (1- +key-slots+))))
-             (setf (svref *key-slot-bytes* slot) b
-                   (aref *key-slot-idx* slot) idx))))
+    do (init-key-slot k idx)))
+
+(declaim (inline key-bytes=))
+(defun key-bytes= (kb buf start len)
+  "Whether key bytes KB match LEN bytes of BUF beginning at START."
+  (declare (type octets kb buf) (fixnum start len))
+  (and (= (length kb) len)
+    (loop for j of-type fixnum below len
+      always (= (aref kb j) (aref buf (+ start j))))))
 
 (defun key-index (buf start end)
   "Index in *KEYS* of the key spelled by BUF[START,END), or -1."
-  (declare (type (simple-array (unsigned-byte 8) (*)) buf) (fixnum start end)
-           (optimize (speed 3) (safety 0)))
+  (declare (type octets buf) (fixnum start end)
+    (optimize (speed 3) (safety 0)))
   (let ((slot (key-hash buf start end)) (len (- end start)))
     (declare (fixnum slot len))
-    (loop (let ((kb (svref *key-slot-bytes* slot)))
-            (when (null kb) (return -1))
-            (let ((kb kb))
-              (declare (type (simple-array (unsigned-byte 8) (*)) kb))
-              (when (and (= (length kb) len)
-                         (loop for j of-type fixnum below len
-                               always (= (aref kb j) (aref buf (+ start j)))))
-                (return (aref *key-slot-idx* slot))))
-            (setf slot (logand (1+ slot) (1- +key-slots+)))))))
+    (loop
+      (let ((kb (svref *key-slot-bytes* slot)))
+        (when (null kb) (return -1))
+        (let ((kb kb))
+          (declare (type octets kb))
+          (when (key-bytes= kb buf start len)
+            (return (aref *key-slot-idx* slot))))
+        (setf slot (logand (1+ slot) (1- +key-slots+)))))))
 
 (defstruct (jparser (:constructor make-jparser (buf pos end)))
   (buf nil :type octets)
@@ -121,19 +138,26 @@
   (end 0 :type fixnum))
 
 (declaim (inline jp-peek jp-skip-ws))
-(defun jp-peek (p) (aref (jparser-buf p) (jparser-pos p)))
+(defun jp-peek (p)
+  "Return the byte at P's current parser position."
+  (aref (jparser-buf p) (jparser-pos p)))
 
 (defun jp-skip-ws (p)
+  "Advance P over spaces, tabs and carriage returns."
   (let ((buf (jparser-buf p)) (i (jparser-pos p)))
     (declare (fixnum i))
-    (loop while (let ((c (aref buf i))) (or (= c 32) (= c 9) (= c 13))) do (incf i))
+    (loop while (let ((c (aref buf i)))
+                (or (= c 32) (= c 9) (= c 13)))
+      do (incf i))
     (setf (jparser-pos p) i)))
 
 (defun jp-error (p msg)
+  "Signal a JSON parse error at P's byte offset with message MSG."
   (kfail "JSON parse error at byte ~D: ~A" (jparser-pos p) msg))
 
 (declaim (inline jp-expect))
 (defun jp-expect (p c)
+  "Skip JSON whitespace and consume byte C, or signal a parse error."
   (declare (type (unsigned-byte 8) c))
   (jp-skip-ws p)
   (unless (= (jp-peek p) c) (jp-error p (format nil "expected ~C" (code-char c))))
@@ -150,67 +174,99 @@
     (key-index buf start i)))
 
 (defun jp-key (p)
+  "Read a quoted object key and return its keyword, rejecting unknown keys."
   (let* ((start (1+ (progn (jp-skip-ws p) (jparser-pos p))))
          (k (jp-key-index p)))
     (declare (fixnum k))
     (if (< k 0)
-        (kfail "unknown JSON key ~S"
-               (sb-ext:octets-to-string (jparser-buf p) :start start :end (1- (jparser-pos p))
-                                                        :external-format :utf-8))
+        (let ((bytes (jparser-buf p)) (end (1- (jparser-pos p))))
+          (kfail "unknown JSON key ~S"
+            (sb-ext:octets-to-string bytes :start start :end end
+              :external-format :utf-8)))
         (svref *key-kws* k))))
 
+(declaim (inline jp-string-body))
+(defun jp-string-body (buf start end escaped)
+  "Decode BUF[START,END), using escapes only when ESCAPED is true."
+  (declare (octets buf) (fixnum start end))
+  (if escaped
+      (decode-escaped buf start end)
+      (if (loop for j from start below end always (< (aref buf j) 128))
+          (let ((s (make-string (- end start) :element-type 'base-char)))
+            (loop for j from start below end for k from 0
+              do (setf (schar s k) (code-char (aref buf j))))
+            s)
+          (sb-ext:octets-to-string buf :start start :end end :external-format :utf-8))))
+
 (defun jp-string (p)
+  "Read one JSON string, retaining the input position and escape behavior."
   (declare (optimize (speed 3) (safety 0)))
   (jp-expect p 34)
   (let* ((buf (jparser-buf p)) (start (jparser-pos p)) (i start) (esc nil))
     (declare (fixnum i start))
-    (loop (let ((c (aref buf i)))
-            (cond ((= c 34) (return))
-                  ((= c 92) (setf esc t) (incf i 2))
-                  (t (incf i)))))
+    (loop
+      (let ((c (aref buf i)))
+        (cond ((= c 34) (return))
+          ((= c 92) (setf esc t) (incf i 2))
+          (t (incf i)))))
     (setf (jparser-pos p) (1+ i))
-    (if (not esc)
-        (if (loop for j from start below i always (< (aref buf j) 128))
-            (let ((s (make-string (- i start) :element-type 'base-char)))
-              (loop for j from start below i for k from 0
-                    do (setf (schar s k) (code-char (aref buf j))))
-              s)
-            (sb-ext:octets-to-string buf :start start :end i :external-format :utf-8))
-        (decode-escaped buf start i))))
+    (jp-string-body buf start i esc)))
+
+(defun escaped-codepoint (buf i)
+  "Decode the four hexadecimal bytes at BUF[I,I+4)."
+  (declare (octets buf) (fixnum i))
+  (parse-integer (map 'string #'code-char (subseq buf i (+ i 4))) :radix 16))
+
+(defun write-unicode-escape (buf i end out)
+  "Write the Unicode escape at I to OUT and return the next input index."
+  (declare (octets buf) (fixnum i end))
+  (let ((cp (escaped-codepoint buf i)))
+    (incf i 4)
+    (when (and (<= #xD800 cp #xDBFF) (< (+ i 1) end)
+      (= (aref buf i) 92) (= (aref buf (1+ i)) (char-code #\u)))
+      (let ((lo (escaped-codepoint buf (+ i 2))))
+        (when (<= #xDC00 lo #xDFFF)
+          (setf cp (+ #x10000 (ash (- cp #xD800) 10) (- lo #xDC00)))
+          (incf i 6))))
+    (write-char (code-char cp) out))
+  i)
+
+(defun write-simple-escape (e out)
+  "Write non-Unicode JSON escape byte E's character to OUT."
+  (case (code-char e)
+    (#\n (write-char #\Newline out))
+    (#\t (write-char #\Tab out))
+    (#\r (write-char #\Return out))
+    (#\b (write-char (code-char 8) out))
+    (#\f (write-char (code-char 12) out))
+    (t (write-char (code-char e) out))))
 
 (defun decode-escaped (buf start end)
   "The string of the JSON string body BUF[START,END), which has escapes.
 Each run of bytes between escapes is decoded as UTF-8 by itself."
   (declare (octets buf) (fixnum start end))
-  (let ((out (make-string-output-stream :element-type 'character))
-        (i start))
+  (let ((out (make-string-output-stream :element-type 'character)) (i start))
     (declare (fixnum i))
     (loop while (< i end)
-          do (let ((j (or (position 92 buf :start i :end end) end)))
-               (declare (fixnum j))
-               (when (< i j)
-                 (write-string (sb-ext:octets-to-string buf :start i :end j :external-format :utf-8) out))
-               (setf i j)
-               (when (< i end)
-                 (let ((e (aref buf (1+ i))))
-                   (incf i 2)
-                   (case (code-char e)
-                     (#\n (write-char #\Newline out))
-                     (#\t (write-char #\Tab out))
-                     (#\r (write-char #\Return out))
-                     (#\b (write-char (code-char 8) out))
-                     (#\f (write-char (code-char 12) out))
-                     (#\u (let ((cp (parse-integer (map 'string #'code-char (subseq buf i (+ i 4))) :radix 16)))
-                            (incf i 4)
-                            (when (and (<= #xD800 cp #xDBFF) (< (+ i 1) end) (= (aref buf i) 92)
-                                       (= (aref buf (1+ i)) (char-code #\u)))
-                              (let ((lo (parse-integer (map 'string #'code-char (subseq buf (+ i 2) (+ i 6))) :radix 16)))
-                                (when (<= #xDC00 lo #xDFFF)
-                                  (setf cp (+ #x10000 (ash (- cp #xD800) 10) (- lo #xDC00)))
-                                  (incf i 6))))
-                            (write-char (code-char cp) out)))
-                     (t (write-char (code-char e) out)))))))
+      do (let ((j (or (position 92 buf :start i :end end) end)))
+        (declare (fixnum j))
+        (decode-unescaped-run buf i j out)
+        (setf i j)
+        (when (< i end)
+          (let ((e (aref buf (1+ i))))
+            (incf i 2)
+            (if (= e (char-code #\u))
+                (setf i (write-unicode-escape buf i end out))
+                (write-simple-escape e out))))))
     (coerce (get-output-stream-string out) '(simple-array character (*)))))
+
+(defun decode-unescaped-run (buf i j out)
+  "UTF-8 decode BUF[I,J) to OUT when that run is nonempty."
+  (declare (octets buf) (fixnum i j))
+  (when (< i j)
+    (write-string
+      (sb-ext:octets-to-string buf :start i :end j :external-format :utf-8)
+      out)))
 
 (defun jp-number (p)
   "Integers of up to 18 digits are read as fixnums; longer ones as integers."
@@ -225,16 +281,17 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
             while (<= 48 c 57)
             ;; at most 17 digits so far, so n < 10^17 < 2^57 and n*10+9 stays a fixnum
             do (when (< (- i start) 18)
-                 (setf n (the (unsigned-byte 60) (+ (* (the (unsigned-byte 57) n) 10) (- c 48)))))
+                (setf n (the (unsigned-byte 60) (+ (* (the (unsigned-byte 57) n) 10) (- c 48)))))
                (incf i))
       (when (= i start) (jp-error p "number expected"))
       (setf (jparser-pos p) i)
       (let ((v (if (<= (- i start) 18)
-                   n
-                   (parse-integer (map 'string #'code-char (subseq buf start i))))))
+                n
+                (parse-integer (map 'string #'code-char (subseq buf start i))))))
         (if neg (if (typep v 'fixnum) (- v) (generic-arithmetic (- v))) v)))))
 
 (defun jp-value (p)
+  "Read one generic JSON value from P."
   (jp-skip-ws p)
   (let ((c (jp-peek p)))
     (case c
@@ -247,6 +304,7 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
       (t (jp-number p)))))
 
 (defun jp-array (p)
+  "Read a generic JSON array into a freshly allocated list."
   (jp-expect p 91)
   (jp-skip-ws p)
   (if (= (jp-peek p) 93)
@@ -257,42 +315,61 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
               (let ((c (jp-peek p)))
                 (incf (jparser-pos p))
                 (cond ((= c 44))
-                      ((= c 93) (return (nreverse items)))
-                      (t (jp-error p "bad array"))))))))
+                ((= c 93) (return (nreverse items)))
+                (t (jp-error p "bad array"))))))))
+
+(declaim (inline jp-object-entry))
+(defun jp-object-entry (p items)
+  "Push one key and its value onto reverse object plist ITEMS."
+  (declare (jparser p) (list items))
+  (let ((k (jp-key p)))
+    (jp-expect p 58)
+    (push k items)
+    (push (jp-value p) items)))
+
+(declaim (inline jp-object-separator))
+(defun jp-object-separator (p)
+  "Consume an object comma or closing brace; true only at the closing brace."
+  (declare (jparser p))
+  (jp-skip-ws p)
+  (let ((c (jp-peek p)))
+    (incf (jparser-pos p))
+    (cond ((= c 44) nil) ((= c 125) t) (t (jp-error p "bad object")))))
 
 (defun jp-object (p)
+  "Read a generic JSON object into a keyword plist."
   (jp-expect p 123)
   (jp-skip-ws p)
   (if (= (jp-peek p) 125)
       (progn (incf (jparser-pos p)) '())
       (let ((items '()))
-        (loop (let ((k (jp-key p)))
-                (jp-expect p 58)
-                (push k items)
-                (push (jp-value p) items))
-              (jp-skip-ws p)
-              (let ((c (jp-peek p)))
-                (incf (jparser-pos p))
-                (cond ((= c 44))
-                      ((= c 125) (return (nreverse items)))
-                      (t (jp-error p "bad object"))))))))
+        (loop
+          (setf items (jp-object-entry p items))
+          (when (jp-object-separator p) (return (nreverse items)))))))
 
-(defun jbool (v) (eq v t))
+(defun jbool (v)
+  "Translate the generic reader's true marker V to a Lisp boolean."
+  (eq v t))
 
 ;;; ------------------------------------------------------------------
 ;;; Import
 
 ;;; Only the first COUNT ids have been initialized.  TABLE-STORE fills gaps
 ;;; before exposing them, so unused capacity need not be initialized to NIL.
-(defstruct (itab (:constructor make-itab (&optional (size 1024) &aux (vec (make-array size)))))
+(defstruct (itab
+    (:constructor make-itab
+        (&optional (size 1024)
+         &aux (vec (make-array (the (and fixnum unsigned-byte) size))))))
   (vec nil :type simple-vector)
   (count 0 :type (and fixnum unsigned-byte)))
 
-(defstruct (importer (:copier nil) (:constructor make-importer (&optional (expr-size 1024))))
+(defstruct (importer
+    (:copier nil)
+    (:constructor make-importer (&optional (expr-size 1024))))
   (names (make-itab))
   (levels (make-itab))
-  (exprs (make-itab expr-size))
-  (decls '() :type list))                ; top-level declarations, last first
+  (exprs (make-itab (the (and fixnum unsigned-byte) expr-size)))
+  (decls '() :type list)) ; top-level declarations, last first
 
 (declaim (inline table-set imp-name imp-level imp-expr)
          (ftype (function (itab fixnum) (values simple-vector &optional)) grow-itab))
@@ -306,6 +383,7 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 
 (declaim (inline table-store))
 (defun table-store (tab id val what)
+  "Store VAL at sparse ID in TAB, rejecting duplicates and filling gaps."
   (declare (type (and fixnum unsigned-byte) id))
   (let* ((vec (itab-vec tab))
          (vec (if (< id (length vec)) vec (grow-itab tab id)))
@@ -318,11 +396,13 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
     (setf (svref vec id) val)))
 
 (defun table-set (tab id val what)
+  "Validate external ID before storing VAL in sparse table TAB."
   (unless (typep id '(and fixnum unsigned-byte)) (kfail "bad ~A id ~S" what id))
   (table-store tab id val what))
 
 (declaim (inline table-get))
 (defun table-get (tab id what)
+  "Resolve initialized sparse ID in TAB or signal an undefined-ID error."
   (declare (optimize (speed 3) (safety 0)))
   (or (and (typep id 'fixnum) (< -1 id (itab-count tab)) (svref (itab-vec tab) id))
       (kfail "undefined ~A id ~D" what id)))
@@ -336,33 +416,42 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 
 (declaim (inline raw-let raw-proj))
 (defun raw-let (type ti val vi body bi* bname)
+  "Construct an uninterned let node from imported components and info words."
   (declare (type expr type val body) (type (unsigned-byte 62) ti vi bi*) (inline %mk-let))
   (let ((bvr (max (info-bvr ti) (info-bvr vi) (binder-bvr 0 (info-bvr bi*)))))
     (with-support ((raw-node (lambda (info) (%mk-let info type val body bname))
-                             (let-hash (info-hash ti) (info-hash vi) (info-hash bi*)) bvr
-                             (logior (info-flags ti) (info-flags vi) (info-flags bi*)))
-                   bvr)
+                (let-hash (info-hash ti) (info-hash vi) (info-hash bi*)) bvr
+                (logior (info-flags ti) (info-flags vi) (info-flags bi*)))
+                bvr)
       (type ti) (val vi) (body bi* 1))))
 
 (defun raw-proj (sname idx struct si)
+  "Construct an uninterned projection after validating its field index."
   (declare (type expr struct) (type name sname) (type (unsigned-byte 62) si) (inline %mk-proj))
   (unless (typep idx '(and fixnum unsigned-byte)) (kfail "bad projection index ~S" idx))
   (with-support ((raw-node (lambda (info) (%mk-proj info sname idx struct))
-                           (proj-hash sname idx (info-hash si)) (info-bvr si) (info-flags si))
-                 (info-bvr si))
+                (proj-hash sname idx (info-hash si)) (info-bvr si) (info-flags si))
+                (info-bvr si))
     (struct si)))
 
-(defun imp-name (imp id) (table-get (importer-names imp) id "name"))
-(defun imp-level (imp id) (table-get (importer-levels imp) id "level"))
+(defun imp-name (imp id)
+  "Resolve name ID in IMP."
+  (table-get (importer-names imp) id "name"))
+
+(defun imp-level (imp id)
+  "Resolve universe level ID in IMP."
+  (table-get (importer-levels imp) id "level"))
 
 (declaim (inline expr-set)
          (ftype (function (importer t) (values expr &optional)) imp-expr))
 (defun expr-set (imp id e)
+  "Validate and store expression E at ID in IMP's sparse expression table."
   (declare (type expr e))
   (unless (typep id '(unsigned-byte 40)) (kfail "bad expr id ~S" id))
   (table-store (importer-exprs imp) id e "expr"))
 
 (defun imp-expr (imp id)
+  "Resolve expression ID in IMP, returning a typed expression node."
   (the expr (table-get (importer-exprs imp) id "expr")))
 
 (defmacro with-exprs (imp bindings &body body)
@@ -373,67 +462,112 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
      ,@body))
 
 (defun binder-info-of (s)
+  "Translate generic binder annotation string S to its internal keyword."
   (cond ((equal s "default") :default) ((equal s "implicit") :implicit)
         ((equal s "instImplicit") :inst-implicit) ((equal s "strictImplicit") :strict-implicit)
         (t (kfail "bad binderInfo ~S" s))))
 
+(defun import-name-line (imp obj)
+  "Import a generic string or numeric name plist OBJ."
+  (let ((id (getf obj :in)))
+    (table-set (importer-names imp) id
+      (let ((str (getf obj :str)) (num (getf obj :num)))
+        (cond
+          (str (mk-name (imp-name imp (getf str :pre)) (getf str :str)))
+          (num (mk-name (imp-name imp (getf num :pre)) (getf num :i)))
+          (t (kfail "bad name record"))))
+      "name")))
+
+(defun import-level-line (imp obj first-key)
+  "Import a generic level plist OBJ whose initial key is FIRST-KEY."
+  (let* ((id (getf obj :il))
+         (o (if (eq first-key :il) (cddr obj) obj))
+         (tag (first o)) (v (second o)))
+    (table-set (importer-levels imp) id
+      (case tag
+        (:succ (mk-succ (imp-level imp v)))
+        (:max (mk-max-core (imp-level imp (first v)) (imp-level imp (second v))))
+        (:imax (mk-imax-core (imp-level imp (first v)) (imp-level imp (second v))))
+        (:param (mk-param (imp-name imp v)))
+        (t (kfail "bad level record ~S" obj)))
+      "level")))
+
+(defun import-application (imp v)
+  "Import application fields V using IDs from IMP."
+  (with-exprs imp ((f fi (getf v :fn)) (a ai (getf v :arg)))
+    (raw-app f fi a ai)))
+
+(defun import-lambda (imp v)
+  "Import lambda binder and body fields V using IDs from IMP."
+  (with-exprs imp ((d di (getf v :type)) (b bi (getf v :body)))
+    (raw-lam d di b bi (imp-name imp (getf v :name))
+      (binder-info-of (getf v :binderInfo)))))
+
+(defun import-forall (imp v)
+  "Import dependent function binder and body fields V."
+  (with-exprs imp ((d di (getf v :type)) (b bi (getf v :body)))
+    (raw-pi d di b bi (imp-name imp (getf v :name))
+      (binder-info-of (getf v :binderInfo)))))
+
+(defun import-let-expression (imp v)
+  "Import let type, value and body fields V using IDs from IMP."
+  (with-exprs imp ((ty ti (getf v :type)) (val vi (getf v :value))
+                (b bi (getf v :body)))
+    (raw-let ty ti val vi b bi (imp-name imp (getf v :name)))))
+
+(defun import-projection (imp v)
+  "Import projection structure, type name and index fields V."
+  (with-exprs imp ((st si (getf v :struct)))
+    (raw-proj (imp-name imp (getf v :typeName)) (getf v :idx) st si)))
+
+(defun import-natural (v)
+  "Validate a nonempty decimal natural literal V and construct its node."
+  (unless (and (stringp v) (> (length v) 0) (every #'digit-char-p v))
+    (kfail "bad natVal ~S" v))
+  (mk-natlit (parse-integer v)))
+
+(defun import-expression (imp obj tag v)
+  "Build generic expression TAG from V, retaining OBJ for error reports."
+  (case tag
+    (:bvar (mk-bvar v))
+    (:sort (mk-sort (imp-level imp v)))
+    (:const (mk-const (imp-name imp (getf v :name))
+              (mapcar (lambda (l) (imp-level imp l)) (getf v :us))))
+    (:app (import-application imp v))
+    (:lam (import-lambda imp v))
+    (:forallE (import-forall imp v))
+    (:letE (import-let-expression imp v))
+    (:mdata (imp-expr imp (getf v :expr)))
+    (:proj (import-projection imp v))
+    (:natVal (import-natural v))
+    (:strVal (mk-strlit v))
+    (t (kfail "bad expr record ~S" obj))))
+
+(defun import-expression-line (imp obj first-key)
+  "Import a generic expression plist OBJ whose initial key is FIRST-KEY."
+  (let* ((id (getf obj :ie))
+         (o (if (eq first-key :ie) (cddr obj) obj))
+         (tag (first o)) (v (second o)))
+    (expr-set imp id (import-expression imp obj tag v))))
+
+(defun check-format-version (obj)
+  "Accept exporter format versions 3.1.0 and 3.2.0 in metadata OBJ."
+  (let ((version (getf (getf (second obj) :format) :version)))
+    (unless (member version '("3.1.0" "3.2.0") :test #'equal)
+      (kfail "unsupported format version ~S" version))))
+
 (defun import-line (imp obj)
+  "Route one generic name, level, expression, metadata or declaration plist."
   (let ((k (first obj)))
     (cond
-      ((getf obj :in)
-       (let ((id (getf obj :in)))
-         (table-set (importer-names imp) id
-                    (let ((str (getf obj :str)) (num (getf obj :num)))
-                      (cond (str (mk-name (imp-name imp (getf str :pre)) (getf str :str)))
-                            (num (mk-name (imp-name imp (getf num :pre)) (getf num :i)))
-                            (t (kfail "bad name record"))))
-                    "name")))
-      ((getf obj :il)
-       (let ((id (getf obj :il)) (o (if (eq k :il) (cddr obj) obj)))
-         (table-set (importer-levels imp) id
-                    (let ((tag (first o)) (v (second o)))
-                      (case tag
-                        (:succ (mk-succ (imp-level imp v)))
-                        (:max (mk-max-core (imp-level imp (first v)) (imp-level imp (second v))))
-                        (:imax (mk-imax-core (imp-level imp (first v)) (imp-level imp (second v))))
-                        (:param (mk-param (imp-name imp v)))
-                        (t (kfail "bad level record ~S" obj))))
-                    "level")))
-      ((getf obj :ie)
-       (let* ((id (getf obj :ie))
-              (o (if (eq k :ie) (cddr obj) obj))
-              (tag (first o)) (v (second o)))
-         (expr-set
-          imp id
-          (case tag
-            (:bvar (mk-bvar v))
-            (:sort (mk-sort (imp-level imp v)))
-            (:const (mk-const (imp-name imp (getf v :name))
-                              (mapcar (lambda (l) (imp-level imp l)) (getf v :us))))
-            (:app (with-exprs imp ((f fi (getf v :fn)) (a ai (getf v :arg)))
-                    (raw-app f fi a ai)))
-            (:lam (with-exprs imp ((d di (getf v :type)) (b bi (getf v :body)))
-                    (raw-lam d di b bi (imp-name imp (getf v :name)) (binder-info-of (getf v :binderInfo)))))
-            (:forallE (with-exprs imp ((d di (getf v :type)) (b bi (getf v :body)))
-                        (raw-pi d di b bi (imp-name imp (getf v :name)) (binder-info-of (getf v :binderInfo)))))
-            (:letE (with-exprs imp ((ty ti (getf v :type)) (val vi (getf v :value)) (b bi (getf v :body)))
-                     (raw-let ty ti val vi b bi (imp-name imp (getf v :name)))))
-            (:mdata (imp-expr imp (getf v :expr)))
-            (:proj (with-exprs imp ((st si (getf v :struct)))
-                     (raw-proj (imp-name imp (getf v :typeName)) (getf v :idx) st si)))
-            (:natVal (let ((s v))
-                       (unless (and (stringp s) (> (length s) 0) (every #'digit-char-p s))
-                         (kfail "bad natVal ~S" s))
-                       (mk-natlit (parse-integer s))))
-            (:strVal (mk-strlit v))
-            (t (kfail "bad expr record ~S" obj))))))
-      ((eq k :meta)
-       (let ((ver (getf (getf (second obj) :format) :version)))
-         (unless (member ver '("3.1.0" "3.2.0") :test #'equal)
-           (kfail "unsupported format version ~S" ver))))
+      ((getf obj :in) (import-name-line imp obj))
+      ((getf obj :il) (import-level-line imp obj k))
+      ((getf obj :ie) (import-expression-line imp obj k))
+      ((eq k :meta) (check-format-version obj))
       (t (push (import-decl imp k (second obj)) (importer-decls imp))))))
 
 (defun imp-lparams (imp ids)
+  "Resolve universe parameter IDS, rejecting duplicate interned names."
   (let ((ps (mapcar (lambda (i) (imp-name imp i)) ids)))
     ;; Names are interned: a duplicate is an EQ one.
     (loop for (p . rest) on ps
@@ -459,71 +593,89 @@ universe parameters and type."
             (,vv ,v)
             (,n (imp-name ,imp (getf ,vv :name))))
        (enter-cinfo ,n ,vv
-                    (make-cinfo :kind ,kind :name ,n
-                                :lparams (imp-lparams ,imp (getf ,vv :levelParams))
-                                :type (imp-expr ,imp (getf ,vv :type))
-                                ,@(loop for (g k) in temps append (list k g)))))))
+                (make-cinfo :kind ,kind :name ,n
+                :lparams (imp-lparams ,imp (getf ,vv :levelParams))
+                :type (imp-expr ,imp (getf ,vv :type))
+                ,@(loop for (g k) in temps append (list k g)))))))
+
+(defun import-hints (hints)
+  "Translate the definition reduction HINTS from their JSON spelling."
+  (cond
+    ((equal hints "opaque") :opaque)
+    ((equal hints "abbrev") :abbrev)
+    ((and (consp hints)
+      (typep (getf hints :regular) '(and fixnum unsigned-byte)))
+     (getf hints :regular))
+    (t (kfail "bad hints ~S" hints))))
+
+(defun import-definition (imp v)
+  "Import the definition plist V into IMP's declaration tables."
+  (unless (equal (getf v :safety) "safe")
+    (reject-declaration "non-safe definition ~A"
+      (name-to-string (imp-name imp (getf v :name)))))
+  (new-cinfo imp :def v
+    :value (imp-expr imp (getf v :value))
+    :all (mapcar (lambda (i) (imp-name imp i)) (getf v :all))
+    :hints (import-hints (getf v :hints))))
+
+(defun import-quot (imp v)
+  "Import a quotient declaration plist V and attach its quotient kind."
+  (let ((c (new-cinfo imp :quot v)) (kind (getf v :kind)))
+    (setf (cinfo-quot-kind c)
+      (cond
+        ((equal kind "type") :type) ((equal kind "ctor") :ctor)
+        ((equal kind "lift") :lift) ((equal kind "ind") :ind)
+        (t (kfail "bad quot kind ~S" kind))))
+    c))
+
+(defun import-inductive-type (imp v)
+  "Import one inductive type declaration plist V."
+  (new-cinfo imp :induct v
+    :nparams (getf v :numParams) :nindices (getf v :numIndices)
+    :all (mapcar (lambda (i) (imp-name imp i)) (getf v :all))
+    :ctors (mapcar (lambda (i) (imp-name imp i)) (getf v :ctors))
+    :is-rec (jbool (getf v :isRec)) :is-reflexive (jbool (getf v :isReflexive))
+    :nnested (getf v :numNested)))
+
+(defun import-constructor (imp v)
+  "Import one constructor declaration plist V."
+  (new-cinfo imp :ctor v
+    :induct (imp-name imp (getf v :induct)) :cidx (getf v :cidx)
+    :nparams (getf v :numParams) :nfields (getf v :numFields)))
+
+(defun import-recursor-rule (imp v)
+  "Import one recursor rule plist V."
+  (make-rec-rule :ctor (imp-name imp (getf v :ctor))
+    :nfields (getf v :nfields) :rhs (imp-expr imp (getf v :rhs))))
+
+(defun import-recursor (imp v)
+  "Import one recursor declaration plist V."
+  (new-cinfo imp :rec v
+    :all (mapcar (lambda (i) (imp-name imp i)) (getf v :all))
+    :nparams (getf v :numParams) :nindices (getf v :numIndices)
+    :nmotives (getf v :numMotives) :nminors (getf v :numMinors)
+    :k (jbool (getf v :k))
+    :rules (mapcar (lambda (r) (import-recursor-rule imp r)) (getf v :rules))))
+
+(defun import-inductive (imp v)
+  "Import a mutual inductive block and return its first type declaration."
+  (let* ((types (mapcar (lambda (tv) (import-inductive-type imp tv)) (getf v :types)))
+         (ctors (mapcar (lambda (cv) (import-constructor imp cv)) (getf v :ctors)))
+         (recs (mapcar (lambda (rv) (import-recursor imp rv)) (getf v :recs)))
+         (blk (make-ind-block :types types :ctors ctors :recs recs)))
+    (when (null types) (kfail "empty inductive block"))
+    (dolist (c (append types ctors recs)) (setf (cinfo-block c) blk))
+    (first types)))
 
 (defun import-decl (imp kind v)
+  "Import one declaration of KIND from plist V into IMP."
   (ecase kind
     (:axiom (new-cinfo imp :axiom v))
-    (:def
-     (unless (equal (getf v :safety) "safe")
-       (reject-declaration "non-safe definition ~A" (name-to-string (imp-name imp (getf v :name)))))
-     (let ((h (getf v :hints)))
-       (new-cinfo imp :def v :value (imp-expr imp (getf v :value))
-                             :all (mapcar (lambda (i) (imp-name imp i)) (getf v :all))
-                             :hints (cond ((equal h "opaque") :opaque)
-                                          ((equal h "abbrev") :abbrev)
-                                          ((and (consp h)
-                                                (typep (getf h :regular) '(and fixnum unsigned-byte)))
-                                           (getf h :regular))
-                                          (t (kfail "bad hints ~S" h))))))
+    (:def (import-definition imp v))
     (:thm (new-cinfo imp :thm v :value (imp-expr imp (getf v :value)) :hints :opaque))
     (:opaque (new-cinfo imp :opaque v :value (imp-expr imp (getf v :value))))
-    (:quot (let ((c (new-cinfo imp :quot v)))
-             (setf (cinfo-quot-kind c)
-                   (let ((k (getf v :kind)))
-                     (cond ((equal k "type") :type) ((equal k "ctor") :ctor)
-                           ((equal k "lift") :lift) ((equal k "ind") :ind)
-                           (t (kfail "bad quot kind ~S" k)))))
-             c))
-    (:inductive
-     (let* ((types (mapcar (lambda (tv)
-                             (new-cinfo imp :induct tv
-                                        :nparams (getf tv :numParams)
-                                        :nindices (getf tv :numIndices)
-                                        :all (mapcar (lambda (i) (imp-name imp i)) (getf tv :all))
-                                        :ctors (mapcar (lambda (i) (imp-name imp i)) (getf tv :ctors))
-                                        :is-rec (jbool (getf tv :isRec))
-                                        :is-reflexive (jbool (getf tv :isReflexive))
-                                        :nnested (getf tv :numNested)))
-                           (getf v :types)))
-            (ctors (mapcar (lambda (cv)
-                             (new-cinfo imp :ctor cv
-                                        :induct (imp-name imp (getf cv :induct))
-                                        :cidx (getf cv :cidx)
-                                        :nparams (getf cv :numParams)
-                                        :nfields (getf cv :numFields)))
-                           (getf v :ctors)))
-            (recs (mapcar (lambda (rv)
-                            (new-cinfo imp :rec rv
-                                       :all (mapcar (lambda (i) (imp-name imp i)) (getf rv :all))
-                                       :nparams (getf rv :numParams)
-                                       :nindices (getf rv :numIndices)
-                                       :nmotives (getf rv :numMotives)
-                                       :nminors (getf rv :numMinors)
-                                       :k (jbool (getf rv :k))
-                                       :rules (mapcar (lambda (r)
-                                                        (make-rec-rule :ctor (imp-name imp (getf r :ctor))
-                                                                       :nfields (getf r :nfields)
-                                                                       :rhs (imp-expr imp (getf r :rhs))))
-                                                      (getf rv :rules))))
-                          (getf v :recs)))
-            (blk (make-ind-block :types types :ctors ctors :recs recs)))
-       (when (null types) (kfail "empty inductive block"))
-       (dolist (c (append types ctors recs)) (setf (cinfo-block c) blk))
-       (first types)))))
+    (:quot (import-quot imp v))
+    (:inductive (import-inductive imp v))))
 
 ;;; ------------------------------------------------------------------
 ;;; Fast path for name, level and expression records (over 99% of the
@@ -539,6 +691,7 @@ universe parameters and type."
 
 (declaim (inline scan-set))
 (defun scan-set (sc k v)
+  "Record key K's scanned value V and retain K for subsequent clearing."
   (declare (fixnum k))
   (let ((n (scanner-ntouched sc)))
     (when (>= n 16) (kfail "too many fields in record"))
@@ -547,10 +700,19 @@ universe parameters and type."
           (svref (scanner-slots sc) k) v)))
 
 (defun scan-clear (sc)
+  "Clear exactly the scanner slots touched by the preceding record."
   (let ((slots (scanner-slots sc)) (touched (scanner-touched sc)))
     (dotimes (i (scanner-ntouched sc))
       (setf (svref slots (aref touched i)) nil))
     (setf (scanner-ntouched sc) 0)))
+
+(declaim (inline scan-string=))
+(defun scan-string= (buf start end string)
+  "Whether BUF[START,END) contains exactly STRING's character codes."
+  (declare (octets buf) (fixnum start end) (simple-string string))
+  (and (= (length string) (- end start))
+    (loop for j from 0 below (length string)
+      always (= (char-code (char string j)) (aref buf (+ start j))))))
 
 (defun scan-binder-info (p)
   "Read a binderInfo string without allocating."
@@ -559,12 +721,18 @@ universe parameters and type."
     (declare (fixnum i start))
     (loop until (= (aref buf i) 34) do (incf i))
     (setf (jparser-pos p) (1+ i))
-    (flet ((is (str) (and (= (length str) (- i start))
-                          (loop for j from 0 below (length str)
-                                always (= (char-code (char str j)) (aref buf (+ start j)))))))
-      (cond ((is "default") :default) ((is "implicit") :implicit)
-            ((is "instImplicit") :inst-implicit) ((is "strictImplicit") :strict-implicit)
-            (t (kfail "bad binderInfo"))))))
+    (cond
+      ((scan-string= buf start i "default") :default)
+      ((scan-string= buf start i "implicit") :implicit)
+      ((scan-string= buf start i "instImplicit") :inst-implicit)
+      ((scan-string= buf start i "strictImplicit") :strict-implicit)
+      (t (kfail "bad binderInfo")))))
+
+(declaim (inline scan-field-value))
+(defun scan-field-value (p k)
+  "Read the scanned payload value associated with key index K."
+  (declare (jparser p) (fixnum k))
+  (if (= k (kx :binderInfo)) (scan-binder-info p) (jp-value p)))
 
 (defun scan-fields (p sc)
   "Parse a payload object into the scanner slots."
@@ -572,114 +740,175 @@ universe parameters and type."
   (jp-skip-ws p)
   (if (= (jp-peek p) 125)
       (incf (jparser-pos p))
-      (loop (let ((k (jp-key-index p)))
-              (declare (fixnum k))
-              (when (< k 0) (kfail "unknown JSON key in record"))
-              (jp-expect p 58)
-              (scan-set sc k (if (= k (kx :binderInfo)) (scan-binder-info p) (jp-value p))))
-            (jp-skip-ws p)
-            (let ((c (jp-peek p)))
-              (incf (jparser-pos p))
-              (cond ((= c 44))
-                    ((= c 125) (return))
-                    (t (jp-error p "bad object")))))))
+      (loop
+        (let ((k (jp-key-index p)))
+          (declare (fixnum k))
+          (when (< k 0) (kfail "unknown JSON key in record"))
+          (jp-expect p 58)
+          (scan-set sc k (scan-field-value p k)))
+        (when (jp-object-separator p) (return)))))
 
 (defmacro with-fields ((sc &rest specs) &body body)
   "Bind each (var key) to the slot of KEY, which must be present."
   (let ((slots (gensym)))
     `(let* ((,slots (scanner-slots ,sc))
             ,@(loop for (var key) in specs
-                    collect `(,var (or (svref ,slots (kx ,key))
-                                       (kfail "missing field ~A" ,(symbol-name key))))))
+                collect `(,var (or (svref ,slots (kx ,key))
+                (kfail "missing field ~A" ,(symbol-name key))))))
        ,@body)))
 
 (defun scan-id (v)
+  "Require V to be a nonnegative fixnum record identifier."
   (if (typep v '(and fixnum unsigned-byte)) v (kfail "bad id ~S" v)))
 
-(defun scan-line (imp p sc)
-  "Import one name/level/expression line. Return NIL, with the position
-unchanged, for any other kind of line."
-  (let ((start (jparser-pos p)) (idk -1) (id -1) (tag -1) (scalar nil))
-    (declare (fixnum start idk id tag))
-    (scan-clear sc)
+(declaim (inline scan-field-kind))
+(defun scan-field-kind (k)
+  "Classify key index K without consuming its value, or NIL if unsupported."
+  (declare (fixnum k))
+  (cond
+    ((or (= k (kx :ie)) (= k (kx :in)) (= k (kx :il))) :id)
+    ((or (= k (kx :app)) (= k (kx :lam)) (= k (kx :forallE))
+      (= k (kx :letE)) (= k (kx :proj)) (= k (kx :const))
+      (= k (kx :str)) (= k (kx :num))) :object)
+    ((or (= k (kx :bvar)) (= k (kx :sort)) (= k (kx :succ))
+      (= k (kx :param))) :scalar)
+    ((or (= k (kx :max)) (= k (kx :imax))) :array)
+    (t nil)))
+
+(declaim (inline scan-record-fields)
+  (ftype (function (jparser scanner fixnum)
+          (values fixnum fixnum fixnum t &optional)) scan-record-fields))
+(defun scan-record-fields (p sc start)
+  "Scan one record, rewinding to START and returning a negative key if unsupported."
+  (let ((idk -1) (id -1) (tag -1) (scalar nil))
+    (declare (fixnum idk id tag))
     (jp-expect p 123)
     (loop
       (let ((k (jp-key-index p)))
         (declare (fixnum k))
         (jp-expect p 58)
-        (cond ((or (= k (kx :ie)) (= k (kx :in)) (= k (kx :il)))
-               (setf idk k id (scan-id (jp-number p))))
-              ((or (= k (kx :app)) (= k (kx :lam)) (= k (kx :forallE)) (= k (kx :letE))
-                   (= k (kx :proj)) (= k (kx :const)) (= k (kx :str)) (= k (kx :num)))
-               (setf tag k) (scan-fields p sc))
-              ((or (= k (kx :bvar)) (= k (kx :sort)) (= k (kx :succ)) (= k (kx :param)))
-               (setf tag k scalar (scan-id (jp-number p))))
-              ((or (= k (kx :max)) (= k (kx :imax)))
-               (setf tag k scalar (jp-array p)))
-              (t (setf (jparser-pos p) start)
-                 (return-from scan-line nil))))
-      (jp-skip-ws p)
-      (let ((c (jp-peek p)))
-        (incf (jparser-pos p))
-        (cond ((= c 44))
-              ((= c 125) (return))
-              (t (jp-error p "bad object")))))
-    (when (< idk 0) (setf (jparser-pos p) start) (return-from scan-line nil))
-    (macrolet ((tag-case (&rest clauses)
-                 `(cond ,@(loop for (keys . body) in clauses
-                                collect `((or ,@(loop for k in (if (listp keys) keys (list keys))
-                                                      collect `(= tag (kx ,k))))
-                                          ,@body))
-                        (t (kfail "bad record")))))
+        (case (scan-field-kind k)
+          (:id (setf idk k id (scan-id (jp-number p))))
+          (:object (setf tag k) (scan-fields p sc))
+          (:scalar (setf tag k scalar (scan-id (jp-number p))))
+          (:array (setf tag k scalar (jp-array p)))
+          (t (setf (jparser-pos p) start)
+            (return-from scan-record-fields (values -2 -1 -1 nil)))))
+      (when (jp-object-separator p) (return)))
+    (values idk id tag scalar)))
+
+(defmacro scan-tag-case (tag &rest clauses)
+  "Dispatch scanned key TAG over key lists CLAUSES, rejecting other records."
+  `(cond
+    ,@(loop for (keys . body) in clauses
+      collect `((or ,@(loop for k in (if (listp keys) keys (list keys))
+                collect `(= ,tag (kx ,k))))
+         ,@body))
+    (t (kfail "bad record"))))
+
+(declaim (inline scan-name-record scan-level-record scan-application scan-binder
+                scan-let-expression scan-projection scan-constant scan-expression-record))
+(defun scan-name-record (imp sc id tag)
+  "Store a scanned name record in IMP."
+  (declare (importer imp) (scanner sc) (fixnum id tag))
+  (table-set (importer-names imp) id
+    (scan-tag-case tag
+      (:str
+       (with-fields (sc (pre :pre) (str :str))
+         (unless (stringp str) (kfail "bad name string"))
+         (mk-name (imp-name imp pre) str)))
+      (:num
+       (with-fields (sc (pre :pre) (i :i))
+         (unless (if (typep i 'fixnum) (>= i 0)
+                (generic-arithmetic (typep i 'unsigned-byte)))
+           (kfail "bad name index"))
+         (mk-name (imp-name imp pre) i))))
+    "name"))
+
+(defun scan-level-record (imp id tag scalar)
+  "Store a scanned level record in IMP."
+  (declare (importer imp) (fixnum id tag))
+  (table-set (importer-levels imp) id
+    (scan-tag-case tag
+      (:succ (mk-succ (imp-level imp scalar)))
+      (:param (mk-param (imp-name imp scalar)))
+      ((:max :imax)
+       (unless (and (consp scalar) (consp (cdr scalar)) (null (cddr scalar)))
+         (kfail "bad level record"))
+       (let ((a (imp-level imp (scan-id (first scalar))))
+             (b (imp-level imp (scan-id (second scalar)))))
+         (if (= tag (kx :max)) (mk-max-core a b) (mk-imax-core a b)))))
+    "level"))
+
+(defun scan-application (imp sc)
+  "Build a scanned application record."
+  (declare (importer imp) (scanner sc))
+  (with-fields (sc (fn :fn) (arg :arg))
+    (with-exprs imp ((f fi (scan-id fn)) (a ai (scan-id arg)))
+      (raw-app f fi a ai))))
+
+(defun scan-binder (imp sc tag)
+  "Build a scanned lambda or dependent function record."
+  (declare (importer imp) (scanner sc) (fixnum tag))
+  (with-fields (sc (ty :type) (body :body) (name :name) (bi :binderInfo))
+    (with-exprs imp ((d di (scan-id ty)) (b bdi (scan-id body)))
+      (let ((n (imp-name imp (scan-id name))))
+        (if (= tag (kx :lam))
+            (raw-lam d di b bdi n bi)
+            (raw-pi d di b bdi n bi))))))
+
+(defun scan-let-expression (imp sc)
+  "Build a scanned let expression record."
+  (declare (importer imp) (scanner sc))
+  (with-fields (sc (ty :type) (val :value) (body :body) (name :name))
+    (with-exprs imp ((ty* ti (scan-id ty)) (val* vi (scan-id val))
+                (b bdi (scan-id body)))
+      (raw-let ty* ti val* vi b bdi (imp-name imp (scan-id name))))))
+
+(defun scan-projection (imp sc)
+  "Build a scanned projection record."
+  (declare (importer imp) (scanner sc))
+  (with-fields (sc (tn :typeName) (idx :idx) (st :struct))
+    (with-exprs imp ((s si (scan-id st)))
+      (raw-proj (imp-name imp (scan-id tn)) (scan-id idx) s si))))
+
+(defun scan-constant (imp sc)
+  "Build a scanned constant record."
+  (declare (importer imp) (scanner sc))
+  (with-fields (sc (name :name))
+    (let ((us (svref (scanner-slots sc) (kx :us))))
+      (unless (listp us) (kfail "bad universe list"))
+      (mk-const (imp-name imp (scan-id name))
+        (mapcar (lambda (l) (imp-level imp (scan-id l))) us)))))
+
+(defun scan-expression-record (imp sc id tag scalar)
+  "Store a scanned expression record in IMP."
+  (declare (importer imp) (scanner sc) (fixnum id tag))
+  (expr-set imp id
+    (scan-tag-case tag
+      (:app (scan-application imp sc))
+      ((:lam :forallE) (scan-binder imp sc tag))
+      (:letE (scan-let-expression imp sc))
+      (:proj (scan-projection imp sc))
+      (:const (scan-constant imp sc))
+      (:bvar (mk-bvar scalar))
+      (:sort (mk-sort (imp-level imp scalar))))))
+
+(defun scan-line (imp p sc)
+  "Import one name/level/expression line; reject other kinds unread."
+  (declare (importer imp) (jparser p) (scanner sc))
+  (let ((start (jparser-pos p)))
+    (declare (fixnum start))
+    (scan-clear sc)
+    (multiple-value-bind (idk id tag scalar) (scan-record-fields p sc start)
+      (declare (fixnum idk id tag))
+      (when (< idk 0)
+        (setf (jparser-pos p) start)
+        (return-from scan-line nil))
       (cond
-        ((= idk (kx :in))
-         (table-set (importer-names imp) id
-                    (tag-case
-                     (:str (with-fields (sc (pre :pre) (str :str))
-                             (unless (stringp str) (kfail "bad name string"))
-                             (mk-name (imp-name imp pre) str)))
-                     (:num (with-fields (sc (pre :pre) (i :i))
-                             (unless (if (typep i 'fixnum) (>= i 0) (generic-arithmetic (typep i 'unsigned-byte)))
-                               (kfail "bad name index"))
-                             (mk-name (imp-name imp pre) i))))
-                    "name"))
-        ((= idk (kx :il))
-         (table-set (importer-levels imp) id
-                    (tag-case
-                     (:succ (mk-succ (imp-level imp scalar)))
-                     (:param (mk-param (imp-name imp scalar)))
-                     ((:max :imax)
-                      (unless (and (consp scalar) (consp (cdr scalar)) (null (cddr scalar)))
-                        (kfail "bad level record"))
-                      (let ((a (imp-level imp (scan-id (first scalar))))
-                            (b (imp-level imp (scan-id (second scalar)))))
-                        (if (= tag (kx :max)) (mk-max-core a b) (mk-imax-core a b)))))
-                    "level"))
-        (t
-         (expr-set imp id
-                    (tag-case
-                     (:app (with-fields (sc (fn :fn) (arg :arg))
-                             (with-exprs imp ((f fi (scan-id fn)) (a ai (scan-id arg)))
-                               (raw-app f fi a ai))))
-                     ((:lam :forallE)
-                      (with-fields (sc (ty :type) (body :body) (name :name) (bi :binderInfo))
-                        (with-exprs imp ((d di (scan-id ty)) (b bdi (scan-id body)))
-                          (let ((n (imp-name imp (scan-id name))))
-                            (if (= tag (kx :lam)) (raw-lam d di b bdi n bi) (raw-pi d di b bdi n bi))))))
-                     (:letE (with-fields (sc (ty :type) (val :value) (body :body) (name :name))
-                              (with-exprs imp ((ty* ti (scan-id ty)) (val* vi (scan-id val))
-                                               (b bdi (scan-id body)))
-                                (raw-let ty* ti val* vi b bdi (imp-name imp (scan-id name))))))
-                     (:proj (with-fields (sc (tn :typeName) (idx :idx) (st :struct))
-                              (with-exprs imp ((s si (scan-id st)))
-                                (raw-proj (imp-name imp (scan-id tn)) (scan-id idx) s si))))
-                     (:const (with-fields (sc (name :name))
-                               (let ((us (svref (scanner-slots sc) (kx :us))))
-                                 (unless (listp us) (kfail "bad universe list"))
-                                 (mk-const (imp-name imp (scan-id name))
-                                           (mapcar (lambda (l) (imp-level imp (scan-id l))) us)))))
-                     (:bvar (mk-bvar scalar))
-                     (:sort (mk-sort (imp-level imp scalar))))))))
+        ((= idk (kx :in)) (scan-name-record imp sc id tag))
+        ((= idk (kx :il)) (scan-level-record imp id tag scalar))
+        (t (scan-expression-record imp sc id tag scalar))))
     t))
 
 ;;; ------------------------------------------------------------------
@@ -697,7 +926,7 @@ unchanged, for any other kind of line."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun literal-word (str start width)
     "The little-endian word of the WIDTH bytes of STR from START."
-    (declare (optimize (speed 1)))
+    (declare (simple-string str) (fixnum start width) (optimize (speed 1)))
     (loop for j below width sum (ash (char-code (char str (+ start j))) (* 8 j)))))
 
 (declaim (inline digits8))
@@ -719,258 +948,433 @@ every step stays in word arithmetic."
     (loop for i of-type fixnum from start to (min end (1- (length buf)))
           do (let ((c (aref buf i)))
                (cond ((= c 10) (setf bol t))
-                     (bol (setf bol nil) (unless (member c '(32 9 13)) (incf n))))))
+                (bol (setf bol nil) (unless (member c '(32 9 13)) (incf n))))))
     n))
 
 (declaim (inline finish-fast-run))
 (defun finish-fast-run (st at n)
+  "Finish a canonical run at AT with N lines and clear ST's error offset."
   (declare (type fast-state st) (fixnum at n))
   (setf (fast-state-line st) -1)
   (values at n))
+
+(defmacro fast-failure ()
+  "Return the current line unread from the enclosing FAST-LINES."
+  '(return-from fast-lines (finish-fast-run st (fast-state-line st) n)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun literal-word-checks (str skip)
+    "Generate whole-word checks for STR, starting at offset SKIP."
+    (declare (simple-string str) (fixnum skip))
+    (let ((last (- (length str) 8)))
+      (loop for off = (min skip last) then (min (+ off 8) last)
+        collect `(unless (= (sb-sys:sap-ref-64 q ,off)
+                ,(literal-word str off 8))
+             (fast-failure))
+        until (= off last))))
+
+  (defun literal-check-forms (str skip)
+    "Generate the appropriately sized reads checking literal STR at Q."
+    (declare (simple-string str) (fixnum skip))
+    (let ((len (length str)))
+      (cond
+        ((> skip 0) (literal-word-checks str skip))
+        ((member len '(1 2 4))
+         (let ((ref (ecase len (1 'sb-sys:sap-ref-8)
+                (2 'sb-sys:sap-ref-16) (4 'sb-sys:sap-ref-32))))
+           `((unless (= (,ref q 0) ,(literal-word str 0 len))
+               (fast-failure)))))
+        ((< len 8)
+         `((unless (= (logand (sb-sys:sap-ref-64 q 0) ,(1- (ash 1 (* 8 len))))
+               ,(literal-word str 0 len))
+             (fast-failure))))
+        (t (literal-word-checks str 0))))))
+
+(defmacro fast-literal (str &optional (skip 0))
+  "Match literal STR at Q and advance Q past it, or reject the line."
+  (declare (simple-string str) (fixnum skip))
+  `(progn
+    ,@(literal-check-forms str skip)
+    (setf q (sb-sys:sap+ q ,(length str)))))
+
+(defmacro fast-eol (str)
+  "Match literal STR followed by a newline and advance to the next line."
+  `(fast-literal ,(concatenate 'string str (string #\Newline))))
+
+(defmacro fast-eight-digit-value (x)
+  "Finish the all-eight-digits case of FAST-NUMBER using digit word X."
+  `(let ((v (digits8 ,x))
+         (c (logand (- (sb-sys:sap-ref-8 q 8) 48) #xffffffffffffffff)))
+    (declare (type (unsigned-byte 27) v) (type (unsigned-byte 64) c))
+    (if (< c 10)
+        (progn
+          (when (< (logand (- (sb-sys:sap-ref-8 q 9) 48) #xffffffffffffffff) 10)
+            (fast-failure))
+          (setf q (sb-sys:sap+ q 9))
+          (the (unsigned-byte 30) (+ (* v 10) c)))
+        (progn (setf q (sb-sys:sap+ q 8)) v))))
+
+(defmacro fast-short-number (x bad)
+  "Finish FAST-NUMBER when BAD locates its first nondigit after word X."
+  `(let ((k (ash (sb-kernel:count-trailing-zeros ,bad) -3)))
+    (declare (type (integer 0 7) k))
+    (when (= k 0) (fast-failure))
+    (setf q (sb-sys:sap+ q k))
+    (digits8
+      (logand (ash ,x (- 64 (* 8 (truly-the (integer 1 7) k))))
+        #xffffffffffffffff))))
+
+(defmacro fast-number-branches (x bad)
+  "Select the eight-digit or shorter branch of FAST-NUMBER."
+  `(if (zerop ,bad)
+       (fast-eight-digit-value ,x)
+       (fast-short-number ,x ,bad)))
+
+(defmacro fast-number ()
+  "Read a decimal of one to nine digits at Q, which moves past it."
+  '(let* ((w (sb-sys:sap-ref-64 q 0))
+          (x (logxor w #x3030303030303030))
+          (bad (logand
+            (logior x (logand (+ x #x0606060606060606) #xffffffffffffffff))
+            #xf0f0f0f0f0f0f0f0)))
+    (declare (type (unsigned-byte 64) w x bad))
+    (fast-number-branches x bad)))
+
+(defmacro fast-long-number ()
+  "Read one to eighteen digits at Q, rejecting an overflowing name index."
+  '(let ((v 0) (k 0))
+    (declare (type (unsigned-byte 60) v) (type (integer 0 19) k))
+    (loop
+      (let ((c (logand (- (sb-sys:sap-ref-8 q k) 48) #xffffffffffffffff)))
+        (declare (type (unsigned-byte 64) c))
+        (unless (< c 10) (return))
+        (when (= k 18) (fast-failure))
+        (setf v (+ (* (the (unsigned-byte 57) v) 10) c) k (1+ k))))
+    (when (= k 0) (fast-failure))
+    (setf q (sb-sys:sap+ q k))
+    v))
+
+(defmacro fast-binder-info ()
+  "Read one canonical quoted binder annotation at Q without allocating."
+  '(let ((w (sb-sys:sap-ref-64 q 0)))
+    (cond
+      ((= w #.(literal-word "default\"" 0 8))
+       (setf q (sb-sys:sap+ q 8)) :default)
+      ((= w #.(literal-word "implicit" 0 8))
+       (fast-literal "implicit\"") :implicit)
+      ((= w #.(literal-word "instImpl" 0 8))
+       (fast-literal "instImplicit\"") :inst-implicit)
+      (t (fast-literal "strictImplicit\"") :strict-implicit))))
+
+(defmacro fast-store-direct (id children form)
+  "Expand the sequential-ID, available-children branch of FAST-STORE."
+  `(let ,(loop for (node nil c) in children collect `(,node (svref vec ,c)))
+    (unless (and ,@(mapcar #'first children))
+      (kfail "undefined expr id ~D"
+        (cond ,@(loop for (node nil c) in children collect `((null ,node) ,c)))))
+    (let* ,(loop for (node info) in children
+            append `((,node (the expr ,node)) (,info (expr-info ,node))))
+      (setf (svref vec ,id) ,form (itab-count tab) (1+ ,id)))))
+
+(defmacro fast-store (id children form)
+  "Store FORM at ID using the direct sparse-table fast path when possible."
+  `(let* ((tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
+    (declare (fixnum count))
+    (if (and (= ,id count) (< ,id (length vec))
+          ,@(loop for (nil nil c) in children collect `(< ,c count)))
+        (fast-store-direct ,id ,children ,form)
+        (with-exprs imp ,children (expr-set imp ,id ,form)))))
+
+(defmacro fast-set-name (id form)
+  "Store a canonical name FORM at ID."
+  `(table-set (importer-names imp) ,id ,form "name"))
+
+(defmacro fast-set-level (id form)
+  "Store a canonical level FORM at ID."
+  `(table-set (importer-levels imp) ,id ,form "level"))
+
+(defmacro fast-app-line ()
+  "Parse and store one canonical application record."
+  '(progn
+    (fast-literal "{\"app\":{\"arg\":" 8)
+    (let ((a (fast-number)))
+      (fast-literal ",\"fn\":")
+      (let ((f (fast-number)))
+        (fast-literal "},\"ie\":")
+        (let ((id (fast-number)))
+          (fast-eol "}")
+          (fast-store id ((f* fi f) (a* ai a)) (raw-app f* fi a* ai)))))))
+
+(defmacro fast-forall-line ()
+  "Parse and store one canonical dependent function record."
+  '(progn
+    (fast-literal "{\"forallE\":{\"binderInfo\":\"" 8)
+    (let ((b (fast-binder-info)))
+      (fast-literal ",\"body\":")
+      (let ((body (fast-number)))
+        (fast-literal ",\"name\":")
+        (let ((nm (fast-number)))
+          (fast-literal ",\"type\":")
+          (let ((ty (fast-number)))
+            (fast-literal "},\"ie\":")
+            (let ((id (fast-number)))
+              (fast-eol "}")
+              (let ((bname (imp-name imp nm)))
+                (fast-store id ((d di ty) (bd bdi body))
+                (raw-pi d di bd bdi bname b))))))))))
+
+(defmacro fast-lambda-tail (id)
+  "Parse the lambda payload following expression identifier ID."
+  `(progn
+    (fast-literal ",\"lam\":{\"binderInfo\":\"")
+    (let ((b (fast-binder-info)))
+      (fast-literal ",\"body\":")
+      (let ((body (fast-number)))
+        (fast-literal ",\"name\":")
+        (let ((nm (fast-number)))
+          (fast-literal ",\"type\":")
+          (let ((ty (fast-number)))
+            (fast-eol "}}")
+            (let ((bname (imp-name imp nm)))
+              (fast-store ,id ((d di ty) (bd bdi body))
+                (raw-lam d di bd bdi bname b)))))))))
+
+(defmacro fast-sort-tail (id)
+  "Parse the sort payload following expression identifier ID."
+  `(progn
+    (fast-literal ",\"sort\":")
+    (let ((level (fast-number)))
+      (fast-eol "}")
+      (expr-set imp ,id (mk-sort (imp-level imp level))))))
+
+(defmacro fast-projection-tail (id)
+  "Parse the projection payload following expression identifier ID."
+  `(progn
+    (fast-literal ",\"proj\":{\"idx\":")
+    (let ((index (fast-number)))
+      (fast-literal ",\"struct\":")
+      (let ((struct (fast-number)))
+        (fast-literal ",\"typeName\":")
+        (let ((type-name (fast-number)))
+          (fast-eol "}}")
+          (let ((sname (imp-name imp type-name)))
+            (fast-store ,id ((st* si struct)) (raw-proj sname index st* si))))))))
+
+(defmacro fast-let-tail (id)
+  "Parse the let payload following expression identifier ID."
+  `(progn
+    (fast-literal ",\"letE\":{\"body\":")
+    (let ((body (fast-number)))
+      (fast-literal ",\"name\":")
+      (let ((nm (fast-number)))
+        (fast-literal ",\"nondep\":")
+        (if (= (sb-sys:sap-ref-8 q 0) 116)
+            (fast-literal "true")
+            (fast-literal "false"))
+        (fast-literal ",\"type\":")
+        (fast-let-type-tail ,id body nm)))))
+
+(defmacro fast-let-type-tail (id body nm)
+  "Parse type and value fields after the let nondependency flag."
+  `(let ((ty (fast-number)))
+    (fast-literal ",\"value\":")
+    (let ((value (fast-number)))
+      (fast-eol "}}")
+      (let ((bname (imp-name imp ,nm)))
+        (fast-store ,id ((ty* ti ty) (v* vi value) (bd bdi ,body))
+          (raw-let ty* ti v* vi bd bdi bname))))))
+
+(defmacro fast-expression-tail (id)
+  "Dispatch the payload spelling after canonical expression identifier ID."
+  `(case (sb-sys:sap-ref-8 q 3)
+    (97 (fast-lambda-tail ,id))
+    (111 (fast-sort-tail ,id))
+    (114 (fast-projection-tail ,id))
+    (101 (fast-let-tail ,id))
+    (t (fast-failure))))
+
+(defmacro fast-id-expression-line ()
+  "Parse a record whose expression identifier precedes its payload."
+  '(progn
+    (setf q (sb-sys:sap+ q 6))
+    (let ((id (fast-number)))
+      (fast-expression-tail id))))
+
+(defmacro fast-bvar-line ()
+  "Parse and store one canonical bound variable record."
+  '(progn
+    (setf q (sb-sys:sap+ q 8))
+    (let ((index (fast-number)))
+      (fast-literal ",\"ie\":")
+      (let ((id (fast-number)))
+        (fast-eol "}")
+        (expr-set imp id (mk-bvar index))))))
+
+(defmacro fast-constant-levels (ids)
+  "Resolve the reverse-collected universe IDS in their original order."
+  `(let ((levels '()))
+    (dolist (id ,ids levels) (push (imp-level imp id) levels))))
+
+(defmacro fast-constant-line ()
+  "Parse and store one canonical constant record and universe list."
+  '(progn
+    (fast-literal "{\"const\":{\"name\":" 8)
+    (let ((nm (fast-number)) (us '()))
+      (fast-literal ",\"us\":[")
+      (unless (= (sb-sys:sap-ref-8 q 0) 93)
+        (loop
+          (push (fast-number) us)
+          (if (= (sb-sys:sap-ref-8 q 0) 44)
+              (setf q (sb-sys:sap+ q 1))
+              (return))))
+      (fast-literal "]},\"ie\":")
+      (fast-constant-tail nm us))))
+
+(defmacro fast-constant-tail (nm us)
+  "Parse the expression ID after a canonical constant universe list."
+  `(let ((id (fast-number)))
+    (fast-eol "}")
+    (expr-set imp id
+      (mk-const (imp-name imp ,nm) (fast-constant-levels ,us)))))
+
+(defmacro fast-name-string (s0 len ascii)
+  "Decode a scanned canonical name body as ASCII or UTF-8."
+  `(if ,ascii
+       (let ((s (make-string ,len :element-type 'character)))
+         (dotimes (j ,len s)
+           (setf (schar s j) (code-char (sb-sys:sap-ref-8 ,s0 j)))))
+       (let ((offset (sb-sys:sap- ,s0 ptr)))
+         (sb-ext:octets-to-string buf :start offset :end (+ offset ,len)
+           :external-format :utf-8))))
+
+(defmacro fast-name-string-tail (id pre)
+  "Scan, terminate and store a canonical string name record."
+  `(let ((s0 q) (len 0) (ascii t))
+    (declare (fixnum len))
+    (loop
+      (let ((c (sb-sys:sap-ref-8 q len)))
+        (cond
+          ((= c 34) (return))
+          ((or (= c 92) (= c 10)) (fast-failure))
+          ((>= c 128) (setf ascii nil))))
+      (incf len))
+    (setf q (sb-sys:sap+ q len))
+    (fast-eol "\"}}")
+    (fast-set-name ,id
+      (mk-name (imp-name imp ,pre) (fast-name-string s0 len ascii)))))
+
+(defmacro fast-string-name-tail (id)
+  "Parse the payload after a canonical string name identifier ID."
+  `(progn
+    (fast-literal ",\"str\":{\"pre\":")
+    (let ((pre (fast-number)))
+      (fast-literal ",\"str\":\"")
+      (fast-name-string-tail ,id pre))))
+
+(defmacro fast-numeric-name-tail (id)
+  "Parse the payload after a canonical numeric name identifier ID."
+  `(progn
+    (fast-literal ",\"num\":{\"i\":")
+    (let ((index (fast-long-number)))
+      (fast-literal ",\"pre\":")
+      (let ((pre (fast-number)))
+        (fast-eol "}}")
+        (fast-set-name ,id (mk-name (imp-name imp pre) index))))))
+
+(defmacro fast-name-line ()
+  "Parse and store a canonical string or numeric name record."
+  '(progn
+    (setf q (sb-sys:sap+ q 6))
+    (let ((id (fast-number)))
+      (case (sb-sys:sap-ref-8 q 2)
+        (115 (fast-string-name-tail id))
+        (110 (fast-numeric-name-tail id))
+        (t (fast-failure))))))
+
+(defmacro fast-succ-level-tail (id)
+  "Parse a successor level payload after identifier ID."
+  `(progn
+    (fast-literal ",\"succ\":")
+    (let ((child (fast-number)))
+      (fast-eol "}")
+      (fast-set-level ,id (mk-succ (imp-level imp child))))))
+
+(defmacro fast-param-level-tail (id)
+  "Parse a universe parameter payload after identifier ID."
+  `(progn
+    (fast-literal ",\"param\":")
+    (let ((name-id (fast-number)))
+      (fast-eol "}")
+      (fast-set-level ,id (mk-param (imp-name imp name-id))))))
+
+(defmacro fast-max-level-tail (id)
+  "Parse a maximum level pair after identifier ID."
+  `(progn
+    (fast-literal ",\"max\":[")
+    (let ((a (fast-number)))
+      (fast-literal ",")
+      (let ((b (fast-number)))
+        (fast-eol "]}")
+        (fast-set-level ,id (mk-max-core (imp-level imp a) (imp-level imp b)))))))
+
+(defmacro fast-imax-level-tail (id)
+  "Parse an impredicative maximum level pair after identifier ID."
+  `(progn
+    (fast-literal ",\"imax\":[")
+    (let ((a (fast-number)))
+      (fast-literal ",")
+      (let ((b (fast-number)))
+        (fast-eol "]}")
+        (fast-set-level ,id (mk-imax-core (imp-level imp a) (imp-level imp b)))))))
+
+(defmacro fast-level-line ()
+  "Parse and store a canonical successor, parameter, max or imax level."
+  '(progn
+    (setf q (sb-sys:sap+ q 6))
+    (let ((id (fast-number)))
+      (case (sb-sys:sap-ref-8 q 2)
+        (115 (fast-succ-level-tail id))
+        (112 (fast-param-level-tail id))
+        (109 (fast-max-level-tail id))
+        (105 (fast-imax-level-tail id))
+        (t (fast-failure))))))
+
+(defmacro fast-dispatch-line ()
+  "Dispatch one canonical line in the original hottest-first branch order."
+  '(let ((w (sb-sys:sap-ref-64 q 0)))
+    (declare (type (unsigned-byte 64) w))
+    (cond
+      ((= w #.(literal-word "{\"app\":{" 0 8)) (fast-app-line))
+      ((= (logand w #xff) 10)
+       (setf q (sb-sys:sap+ q 1)) (decf n))
+      ((= w #.(literal-word "{\"forall" 0 8)) (fast-forall-line))
+      ((= (logand w #xffffffffffff) #.(literal-word "{\"ie\":" 0 6))
+       (fast-id-expression-line))
+      ((= w #.(literal-word "{\"bvar\":" 0 8)) (fast-bvar-line))
+      ((= w #.(literal-word "{\"const\"" 0 8)) (fast-constant-line))
+      ((= (logand w #xffffffffffff) #.(literal-word "{\"in\":" 0 6))
+       (fast-name-line))
+      ((= (logand w #xffffffffffff) #.(literal-word "{\"il\":" 0 6))
+       (fast-level-line))
+      (t (fast-failure)))))
 
 (defun fast-lines (imp st buf pos lim)
   "Import the canonical lines from POS on; return the position of the first
 line that is not (or LIM), and the number of lines read.  While a line is
 read, the slot LINE of ST holds its byte offset."
   (declare (type octets buf) (fixnum pos lim) (type fast-state st)
-           (ignorable imp)
-           (optimize (speed 3) (safety 0) (debug 0)))
+    (type importer imp) (ignorable imp) (optimize (speed 3) (safety 0) (debug 0)))
   #-little-endian (progn st lim (values pos 0))
   #+little-endian
-  (let* ((ptr (sb-sys:vector-sap buf))
-         (q (sb-sys:sap+ ptr pos))
-         (end (sb-sys:sap+ ptr lim))
-         (n 0))
+  (let* ((ptr (sb-sys:vector-sap buf)) (q (sb-sys:sap+ ptr pos))
+         (end (sb-sys:sap+ ptr lim)) (n 0))
     (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n))
-    (macrolet ((fail () `(return-from fast-lines
-                           (finish-fast-run st (fast-state-line st) n)))
-               ;; The literal STR at Q, which then moves past it.  Words are
-               ;; compared whole: literals of 8 bytes or more as overlapping
-               ;; words, shorter ones masked, both reading at most 7 bytes
-               ;; past the literal (the line's rest, or the padding).
-               (lit (str &optional (skip 0))
-                 ;; SKIP: the bytes already compared.
-                 (let ((len (length str)))
-                   `(progn
-                      ,@(cond ((> skip 0)
-                               (loop for off = (min skip (- len 8)) then (min (+ off 8) (- len 8))
-                                     collect `(unless (= (sb-sys:sap-ref-64 q ,off)
-                                                         ,(literal-word str off 8))
-                                                (fail))
-                                     until (= off (- len 8))))
-                              ((member len '(1 2 4))
-                               (let ((ref (ecase len (1 'sb-sys:sap-ref-8) (2 'sb-sys:sap-ref-16)
-                                            (4 'sb-sys:sap-ref-32))))
-                                 `((unless (= (,ref q 0) ,(literal-word str 0 len)) (fail)))))
-                              ((< len 8)
-                               `((unless (= (logand (sb-sys:sap-ref-64 q 0) ,(1- (ash 1 (* 8 len))))
-                                            ,(literal-word str 0 len))
-                                   (fail))))
-                              (t (loop for off = 0 then (min (+ off 8) (- len 8))
-                                       collect `(unless (= (sb-sys:sap-ref-64 q ,off)
-                                                           ,(literal-word str off 8))
-                                                  (fail))
-                                       until (= off (- len 8)))))
-                      (setf q (sb-sys:sap+ q ,len)))))
-               ;; A decimal number of 1 to 9 digits at Q, which moves past it.
-               (num ()
-                 `(let* ((w (sb-sys:sap-ref-64 q 0))
-                         (x (logxor w #x3030303030303030))
-                         ;; Bytes that are not digits: X above 9.
-                         (bad (logand (logior x (logand (+ x #x0606060606060606) #xffffffffffffffff))
-                                      #xf0f0f0f0f0f0f0f0)))
-                    (declare (type (unsigned-byte 64) w x bad))
-                    (if (zerop bad)
-                        (let ((v (digits8 x))
-                              (c (logand (- (sb-sys:sap-ref-8 q 8) 48) #xffffffffffffffff)))
-                          (declare (type (unsigned-byte 27) v) (type (unsigned-byte 64) c))
-                          (if (< c 10)
-                              (progn (when (< (logand (- (sb-sys:sap-ref-8 q 9) 48) #xffffffffffffffff) 10)
-                                       (fail))
-                                     (setf q (sb-sys:sap+ q 9))
-                                     (the (unsigned-byte 30) (+ (* v 10) c)))
-                              (progn (setf q (sb-sys:sap+ q 8)) v)))
-                        (let ((k (ash (sb-kernel:count-trailing-zeros bad) -3)))
-                          (declare (type (integer 0 7) k))
-                          (when (= k 0) (fail))
-                          (setf q (sb-sys:sap+ q k))
-                          (digits8 (logand (ash x (- 64 (* 8 (truly-the (integer 1 7) k))))
-                                           #xffffffffffffffff))))))
-               ;; A decimal number of 1 to 18 digits (a fixnum, as JP-NUMBER
-               ;; reads it), digit by digit: numeric name parts, which are
-               ;; often hashes of 10 digits.
-               (long-num ()
-                 `(let ((v 0) (k 0))
-                    (declare (type (unsigned-byte 60) v) (type (integer 0 19) k))
-                    (loop (let ((c (logand (- (sb-sys:sap-ref-8 q k) 48) #xffffffffffffffff)))
-                            (declare (type (unsigned-byte 64) c))
-                            (unless (< c 10) (return))
-                            (when (= k 18) (fail))
-                            (setf v (+ (* (the (unsigned-byte 57) v) 10) c)
-                                  k (1+ k))))
-                    (when (= k 0) (fail))
-                    (setf q (sb-sys:sap+ q k))
-                    v))
-               (bi ()
-                 `(let ((w (sb-sys:sap-ref-64 q 0)))
-                    (cond ((= w ,(literal-word "default\"" 0 8))
-                           (setf q (sb-sys:sap+ q 8)) :default)
-                          ((= w ,(literal-word "implicit" 0 8))
-                           (lit "implicit\"") :implicit)
-                          ((= w ,(literal-word "instImpl" 0 8))
-                           (lit "instImplicit\"") :inst-implicit)
-                          (t (lit "strictImplicit\"") :strict-implicit))))
-               ;; The end of the line: Q moves to the next one.
-               (eol (str) `(lit ,(concatenate 'string str (string #\Newline))))
-               ;; Store node ID, made by FORM from the CHILDREN (NODE INFO ID);
-               ;; a node whose id is the next one, with children before it,
-               ;; skips the general checks.
-               (store (id children form)
-                 `(let* ((tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
-                    (declare (fixnum count))
-                    (if (and (= ,id count) (< ,id (length vec))
-                             ,@(loop for (nil nil c) in children collect `(< ,c count)))
-                        (let ,(loop for (node nil c) in children collect `(,node (svref vec ,c)))
-                          (unless (and ,@(mapcar #'first children))
-                            (kfail "undefined expr id ~D"
-                                   (cond ,@(loop for (node nil c) in children collect `((null ,node) ,c)))))
-                          (let* ,(loop for (node info) in children
-                                      append `((,node (the expr ,node)) (,info (expr-info ,node))))
-                            (setf (svref vec ,id) ,form (itab-count tab) (1+ ,id))))
-                        (with-exprs imp ,children (expr-set imp ,id ,form)))))
-               (set-name (id form) `(table-set (importer-names imp) ,id ,form "name"))
-               (set-level (id form) `(table-set (importer-levels imp) ,id ,form "level")))
-      ;; Failure hands the entire unconsumed line back to the general parser.
-      (loop while (sb-sys:sap< q end)
-            do (setf (fast-state-line st) (truly-the fixnum (sb-sys:sap- q ptr)))
-               (let ((w (sb-sys:sap-ref-64 q 0)))
-                 (declare (type (unsigned-byte 64) w))
-                 (cond
-                    ((= w #.(literal-word "{\"app\":{" 0 8))
-                     ;; {"app":{"arg":A,"fn":F},"ie":I}: most lines.
-                     (lit "{\"app\":{\"arg\":" 8)
-                     (let ((a (num))) (lit ",\"fn\":")
-                       (let ((f (num))) (lit "},\"ie\":")
-                         (let ((id (num))) (eol "}")
-                           (store id ((f* fi f) (a* ai a)) (raw-app f* fi a* ai))))))
-                    ((= (logand w #xff) 10)       ; a blank line
-                     (setf q (sb-sys:sap+ q 1))
-                     (decf n))
-                    ((= w #.(literal-word "{\"forall" 0 8))
-                     ;; {"forallE":{"binderInfo":"..","body":B,"name":N,"type":T},"ie":I}
-                     (lit "{\"forallE\":{\"binderInfo\":\"" 8)
-                     (let ((b (bi))) (lit ",\"body\":")
-                       (let ((body (num))) (lit ",\"name\":")
-                         (let ((nm (num))) (lit ",\"type\":")
-                           (let ((ty (num))) (lit "},\"ie\":")
-                             (let ((id (num))) (eol "}")
-                               (let ((bname (imp-name imp nm)))
-                                 (store id ((d di ty) (bd bdi body)) (raw-pi d di bd bdi bname b)))))))))
-                    ((= (logand w #xffffffffffff) #.(literal-word "{\"ie\":" 0 6))
-                     (setf q (sb-sys:sap+ q 6))
-                     (let ((id (num)))
-                       (case (sb-sys:sap-ref-8 q 3)
-                         (97                  ; ,"lam":{"binderInfo":"..","body":B,"name":N,"type":T}}
-                          (lit ",\"lam\":{\"binderInfo\":\"")
-                          (let ((b (bi))) (lit ",\"body\":")
-                            (let ((body (num))) (lit ",\"name\":")
-                              (let ((nm (num))) (lit ",\"type\":")
-                                (let ((ty (num))) (eol "}}")
-                                  (let ((bname (imp-name imp nm)))
-                                    (store id ((d di ty) (bd bdi body)) (raw-lam d di bd bdi bname b))))))))
-                         (111                 ; ,"sort":L}
-                          (lit ",\"sort\":")
-                          (let ((l (num))) (eol "}")
-                            (expr-set imp id (mk-sort (imp-level imp l)))))
-                         (114                 ; ,"proj":{"idx":K,"struct":S,"typeName":T}}
-                          (lit ",\"proj\":{\"idx\":")
-                          (let ((k (num))) (lit ",\"struct\":")
-                            (let ((s (num))) (lit ",\"typeName\":")
-                              (let ((tn (num))) (eol "}}")
-                                (let ((sname (imp-name imp tn)))
-                                  (store id ((st* si s)) (raw-proj sname k st* si)))))))
-                         (101                 ; ,"letE":{"body":B,"name":N,"nondep":..,"type":T,"value":V}}
-                          (lit ",\"letE\":{\"body\":")
-                          (let ((body (num))) (lit ",\"name\":")
-                            (let ((nm (num))) (lit ",\"nondep\":")
-                              (if (= (sb-sys:sap-ref-8 q 0) 116) (lit "true") (lit "false"))
-                              (lit ",\"type\":")
-                              (let ((ty (num))) (lit ",\"value\":")
-                                (let ((v (num))) (eol "}}")
-                                  (let ((bname (imp-name imp nm)))
-                                    (store id ((ty* ti ty) (v* vi v) (bd bdi body))
-                                           (raw-let ty* ti v* vi bd bdi bname))))))))
-                         (t (fail)))))
-                    ((= w #.(literal-word "{\"bvar\":" 0 8))
-                     ;; {"bvar":K,"ie":I}
-                     (setf q (sb-sys:sap+ q 8))
-                     (let ((k (num))) (lit ",\"ie\":")
-                       (let ((id (num))) (eol "}")
-                         (expr-set imp id (mk-bvar k)))))
-                    ((= w #.(literal-word "{\"const\"" 0 8))
-                     ;; {"const":{"name":N,"us":[..]},"ie":I}
-                     (lit "{\"const\":{\"name\":" 8)
-                     (let ((nm (num)) (us '())) (lit ",\"us\":[")
-                       (unless (= (sb-sys:sap-ref-8 q 0) 93)
-                         (loop (push (num) us)
-                               (if (= (sb-sys:sap-ref-8 q 0) 44) (setf q (sb-sys:sap+ q 1)) (return))))
-                       (lit "]},\"ie\":")
-                       (let ((id (num))) (eol "}")
-                         (expr-set imp id (mk-const (imp-name imp nm)
-                                                    (let ((ls '()))
-                                                      (dolist (u us ls) (push (imp-level imp u) ls))))))))
-                    ((= (logand w #xffffffffffff) #.(literal-word "{\"in\":" 0 6))
-                     ;; {"in":I,"str":{"pre":P,"str":"S"}} / {"in":I,"num":{"i":K,"pre":P}}
-                     (setf q (sb-sys:sap+ q 6))
-                     (let ((id (num)))
-                       (case (sb-sys:sap-ref-8 q 2)
-                         (115
-                          (lit ",\"str\":{\"pre\":")
-                          (let ((pre (num))) (lit ",\"str\":\"")
-                            (let ((s0 q) (len 0) (ascii t))
-                              (declare (fixnum len))
-                              (loop (let ((c (sb-sys:sap-ref-8 q len)))
-                                      (cond ((= c 34) (return))
-                                            ((or (= c 92) (= c 10)) (fail))
-                                            ((>= c 128) (setf ascii nil)))
-                                      (incf len)))
-                              (setf q (sb-sys:sap+ q len))
-                              (eol "\"}}")
-                              (let ((str (if ascii
-                                             (let ((s (make-string len :element-type 'character)))
-                                               (dotimes (j len s)
-                                                 (setf (schar s j) (code-char (sb-sys:sap-ref-8 s0 j)))))
-                                             (let ((o (sb-sys:sap- s0 ptr)))
-                                               (sb-ext:octets-to-string buf :start o :end (+ o len)
-                                                                            :external-format :utf-8)))))
-                                (set-name id (mk-name (imp-name imp pre) str))))))
-                         (110
-                          (lit ",\"num\":{\"i\":")
-                          (let ((k (long-num))) (lit ",\"pre\":")
-                            (let ((pre (num))) (eol "}}")
-                              (set-name id (mk-name (imp-name imp pre) k)))))
-                         (t (fail)))))
-                    ((= (logand w #xffffffffffff) #.(literal-word "{\"il\":" 0 6))
-                     ;; {"il":I,"succ":X} / "param" / "max":[A,B] / "imax"
-                     (setf q (sb-sys:sap+ q 6))
-                     (let ((id (num)))
-                       (case (sb-sys:sap-ref-8 q 2)
-                         (115 (lit ",\"succ\":")
-                              (let ((x (num))) (eol "}") (set-level id (mk-succ (imp-level imp x)))))
-                         (112 (lit ",\"param\":")
-                              (let ((x (num))) (eol "}") (set-level id (mk-param (imp-name imp x)))))
-                         (109 (lit ",\"max\":[")
-                              (let ((a (num))) (lit ",")
-                                (let ((b (num))) (eol "]}")
-                                  (set-level id (mk-max-core (imp-level imp a) (imp-level imp b))))))
-                         (105 (lit ",\"imax\":[")
-                              (let ((a (num))) (lit ",")
-                                (let ((b (num))) (eol "]}")
-                                  (set-level id (mk-imax-core (imp-level imp a) (imp-level imp b))))))
-                         (t (fail)))))
-                    (t (fail))))
-               (incf n))
-      (finish-fast-run st (truly-the fixnum (sb-sys:sap- q ptr)) n))))
+    ;; Failure hands the entire unconsumed line back to the general parser.
+    (loop while (sb-sys:sap< q end)
+      do (setf (fast-state-line st) (truly-the fixnum (sb-sys:sap- q ptr)))
+        (fast-dispatch-line)
+        (incf n))
+    (finish-fast-run st (truly-the fixnum (sb-sys:sap- q ptr)) n)))
 
 
 ;;; The file is read in chunks.  Each chunk is cut after its last newline and
@@ -987,34 +1391,48 @@ read, the slot LINE of ST holds its byte offset."
   (loop for i of-type fixnum from (1- end) downto start
         when (= (aref buf i) 10) return (1+ i)))
 
+(declaim (inline import-nonfast-line import-complete-lines))
+(defun import-nonfast-line (imp sc p lines)
+  "Import the noncanonical line at P, accounting for it in the LINES cons."
+  (declare (importer imp) (scanner sc) (jparser p) (type (cons fixnum) lines))
+  (incf (the fixnum (car lines)))
+  (jp-skip-ws p)
+  (unless (= (jp-peek p) 10)
+    (or (scan-line imp p sc)
+        (import-line imp (jp-object p)))))
+
+(defun import-complete-lines (imp sc st p buf lim lines)
+  "Import canonical runs and their following general lines up to LIM."
+  (declare (importer imp) (scanner sc) (fast-state st) (jparser p) (octets buf)
+    (fixnum lim) (type (cons fixnum) lines))
+  (loop while (< (jparser-pos p) lim)
+    do (multiple-value-bind (pos count)
+           (fast-lines imp st buf (jparser-pos p) lim)
+      (declare (fixnum pos count))
+      (incf (the fixnum (car lines)) count)
+      (setf (jparser-pos p) pos)
+      (when (< pos lim)
+        (import-nonfast-line imp sc p lines)))))
+
+(defun report-chunk-error (e buf st p lines)
+  "Report kernel error E with its one-based input line, reset error state."
+  (let ((at (fast-state-line st)))
+    (unless (minusp at)
+      (setf (fast-state-line st) -1)
+      (incf (the fixnum (car lines))
+        (count-lines-between buf (jparser-pos p) at))))
+  (error (type-of e) :message
+    (format nil "line ~D: ~A" (car lines) (kernel-error-message e))))
+
 (defun import-chunk (imp sc st p lim line)
-  "Import the complete lines in the buffer of P up to LIM.  LINE counts the
-lines before this chunk; return the count after it."
+  "Import P's complete lines before LIM; LINE counts preceding lines."
   (declare (fixnum lim line))
   (let ((buf (jparser-buf p)) (lines (list line)))
     (setf (jparser-pos p) 0 (jparser-end p) lim)
     (sb-sys:with-pinned-objects (buf)
       (handler-case
-          (loop while (< (jparser-pos p) lim)
-                do (multiple-value-bind (pos k) (fast-lines imp st buf (jparser-pos p) lim)
-                     (declare (fixnum pos k))
-                     (incf (the fixnum (car lines)) k)
-                     (setf (jparser-pos p) pos)
-                     (when (< pos lim)
-                       (incf (the fixnum (car lines)))
-                       (jp-skip-ws p)
-                       (unless (= (jp-peek p) 10)
-                         (or (scan-line imp p sc)
-                             (import-line imp (jp-object p)))))))
-        (kernel-error (e)
-          ;; FAST-LINES leaves the failing offset in ST; count the lines
-          ;; that it finished before that point.
-          (let ((at (fast-state-line st)))
-            (unless (minusp at)
-              (setf (fast-state-line st) -1)
-              (incf (the fixnum (car lines))
-                    (count-lines-between buf (jparser-pos p) at))))
-          (error (type-of e) :message (format nil "line ~D: ~A" (car lines) (kernel-error-message e))))))
+          (import-complete-lines imp sc st p buf lim lines)
+        (kernel-error (e) (report-chunk-error e buf st p lines))))
     (car lines)))
 
 (defun load-ndjson (path)
@@ -1023,39 +1441,57 @@ list of top-level declarations (cinfos) in file order."
   (init-keys)
   (import-file path))
 
+(defun grow-import-buffer (p buf cap end)
+  "Double BUF's unpadded capacity and carry its unread bytes through END."
+  (declare (jparser p) (octets buf) (fixnum cap end))
+  (let ((new (make-array (+ (* 2 cap) +buffer-padding+)
+              :element-type '(unsigned-byte 8))))
+    (replace new buf :end2 end)
+    (setf (jparser-buf p) new)
+    new))
+
+(defun import-buffer-tail (imp sc st p buf have line eof lim end)
+  "Import a complete buffer prefix and retain its unread partial line."
+  (declare (importer imp) (scanner sc) (fast-state st) (jparser p) (octets buf)
+    (fixnum have line lim end))
+  (let ((rest (subseq buf lim end)))
+    (fill buf 10 :start lim :end (+ lim +buffer-padding+))
+    (setf line (import-chunk imp sc st p lim line))
+    (when eof (return-from import-buffer-tail (values buf have line t)))
+    (replace buf rest)
+    (values buf (length rest) line nil)))
+
+(defun read-import-buffer (imp in sc st p buf have line eof)
+  "Read more input and return new BUF, HAVE, LINE and EOF state values."
+  (declare (importer imp) (scanner sc) (fast-state st) (jparser p) (octets buf)
+    (fixnum have line) (stream in))
+  (let* ((cap (- (length buf) +buffer-padding+))
+         (end (read-sequence buf in :start have :end cap)))
+    (when (< end cap) (setf eof t))
+    (let ((lim (if eof end (last-newline buf have end))))
+      (if (null lim)
+          (values (grow-import-buffer p buf cap end) end line nil)
+          (import-buffer-tail imp sc st p buf have line eof lim end)))))
+
 (defun import-file (path)
+  "Parse PATH into permanent tables, returning declarations and the importer."
   ;; HAVE: bytes of a partial line kept at the front of BUF.
   (with-open-file (in path :element-type '(unsigned-byte 8))
     (let* ((imp (make-importer (+ 1024 (floor (the (unsigned-byte 50) (file-length in)) 50))))
-           (sc (make-scanner))
-           (st (make-fast-state))
-           (buf (make-array (+ +chunk-size+ +buffer-padding+) :element-type '(unsigned-byte 8)))
-           (p (make-jparser buf 0 0))
-           (*intern-perm* t)
+           (sc (make-scanner)) (st (make-fast-state))
+           (buf (make-array (+ +chunk-size+ +buffer-padding+)
+                :element-type '(unsigned-byte 8)))
+           (p (make-jparser buf 0 0)) (*intern-perm* t)
            (have 0) (line 0) (eof nil))
       (declare (fixnum have line))
-      ;; Exports hold about one name per kilobyte: make room for them at
-      ;; once instead of growing the intern table step by step.
+      ;; Reserve roughly one name per kilobyte instead of growing repeatedly.
       (name-table-reserve (floor (the (unsigned-byte 50) (file-length in)) 1024))
       (table-set (importer-names imp) 0 *anonymous* "name")
       (table-set (importer-levels imp) 0 *level-zero* "level")
       (loop
-        (let* ((cap (- (length buf) +buffer-padding+))
-               (end (read-sequence buf in :start have :end cap)))
-          (when (< end cap) (setf eof t))
-          (let ((lim (if eof end (last-newline buf have end))))
-            (cond ((null lim)
-                   ;; No line ends in the buffer: grow it and read on.
-                   (let ((new (make-array (+ (* 2 cap) +buffer-padding+) :element-type '(unsigned-byte 8))))
-                     (replace new buf :end2 end)
-                     (setf buf new (jparser-buf p) new have end)))
-                  (t
-                   (let ((rest (subseq buf lim end)))
-                     (fill buf 10 :start lim :end (+ lim +buffer-padding+))
-                     (setf line (import-chunk imp sc st p lim line))
-                     (when eof (return))
-                     (replace buf rest)
-                     (setf have (length rest))))))))
+        (multiple-value-setq (buf have line eof)
+          (read-import-buffer imp in sc st p buf have line eof))
+        (when eof (return)))
       (values (reverse (importer-decls imp)) imp))))
 
 

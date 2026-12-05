@@ -8,19 +8,26 @@ Choose one generally applicable implementation based on correctness and measured
 performance. Do not use environment variables to switch between checking or
 execution strategies. Environment variables may control diagnostics.
 
+## Packages
+
+Declare and enter the package named by each file's ASDF inferred system, for
+example `clean/src/shared/expr`. Declare dependencies explicitly in `defpackage`.
+
 ## Common Lisp: 20–16–120 rule
 
 - **20:** Function and macro definitions may contain at most 20 lines. Do not
   count blank or comment-only lines.
 - **16:** Indentation may use at most 16 characters. A tab counts as four spaces.
 - **120:** A line may contain at most 120 characters, including indentation.
+- Use a nonempty docstring to describe the contract of each `defun`,
+  `defmacro`, and `defmethod`. Docstring lines count toward the 20-line limit.
 
 Use named top-level helpers or loops instead of large local functions. Do not
 meet the limits by splitting functions unnaturally, compressing expressions, or
 shortening identifiers.
 
 ```sh
-find . -name '*.lisp' -exec awk -f check.awk {} +
+find src tests -name '*.lisp' -exec awk -f check.awk {} +
 ```
 
 `check.awk` checks `defun`, `defmethod`, `defmacro`, `lambda`, and local

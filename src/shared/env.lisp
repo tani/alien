@@ -1,9 +1,18 @@
-(in-package #:clean)
-(declaim (optimize (speed 3)
-                   (safety 0)
-                   (debug 0)
-                   (space 0)
-                   (compilation-speed 0))) ; see package.lisp
+(defpackage #:clean/src/shared/env
+  (:use #:common-lisp)
+  (:import-from #:clean/src/shared/package #:kfail)
+  (:import-from #:clean/src/shared/name #:name #:name-decl #:name-to-string)
+  (:export #:*visible-limit* #:cinfo #:cinfo-added #:cinfo-all #:cinfo-block #:cinfo-cidx #:cinfo-ctors
+    #:cinfo-has-value-p #:cinfo-hints #:cinfo-induct #:cinfo-is-rec #:cinfo-is-reflexive #:cinfo-k #:cinfo-kind
+    #:cinfo-lparams #:cinfo-name #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nnested
+    #:cinfo-nparams #:cinfo-pos #:cinfo-quot-kind #:cinfo-result-level #:cinfo-rules #:cinfo-trial-runs
+    #:cinfo-trial-visits #:cinfo-trial-wins #:cinfo-type #:cinfo-value #:find-const #:get-const #:ind-block-ctors
+    #:ind-block-recs #:ind-block-types #:is-structure-like #:make-cinfo #:make-ind-block #:make-rec-rule
+    #:rec-rule-ctor #:rec-rule-nfields #:rec-rule-rhs))
+
+(in-package #:clean/src/shared/env)
+(declaim (optimize (speed 3) (safety 0) (debug 0)
+          (space 0) (compilation-speed 0)))
 
 ;;; Environment: constant infos hang off the interned name object.
 
@@ -50,6 +59,7 @@
   (rhs nil))
 
 (defmethod print-object ((c cinfo) s)
+  "Print the declaration kind and name without expanding its type or body."
   (format s "#<~A ~A>" (cinfo-kind c) (name-to-string (cinfo-name c))))
 
 (defstruct (ind-block (:copier nil))
@@ -66,23 +76,29 @@ later one.")
 
 (declaim (inline find-const))
 (defun find-const (n)
+  "Find N's constant declaration, or NIL when it is not yet visible."
   (let ((c (name-decl n)))
     (and c (cinfo-added c) (< (cinfo-pos c) *visible-limit*) c)))
 
 (defun get-const (n)
+  "Find N's constant declaration or signal a kernel error."
   (or (find-const n) (kfail "unknown constant '~A'" (name-to-string n))))
 
 (defun cinfo-has-value-p (c)
+  "Whether C is a definition or theorem with a body."
   (member (cinfo-kind c) '(:def :thm)))
+
+(defun has-structure-shape (c)
+  "Whether the inductive C has one constructor, no indices, and no recursion."
+  (and (= (length (cinfo-ctors c)) 1)
+       (= (cinfo-nindices c) 0)
+       (not (cinfo-is-rec c))))
 
 (defun is-structure-like (indname)
   "Inductive with one constructor, no indices, not recursive."
   (let ((c (find-const indname)))
-    (and c (eq (cinfo-kind c) :induct)
-         (let ((s (cinfo-struct-like c)))
-           (if (eq s :unknown)
-               (setf (cinfo-struct-like c)
-                     (and (= (length (cinfo-ctors c)) 1)
-                          (= (cinfo-nindices c) 0)
-                          (not (cinfo-is-rec c))))
-               s)))))
+    (when (and c (eq (cinfo-kind c) :induct))
+      (let ((status (cinfo-struct-like c)))
+        (if (eq status :unknown)
+            (setf (cinfo-struct-like c) (has-structure-shape c))
+            status)))))

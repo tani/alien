@@ -1,4 +1,35 @@
-(in-package #:clean-nbe)
+(defpackage #:clean/src/nbe/value
+  (:use #:common-lisp)
+  (:import-from #:clean/src/shared/package #:fx+ #:kfail #:nat=)
+  (:import-from #:clean/src/shared/name #:name #:name-hash)
+  (:import-from #:clean/src/shared/level #:*level-zero* #:level #:level-a #:level-has-param #:level-hash
+    #:level-instantiate #:level-param-p)
+  (:shadowing-import-from #:clean/src/shared/expr #:pi)
+  (:import-from #:clean/src/shared/expr #:expr #:expr-hash #:truly-the)
+  (:export #:**arg-masks** #:**arg-top** #:**conv-locals** #:**depth** #:**derivations** #:**deriving**
+    #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open** #:**eval-proj** #:**fails** #:**id-sub**
+    #:**included** #:**infer-closed** #:**infer-open** #:**infer-proj** #:**inst-cache** #:**probing**
+    #:**prune-cache** #:**ready** #:**rec-inducts** #:**rec-rules** #:**scoped** #:**steps** #:**trim-buf**
+    #:**uparams** #:**verdicts** #:+app+ #:+const+ #:+eval-proj-bits+ #:+infer-proj-bits+ #:+lam+ #:+local+
+    #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+ #:arg-masks-get #:arg-masks-put #:args-of #:canonical-uparams
+    #:conv-locals-get #:conv-locals-put #:defglobal #:define-mtab #:eframe #:eframe-vals #:enode #:enode-base
+    #:enode-head #:enode-p #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-open #:env-push #:env-size
+    #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:fails-get #:fails-put
+    #:fresh-local #:hash2 #:hash3 #:head-of #:hfin #:hfold #:hfold-k #:included-get #:included-put
+    #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get #:inst-cache-put
+    #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:levels-hash #:levels= #:mk-app #:mk-frame
+    #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:nargs
+    #:nbe-declaration-reset #:nbe-release #:nbe-reset #:nbe-start #:neutral-p #:prune-cache-get #:prune-cache-put
+    #:raw-set #:rec-inducts-get #:rec-inducts-put #:rec-rules-get #:rec-rules-put #:report-stats #:stat #:sub
+    #:sub-id #:subst-level #:subst-levels #:tick #:unbound-bvar #:universe-names-hash #:val #:val-bits #:val-ty
+    #:%exhausted #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta #:vconst-hot
+    #:vconst-levels #:vconst-name #:verdicts-get
+    #:verdicts-put #:vid #:vkind #:vlam #:vlam-body #:vlam-dom #:vlam-env #:vlam-sub #:vlam-typed #:vlocal
+    #:vlocal-type #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf #:vneu-wc #:vneu-wh #:vopen #:vpi #:vpi-body
+    #:vpi-dom #:vpi-env #:vpi-inst-arg #:vpi-inst-result #:vpi-sub #:vpi-typed #:vproj #:vproj-idx #:vproj-sname
+    #:vproj-struct #:vsort-level #:vstr #:vstr-s #:with-args #:with-budget #:with-hk))
+
+(in-package #:clean/src/nbe/value)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Values, environments, universe substitutions and the tables that
@@ -11,6 +42,7 @@
 ;;; declaration.
 
 (defmacro defglobal (name value &optional type)
+  "Define a load-time global NAME with initial VALUE and optional TYPE."
   `(progn (sb-ext:define-load-time-global ,name ,value)
           ,@(when type `((declaim (type ,type ,name))))))
 
@@ -20,11 +52,13 @@ SBCL compiles a TYPECASE over many structure types into a cached
 dispatch whose misses go through a full call; a chain of layout tests
 ordered by frequency is cheaper."
   (check-type e symbol)
-  `(cond ,@(loop for (type . body) in clauses
-                 collect (if (eq type t) `(t ,@body) `((typep ,e ',type) ,@body)))))
+  `(cond
+     ,@(loop for (type . body) in clauses
+         collect (if (eq type t) `(t ,@body) `((typep ,e ',type) ,@body)))))
 
 (defmacro symbolicate (&rest parts)
-  `(intern (format nil "~{~A~}" (list ,@parts)) '#:clean-nbe))
+  "Intern the concatenation of PARTS in the macro caller's package."
+  `(intern (format nil "~{~A~}" (list ,@parts)) *package*))
 
 ;;; Counters for profiling, compiled in when :NBE-STATS is on *FEATURES*.
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -32,21 +66,26 @@ ordered by frequency is cheaper."
     '(:ev-closed :ev-closed-miss :ev-open :ev-open-miss :app :app-miss :push :push-miss
       :frame :frame-miss :grow :infer :infer-miss :deq :deq-slow :whnf :whnf-miss
       :whnf-core-miss :unfold :lam :lam-miss :trim :prune-miss :inst :inst-miss :type-miss
-      :session :probe :probe-fail :eproj :eproj-hit :iproj :iproj-hit :app-probe :frame-probe :grow-slots :grow-probe :app-len :app-old :frame-len
+      :session :probe :probe-fail :eproj :eproj-hit :iproj :iproj-hit :app-probe :frame-probe
+      :grow-slots :grow-probe :app-len :app-old :frame-len
       :derive :derive-fail :fire :fire-miss)))
-(defglobal **stats** (make-array 64 :element-type 'fixnum :initial-element 0))
+(defglobal **stats** (make-array 64 :element-type 'fixnum :initial-element 0) (simple-array fixnum (*)))
+
 (defmacro stat (name)
-  (if (member :nbe-stats *features*)
-      `(incf (aref (the (simple-array fixnum (64)) **stats**) ,(position name *stat-names*)))
-      nil))
-(defmacro stat-add (name k)
-  (if (member :nbe-stats *features*)
-      `(incf (aref (the (simple-array fixnum (64)) **stats**) ,(position name *stat-names*)) ,k)
-      nil))
-(defun report-stats ()
+  "Increment NAME's counter if NbE statistics are compiled in."
   (when (member :nbe-stats *features*)
-    (loop for n in *stat-names* for i from 0
-          do (format *error-output* "~&stat ~(~A~) ~D~%" n (aref **stats** i)))))
+    `(incf (aref **stats** ,(position name (the list *stat-names*) :test #'eq)))))
+
+(defmacro stat-add (name k)
+  "Add K to NAME's counter if NbE statistics are compiled in."
+  (when (member :nbe-stats *features*)
+    `(incf (aref **stats** ,(position name (the list *stat-names*) :test #'eq)) ,k)))
+
+(defun report-stats ()
+  "Print the session's compiled-in NbE counters."
+  (when (member :nbe-stats *features*)
+    (loop for n in (the list *stat-names*) for i of-type fixnum from 0
+      do (format *error-output* "~&stat ~(~A~) ~D~%" n (aref **stats** i)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Identities.  Every value, environment, substitution and thunk has an
@@ -57,6 +96,7 @@ ordered by frequency is cheaper."
 
 (declaim (inline new-id))
 (defun new-id ()
+  "Return the next session-local identity."
   (let ((i **next-id**))
     (setf **next-id** (logand (1+ i) #xFFFFFFFFFFFFFF))
     i))
@@ -67,29 +107,40 @@ ordered by frequency is cheaper."
 ;; The multiplier is read from a constant vector: two loads, where an
 ;; immediate takes four instructions to build on arm64.
 (defmacro hk ()
-  `(aref (the (simple-array (unsigned-byte 64) (1))
-              (load-time-value (make-array 1 :element-type '(unsigned-byte 64)
-                                             :initial-element +hk+)
-                               t))
-         0))
-(declaim (inline hfold hfin))
-(defun hfold (h w)
-  (declare (type (unsigned-byte 64) h) (type (and fixnum unsigned-byte) w))
-  (logand (* (logand (+ h w) #xFFFFFFFFFFFFFFFF) (hk)) #xFFFFFFFFFFFFFFFF))
+  "Load the shared 64-bit mantissa multiplier for table hashes."
+  `(aref
+    (the (simple-array (unsigned-byte 64) (1))
+         (load-time-value (make-array 1 :element-type '(unsigned-byte 64) :initial-element +hk+) t))
+    0))
+
+(declaim (inline hfin))
 (defun hfin (h)
+  "Fold the upper hash bits into the range of nonnegative fixnums."
   (declare (type (unsigned-byte 64) h))
   (logand (logxor h (ash h -32)) most-positive-fixnum))
-;; HFOLD with the multiplier K in a variable, loaded once per hash.
 (defmacro hfold-k (h w k)
+  "Fold word W into the 64-bit hash H using multiplier K."
   `(logand (* (logand (+ ,h (the (and fixnum unsigned-byte) ,w)) #xFFFFFFFFFFFFFFFF) ,k)
            #xFFFFFFFFFFFFFFFF))
+
+(defmacro hfold (h w)
+  "Fold word W into the 64-bit hash H with the standard multiplier."
+  `(hfold-k (the (unsigned-byte 64) ,h) ,w (hk)))
+
 (defmacro with-hk ((k) &body body)
+  "Evaluate BODY with K bound to the table hash multiplier."
   `(let ((,k (hk))) (declare (type (unsigned-byte 64) ,k)) ,@body))
+
 (defmacro hash2 (a b)
+  "Hash two nonnegative fixnum words."
   `(with-hk (%k) (hfin (hfold-k (hfold-k 0 ,a %k) ,b %k))))
+
 (defmacro hash3 (a b c)
+  "Hash three nonnegative fixnum words."
   `(with-hk (%k) (hfin (hfold-k (hfold-k (hfold-k 0 ,a %k) ,b %k) ,c %k))))
+
 (defmacro hash4 (a b c d)
+  "Hash four nonnegative fixnum words."
   `(with-hk (%k) (hfin (hfold-k (hfold-k (hfold-k (hfold-k 0 ,a %k) ,b %k) ,c %k) ,d %k))))
 
 ;;; ------------------------------------------------------------------
@@ -108,6 +159,7 @@ ordered by frequency is cheaper."
 ;; BITS packs the id, the kind (4 bits) and whether the value mentions a
 ;; local (OPEN).
 (defmacro value-bits (kind open)
+  "Pack a fresh identity, KIND and the OPEN flag for a new value."
   `(logior (ash (new-id) 5) (ash ,kind 1) (if ,open 1 0)))
 
 (defstruct (val (:constructor nil) (:copier nil) (:predicate nil))
@@ -115,10 +167,21 @@ ordered by frequency is cheaper."
   (ty nil))                             ; memoized type
 
 (declaim (inline vkind vopen vid neutral-p))
-(defun vkind (v) (ldb (byte 4 1) (val-bits v)))
-(defun vopen (v) (logbitp 0 (val-bits v)))
-(defun vid (v) (ash (val-bits v) -5))
-(defun neutral-p (v) (>= (vkind v) +const+))
+(defun vkind (v)
+  "Return V's value kind."
+  (ldb (byte 4 1) (val-bits v)))
+
+(defun vopen (v)
+  "Whether V may mention a free local."
+  (logbitp 0 (val-bits v)))
+
+(defun vid (v)
+  "Return the identity of V for hashing."
+  (ash (val-bits v) -5))
+
+(defun neutral-p (v)
+  "Whether V is a neutral head or an application of one."
+  (>= (vkind v) +const+))
 
 (defstruct (vsort (:include val) (:constructor %vsort (bits level)) (:copier nil) (:predicate nil))
   (level nil :type level))
@@ -136,15 +199,20 @@ ordered by frequency is cheaper."
   (inst-result nil))
 
 (defstruct (vlam (:include val) (:constructor %vlam (bits dom env sub body typed))
-                 (:copier nil) (:predicate nil))
+    (:copier nil) (:predicate nil))
   (dom nil)                             ; a LAZY
   (env nil)
   (sub nil)
   (body nil :type expr)
   (typed nil))
 
-(defstruct (vnat (:include val) (:constructor %vnat (bits n)) (:copier nil) (:predicate nil))
-  (n 0 :type unsigned-byte))
+(defstruct (vnat (:include val) (:constructor %vnat (bits literal)) (:copier nil) (:predicate nil))
+  (literal 0 :read-only t))
+
+(declaim (inline vnat-n))
+(defun vnat-n (v)
+  "Return V's nonnegative integer literal, which may be a bignum."
+  (the unsigned-byte (vnat-literal v)))
 
 (defstruct (vstr (:include val) (:constructor %vstr (bits s)) (:copier nil) (:predicate nil))
   (s (make-string 0 :element-type 'character) :type (simple-array character (*))))
@@ -158,7 +226,7 @@ ordered by frequency is cheaper."
   (uf 0))
 
 (defstruct (vconst (:include vneu) (:constructor %vconst (bits name levels))
-                   (:copier nil) (:predicate nil))
+    (:copier nil) (:predicate nil))
   (name nil :type name)
   (levels nil :type list)
   (body 0)                              ; the definition's body at these levels
@@ -168,30 +236,43 @@ ordered by frequency is cheaper."
   (delta 0))                            ; see UNFOLDABLE
 
 (defstruct (vlocal (:include vneu) (:constructor %vlocal (bits type value))
-                   (:copier nil) (:predicate nil))
+    (:copier nil) (:predicate nil))
   (type nil)
   (value nil))
 
 (defstruct (vproj (:include vneu) (:constructor %vproj (bits sname idx struct))
-                  (:copier nil) (:predicate nil))
+    (:copier nil) (:predicate nil))
   (sname nil :type name)
   (idx 0 :type fixnum)
   (struct nil :type val))
 
-(defstruct (vapp (:include vneu) (:constructor %vapp (bits head args hash))
-                 (:copier nil) (:predicate nil))
-  (head nil :type vneu)                 ; a constant, local or projection
-  (args #() :type simple-vector)
-  (hash 0 :type (unsigned-byte 64) :read-only t))
+;; The full prefix hash lives unboxed; its hot accessor uses the raw slot inline.
+(locally
+  (declare (optimize (speed 1) (space 1)))
+  (defstruct (vapp (:include vneu) (:constructor %vapp (bits head args hash))
+      (:copier nil) (:predicate nil))
+    (head nil :type vneu)
+    (args #() :type simple-vector)
+    (hash 0 :type (unsigned-byte 64) :read-only t)))
 
 (declaim (sb-ext:freeze-type val vsort vpi vlam vnat vstr vneu vconst vlocal vproj vapp))
 
 (declaim (inline head-of args-of nargs))
-(defun head-of (v) (if (= (vkind v) +app+) (vapp-head (truly-the vapp v)) v))
-(defun args-of (v) (if (= (vkind v) +app+) (vapp-args (truly-the vapp v)) #()))
-(defun nargs (v) (if (= (vkind v) +app+) (length (vapp-args (truly-the vapp v))) 0))
+(defun head-of (v)
+  "Return V's application head, or V if it has no spine."
+  (if (= (vkind v) +app+) (vapp-head (truly-the vapp v)) v))
 
-(defun dummy-value () (%vsort (value-bits +sort+ nil) *level-zero*))
+(defun args-of (v)
+  "Return V's argument vector, empty for an unapplied value."
+  (if (= (vkind v) +app+) (vapp-args (truly-the vapp v)) #()))
+
+(defun nargs (v)
+  "Return V's application argument count."
+  (if (= (vkind v) +app+) (length (vapp-args (truly-the vapp v))) 0))
+
+(defun dummy-value ()
+  "Return a placeholder for a proven unused argument or capture."
+  (%vsort (value-bits +sort+ nil) *level-zero*))
 (defglobal **dummy** (dummy-value))
 
 ;;; Thunks for lambda domains, forced only when a type is needed.
@@ -217,7 +298,7 @@ ordered by frequency is cheaper."
   (depth 0 :type fixnum))
 
 (defstruct (enode (:include env) (:constructor %enode (bits depth head tail base)) (:copier nil)
-                  (:predicate nil))
+    (:predicate nil))
   (head nil :type val)
   (tail nil :type env)
   (base nil :type env))                 ; the frame below the run
@@ -228,14 +309,23 @@ ordered by frequency is cheaper."
 (declaim (sb-ext:freeze-type env enode eframe))
 
 (declaim (inline env-id env-open enode-p))
-(defun env-id (e) (ash (env-bits e) -1))
-(defun env-open (e) (logbitp 0 (env-bits e)))
-(defun enode-p (e) (/= 0 (env-depth (truly-the env e))))
+(defun env-id (e)
+  "Return environment E's identity for hashing."
+  (ash (env-bits e) -1))
+
+(defun env-open (e)
+  "Whether E contains a value mentioning a free local."
+  (logbitp 0 (env-bits e)))
+
+(defun enode-p (e)
+  "Whether E is a linked environment node instead of a terminal frame."
+  (/= 0 (env-depth (truly-the env e))))
 
 (defglobal **empty-env** (%eframe 0 #()))
 
 (declaim (inline env-size))
 (defun env-size (e)
+  "Count the linked and framed slots of E."
   (let ((d (env-depth e)))
     (if (/= d 0)
         (fx+ d (length (eframe-vals (truly-the eframe (enode-base (truly-the enode e))))))
@@ -243,11 +333,13 @@ ordered by frequency is cheaper."
 
 (declaim (ftype (function (t) nil) unbound-bvar))
 (defun unbound-bvar (i)
+  "Reject a bound variable index outside the available environment."
   (declare (ignore i))
   (kfail "unexpected bound variable"))
 
 (declaim (inline env-get))
 (defun env-get (env i)
+  "Read de Bruijn slot I of ENV, or reject an unbound index."
   (declare (fixnum i))
   (loop
     (let ((d (env-depth (truly-the env env))))
@@ -256,8 +348,9 @@ ordered by frequency is cheaper."
              (loop repeat i do (setf env (enode-tail (truly-the enode env))))
              (return (enode-head (truly-the enode env))))
             ((/= d 0) (setf i (- i d) env (enode-base (truly-the enode env))))
-            (t (let ((vals (eframe-vals (truly-the eframe env))))
-                 (return (if (< i (length vals)) (svref vals i) (unbound-bvar i)))))))))
+            (t
+             (let ((vals (eframe-vals (truly-the eframe env))))
+               (return (if (< i (length vals)) (svref vals i) (unbound-bvar i)))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Universe substitutions.  The identity is the empty substitution: the
@@ -272,15 +365,19 @@ ordered by frequency is cheaper."
 (defglobal **id-sub** (%sub 0 nil nil))
 
 (declaim (inline id-sub-p))
-(defun id-sub-p (s) (eq s **id-sub**))
+(defun id-sub-p (s)
+  "Whether S is the identity universe substitution."
+  (eq s **id-sub**))
 
 (declaim (inline levels=))
 (defun levels= (a b)
+  "Whether universe lists A and B have identical entries in order."
   (loop (cond ((null a) (return (null b)))
               ((null b) (return nil))
               ((not (eq (pop a) (pop b))) (return nil)))))
 
 (defun levels-hash (ls)
+  "Hash the ordered universe levels LS."
   (let ((h 29))
     (declare (type (unsigned-byte 64) h))
     (dolist (l ls) (setf h (hfold h (level-hash l))))
@@ -295,14 +392,18 @@ ordered by frequency is cheaper."
 ;;; values are in arenas, where nothing moves.
 
 (defmacro raw-set (vec i val)
+  "Write VAL to an arena, fresh, or stack vector slot without a card mark."
   `(setf (sb-kernel:%vector-raw-bits ,vec ,i) (sb-kernel:get-lisp-obj-address ,val)))
-(defmacro svref-set (vec i val) `(setf (svref ,vec ,i) ,val))
+(defmacro svref-set (vec i val)
+  "Write an ordinary vector slot with the collector's write barrier."
+  `(setf (svref ,vec ,i) ,val))
 
 ;;; When no arena is current (a small input is checked without a worker
 ;;; arena), the tables go to the checker's own.
 (defglobal **table-arena** nil)
 
 (defun table-arena ()
+  "Return the private arena for tables not allocated in a worker arena."
   (or **table-arena** (setf **table-arena** (sb-vm:new-arena (ash 1 26) (ash 1 26) 1000))))
 
 (defmacro in-table-arena (&body body)
@@ -320,7 +421,9 @@ ordered by frequency is cheaper."
 ;;; +HASH-TAG+, which keeps them nonzero.
 
 (defconstant +hash-tag+ (ash 1 61))
-(defmacro tag-hash (h) `(logior ,h +hash-tag+))
+(defmacro tag-hash (h)
+  "Mark H as occupied so that the hash cannot be the table's zero sentinel."
+  `(logior ,h +hash-tag+))
 
 ;;; A table emptied after every declaration logs where its first +LOG+
 ;;; entries went: [count index...], a count above +LOG+ meaning that some
@@ -329,10 +432,12 @@ ordered by frequency is cheaper."
 (defconstant +log+ 16)
 (deftype mtab-log () '(simple-array fixnum (#.(1+ +log+))))
 
-(defmacro grow-limit (mask) `(ash ,mask -1)) ; grow at half full
+(defmacro grow-limit (mask)
+  "Return the growth threshold for a power-of-two table with MASK."
+  `(ash ,mask -1))
 
 (defstruct (mtab (:constructor %make-mtab (vec mask stride &aux (limit (grow-limit mask))))
-                 (:copier nil) (:predicate nil))
+    (:copier nil) (:predicate nil))
   (vec #() :type simple-vector)
   (mask 0 :type fixnum)                 ; entries - 1
   (stride 0 :type fixnum)
@@ -346,135 +451,207 @@ ordered by frequency is cheaper."
 ;;; DEFINE-SESSION-ROOTS below derives these arrays' common size and indices.
 
 (defun make-mtab (stride &optional (entries 1024))
+  "Make an empty fixed-stride memo table with power-of-two capacity ENTRIES."
   (declare (type (unsigned-byte 4) stride) (type (unsigned-byte 48) entries))
   (%make-mtab (make-array (* stride entries) :initial-element 0) (1- entries) stride))
 
+(declaim (inline free-mtab-index))
+(defun free-mtab-index (vec hash mask stride &optional rehashing)
+  "Find the first open slot at or after HASH's initial probe index."
+  (declare (simple-vector vec) (fixnum hash mask stride))
+  (let ((i (logand hash mask)))
+    (declare (fixnum i))
+    (loop
+      (when (eql (svref vec (the fixnum (* i stride))) 0) (return i))
+      (when rehashing (stat :grow-probe))
+      (setf i (logand (1+ i) mask)))))
+
+(defun rehash-mtab (old new mask stride)
+  "Move every occupied bucket to a zero-filled replacement backing vector."
+  (declare (simple-vector old new) (fixnum mask stride))
+  (loop for base of-type fixnum from 0 below (length old) by stride
+        for hash = (svref old base)
+    unless (eql hash 0)
+      do
+      (stat :grow-slots)
+      (let* ((index (free-mtab-index new (the fixnum hash) mask stride t))
+             (slot (the fixnum (* index stride))))
+        (cond
+          ((= stride 2)
+           (raw-set new slot (svref old base))
+           (raw-set new (1+ slot) (svref old (1+ base))))
+          (t
+           (dotimes (k stride)
+             (raw-set new (fx+ slot k) (svref old (fx+ base k)))))))))
+
 (defun mtab-grow (tab)
+  "Double TAB and rehash its live buckets."
   (stat :grow)
-  #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" (mtab-stride tab) (* 2 (1+ (mtab-mask tab))) (mtab-count tab))
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
-         (n (* 2 (1+ (mtab-mask tab)))) (mask (1- n))
-         (new (in-table-arena (make-array (* stride n) :initial-element 0))))
-    (declare (simple-vector old new) (fixnum stride n mask))
-    (when (mtab-log tab) (setf (aref (the mtab-log (mtab-log tab)) 0) (1+ +log+)))
-    (loop for b of-type fixnum from 0 below (length old) by stride
-          for h = (svref old b)
-          unless (eql h 0)
-            do (stat :grow-slots)
-               (let ((i (logand (the fixnum h) mask)))
-                 (declare (fixnum i))
-                 (loop until (eql (svref new (* i stride)) 0)
-                       do (stat :grow-probe)
-                          (setf i (logand (1+ i) mask)))
-                 (let ((d (* i stride)))
-                   (declare (fixnum d))
-                   (if (= stride 2)
-                       (progn (raw-set new d h)
-                              (raw-set new (1+ d) (svref old (1+ b))))
-                       (dotimes (k stride)
-                         (raw-set new (+ d k) (svref old (+ b k))))))))
-    (setf (mtab-vec tab) new (mtab-mask tab) mask (mtab-limit tab) (grow-limit mask))))
+         (n (the fixnum (* 2 (1+ (mtab-mask tab))))) (mask (1- n)))
+    #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" stride n (mtab-count tab))
+    (let ((new (in-table-arena (make-array (the fixnum (* stride n)) :initial-element 0))))
+      (when (mtab-log tab) (setf (aref (the mtab-log (mtab-log tab)) 0) (1+ +log+)))
+      (rehash-mtab old new mask stride)
+      (setf (mtab-vec tab) new (mtab-mask tab) mask (mtab-limit tab) (grow-limit mask)))))
+
+(defun clear-logged-mtab (vec stride log count)
+  "Clear exactly the COUNT buckets recorded in LOG."
+  (declare (simple-vector vec) (type mtab-log log) (fixnum stride count))
+  (loop for j of-type fixnum from 1 to count
+    do (let ((base (aref log j)))
+         (dotimes (k stride) (setf (svref vec (fx+ base k)) 0)))))
 
 (defun mtab-clear (tab)
+  "Clear TAB, touching only the occupied buckets when its insertion log is complete."
   (let ((log (mtab-log tab)) (n (mtab-count tab)))
     (declare (type (or null mtab-log) log) (fixnum n))
     (when (plusp n)
       (if (and log (<= n +log+) (= (aref log 0) n))
-          (let ((vec (mtab-vec tab)) (stride (mtab-stride tab)))
-            (declare (simple-vector vec) (fixnum stride))
-            (loop for j of-type fixnum from 1 to n
-                  do (let ((b (aref log j)))
-                       (dotimes (k stride) (setf (svref vec (+ b k)) 0)))))
+          (clear-logged-mtab (mtab-vec tab) (mtab-stride tab) log n)
           (fill (mtab-vec tab) 0))
       (setf (mtab-count tab) 0))
     (when log (setf (aref log 0) 0))))
 
-(defmacro define-mtab (spec &rest keys)
-  "Define NAME-GET (TAB HASH KEY...) and NAME-PUT (TAB HASH KEY... VALUE).
-SPEC is NAME, or (NAME :BARRIER T) for a table that may live on the heap
-(stores into the others skip the card mark), or (NAME :LOG T) for a table
-that logs its first entries for MTAB-CLEAR.  Each key is a variable or
-(VARIABLE TEST TYPE); TEST defaults to EQ and TYPE may be omitted."
-  (let* ((name (if (consp spec) (first spec) spec))
-         (barrier (and (consp spec) (getf (rest spec) :barrier)))
-         (logged (and (consp spec) (getf (rest spec) :log)))
-         (set (if barrier 'svref-set 'raw-set))
-         (n (length keys)) (stride (+ n 2))
-         (vars (mapcar (lambda (k) (if (consp k) (first k) k)) keys))
-         (tests (mapcar (lambda (k) (if (consp k) (second k) 'eq)) keys))
-         (types (mapcar (lambda (k) (and (consp k) (third k))) keys))
-         (get (symbolicate name "-GET")) (put (symbolicate name "-PUT"))
-         (make (symbolicate "MAKE-" name)))
-    `(progn
-       (defun ,make (&optional (entries 1024))
-         (let ((tab (make-mtab ,stride entries)))
-           ,@(when logged
-               `((setf (mtab-log tab) (make-array ,(1+ +log+) :element-type 'fixnum :initial-element 0))))
-           tab))
-       (declaim (inline ,get))
-       (defun ,get (%tab %h ,@vars)
-         (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h)
-                ,@(loop for v in vars for ty in types when ty collect `(type ,ty ,v)))
-         (let* ((%h (tag-hash %h)) (%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
-           (declare (fixnum %i %mask) (simple-vector %vec))
-           (loop (let* ((%b (* %i ,stride)) (%eh (svref %vec %b)))
-                   (declare (fixnum %b))
-                   (cond ((eql %eh 0) (return nil))
-                         ((and (eq %eh %h)
-                               ,@(loop for v in vars for tst in tests for j from 1
-                                       collect `(,tst (svref %vec (+ %b ,j)) ,v)))
-                          (return (svref %vec (+ %b ,(1+ n)))))))
-                 (setf %i (logand (1+ %i) %mask)))))
-       (defun ,put (%tab %h ,@vars %value)
-         (declare (type mtab %tab) (type (and fixnum unsigned-byte) %h)
-                ,@(loop for v in vars for ty in types when ty collect `(type ,ty ,v)))
-         (when (>= (mtab-count %tab) (mtab-limit %tab)) (mtab-grow %tab))
-         (let* ((%h (tag-hash %h)) (%vec (mtab-vec %tab)) (%mask (mtab-mask %tab)) (%i (logand %h %mask)))
-           (declare (fixnum %i %mask) (simple-vector %vec))
-           (loop (let* ((%b (* %i ,stride)) (%eh (svref %vec %b)))
-                   (declare (fixnum %b))
-                   (cond ((eql %eh 0)
-                          (setf (svref %vec %b) %h)
-                          ,@(loop for v in vars for j from 1 collect `(,set %vec (+ %b ,j) ,v))
-                          (,set %vec (+ %b ,(1+ n)) %value)
-                          (incf (mtab-count %tab))
-                          ,@(when logged
-                              `((let* ((%log (the mtab-log (mtab-log %tab))) (%n (aref %log 0)))
-                                  (declare (fixnum %n))
-                                  (if (< %n +log+)
-                                      (setf (aref %log (1+ %n)) %b (aref %log 0) (1+ %n))
-                                      (setf (aref %log 0) (1+ +log+))))))
-                          (return %value))
-                         ((and (eq %eh %h)
-                               ,@(loop for v in vars for tst in tests for j from 1
-                                       collect `(,tst (svref %vec (+ %b ,j)) ,v)))
-                          (,set %vec (+ %b ,(1+ n)) %value)
-                          (return %value))))
-                 (setf %i (logand (1+ %i) %mask))))))))
+(declaim (inline log-mtab-entry))
+(defun log-mtab-entry (tab slot)
+  "Record SLOT in TAB's bounded insertion log or mark the log incomplete."
+  (declare (fixnum slot))
+  (let* ((log (the mtab-log (mtab-log tab))) (count (aref log 0)))
+    (cond ((< count +log+) (setf (aref log (1+ count)) slot (aref log 0) (1+ count)))
+          ((= count +log+) (setf (aref log 0) (1+ +log+))))))
 
-;;; A lossy table is direct-mapped: a colliding entry replaces the old one.
-;;; A free entry holds 0, which no key (an object) is EQ to, so a new
-;;; vector needs no fill.
+(defmacro with-mtab-probe ((vec slot entry tab hash stride) &body body)
+  "Probe TAB linearly, binding its vector, bucket SLOT and stored hash ENTRY."
+  (let ((mask (gensym "MASK")) (index (gensym "INDEX")))
+    `(let* ((,vec (mtab-vec ,tab)) (,mask (mtab-mask ,tab)) (,index (logand ,hash ,mask)))
+       (declare (fixnum ,mask ,index) (simple-vector ,vec))
+       (loop
+         (let* ((,slot (the fixnum (* ,index ,stride))) (,entry (svref ,vec ,slot)))
+           ,@body)
+         (setf ,index (logand (1+ ,index) ,mask))))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun memo-key-specs (keys)
+    "Fill in the default comparator and type for each memo key."
+    (loop for key in keys collect (if (consp key) key (list key 'eq))))
+
+  (defun memo-key-declarations (keys)
+    "Emit declarations for explicitly typed memo key parameters."
+    (loop for (var nil type) in keys when type collect `(type ,type ,var)))
+
+  (defun memo-key-tests (keys first)
+    "Emit comparisons against the stored keys starting at offset FIRST."
+    (declare (fixnum first))
+    (loop for (var test type) in keys for offset of-type fixnum from first
+      collect `(,test (the ,(or type t) (svref %vec (+ %b ,offset))) ,var)))
+
+  (defun memo-key-stores (vars store first)
+    "Emit STORE calls for VARS starting at bucket offset FIRST."
+    (declare (fixnum first))
+    (loop for var in vars for offset of-type fixnum from first
+      collect `(,store %vec (+ %b ,offset) ,var)))
+
+  (defun emit-mtab-maker (name stride logged)
+    "Emit a constructor for an open-addressed memo table."
+    `(defun ,name (&optional (entries 1024))
+       "Make an empty memo table with power-of-two capacity ENTRIES."
+       (let ((tab (make-mtab ,stride entries)))
+         ,@(when logged
+             `((setf (mtab-log tab) (make-array ,(1+ +log+) :element-type 'fixnum :initial-element 0))))
+         tab)))
+
+  (defun emit-mtab-get (name keys stride value-offset)
+    "Emit the lookup for a typed fixed-stride memo table."
+    `(defun ,name (%tab %hash ,@(mapcar #'first keys))
+       "Return the memo value for the hash and keys, or NIL on a miss."
+       (declare (type mtab %tab) (type (and fixnum unsigned-byte) %hash)
+                ,@(memo-key-declarations keys))
+       (let ((%h (tag-hash %hash)))
+         (with-mtab-probe (%vec %b %eh %tab %h ,stride)
+           (when (eql %eh 0) (return nil))
+           (when (and (eq %eh %h) ,@(memo-key-tests keys 1))
+             (return (svref %vec (+ %b ,value-offset))))))))
+
+  (defun mtab-write-cases (keys store value-offset logged)
+    "Emit the insert and overwrite cases for a probed bucket."
+    (let* ((stores (memo-key-stores (mapcar #'first keys) store 1))
+           (write-value `(,store %vec (+ %b ,value-offset) %value)))
+      `(cond
+         ((eql %eh 0)
+          (setf (svref %vec %b) %h)
+          ,@stores
+          ,write-value
+          (incf (mtab-count %tab))
+          ,@(when logged '((log-mtab-entry %tab %b)))
+          (return %value))
+         ((and (eq %eh %h) ,@(memo-key-tests keys 1))
+          ,write-value
+          (return %value)))))
+
+  (defun emit-mtab-put (name keys stride value-offset store logged)
+    "Emit the insertion and update operations for a typed memo table."
+    `(defun ,name (%tab %hash ,@(mapcar #'first keys) %value)
+       "Store and return the value for the supplied hash and keys."
+       (declare (type mtab %tab) (type (and fixnum unsigned-byte) %hash)
+                ,@(memo-key-declarations keys))
+       (when (>= (mtab-count %tab) (mtab-limit %tab)) (mtab-grow %tab))
+       (let ((%h (tag-hash %hash)))
+         (with-mtab-probe (%vec %b %eh %tab %h ,stride)
+           ,(mtab-write-cases keys store value-offset logged))))))
+
+(defmacro define-mtab (spec &rest keys)
+  "Define a constructor, lookup and update for a fixed-stride memo table.
+SPEC is NAME or (NAME :BARRIER flag :LOG flag). A key is its variable name
+or (VARIABLE COMPARATOR TYPE); the default comparator is EQ."
+  (declare (list keys))
+  (let* ((name (if (consp spec) (first spec) spec))
+         (options (when (consp spec) (rest spec)))
+         (store (if (getf options :barrier) 'svref-set 'raw-set))
+         (logged (getf options :log))
+         (value-offset (fx+ 1 (length keys)))
+         (stride (fx+ 1 value-offset))
+         (keys (memo-key-specs keys))
+         (get (symbolicate name "-GET")))
+    `(progn
+       ,(emit-mtab-maker (symbolicate "MAKE-" name) stride logged)
+       (declaim (inline ,get))
+       ,(emit-mtab-get get keys stride value-offset)
+       ,(emit-mtab-put (symbolicate name "-PUT") keys stride value-offset store logged))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun emit-lossy-get (name vars stride mask n)
+    "Emit a direct-mapped memo lookup that verifies every key."
+    `(defun ,name (%vec %h ,@vars)
+       "Return the value for matching keys, or NIL on a cache miss."
+       (declare (simple-vector %vec) (type (and fixnum unsigned-byte) %h))
+       (let ((%b (the fixnum (* (logand %h ,mask) ,stride))))
+         (and ,@(memo-key-tests (memo-key-specs vars) 0)
+              (svref %vec (+ %b ,n))))))
+
+  (defun emit-lossy-put (name vars stride mask n)
+    "Emit a direct-mapped memo insertion that replaces the selected bucket."
+    `(defun ,name (%vec %h ,@vars %value)
+       "Replace the chosen bucket and return the stored value."
+       (declare (simple-vector %vec) (type (and fixnum unsigned-byte) %h))
+       (let ((%b (the fixnum (* (logand %h ,mask) ,stride))))
+         ,@(memo-key-stores vars 'raw-set 0)
+         (raw-set %vec (+ %b ,n) %value)
+         %value))))
+
 (defmacro define-lossy (name bits &rest vars)
-  (let* ((n (length vars)) (stride (1+ n)) (size (ash 1 bits))
-         (get (symbolicate name "-GET")) (put (symbolicate name "-PUT"))
+  "Define a direct-mapped table with 2^BITS slots and EQ keys VARS."
+  (declare (list vars) (type (integer 0 #.(1- (integer-length most-positive-fixnum))) bits))
+  (let* ((n (length vars)) (stride (fx+ 1 n)) (size (the fixnum (ash 1 bits)))
+         (mask (1- size)) (get (symbolicate name "-GET")) (put (symbolicate name "-PUT"))
          (make (symbolicate "MAKE-" name)))
     `(progn
-       (defun ,make () (make-array ,(* stride size) :initial-element 0))
+       (defun ,make ()
+         "Make an empty direct-mapped memo table."
+         (make-array ,(the fixnum (* stride size)) :initial-element 0))
        (declaim (inline ,get ,put))
-       (defun ,get (%vec %h ,@vars)
-         (declare (simple-vector %vec) (type (and fixnum unsigned-byte) %h))
-         (let ((%b (* (logand %h ,(1- size)) ,stride)))
-           (declare (fixnum %b))
-           (and ,@(loop for v in vars for j from 0 collect `(eq (svref %vec (+ %b ,j)) ,v))
-                (svref %vec (+ %b ,n)))))
-       (defun ,put (%vec %h ,@vars %value)
-         (declare (simple-vector %vec) (type (and fixnum unsigned-byte) %h))
-         (let ((%b (* (logand %h ,(1- size)) ,stride)))
-           (declare (fixnum %b))
-           ,@(loop for v in vars for j from 0 collect `(raw-set %vec (+ %b ,j) ,v))
-           (raw-set %vec (+ %b ,n) %value)
-           %value)))))
+       ,(emit-lossy-get get vars stride mask n)
+       ,(emit-lossy-put put vars stride mask n))))
 
 (define-mtab sorts level)
 (define-mtab consts name (levels levels=))
@@ -503,7 +680,9 @@ that logs its first entries for MTAB-CLEAR.  Each key is a variable or
 
 ;; Applications and frames are keyed by their argument vectors; their
 ;; tables keep [hash value].
-(defun make-vtab (&optional (entries 4096)) (make-mtab 2 entries))
+(defun make-vtab (&optional (entries 4096))
+  "Make a memo table holding only the hash and interned value in each bucket."
+  (make-mtab 2 entries))
 
 ;;; ------------------------------------------------------------------
 ;;; Checker state
@@ -537,40 +716,45 @@ regrowth.  Hint indices are generated by DEFINE-SESSION-ROOTS."
          (setf (svref **hinted** ,hint) ,tab)
          ,tab))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun session-root-initializer (make entries entries-p hint index)
+    "Emit one root allocation with its explicit size or session history hint."
+    (cond (hint `(sized ,index ,make ,entries))
+          ((consp make) make)
+          (entries-p `(,make ,entries))
+          (t `(,make))))
+
+  (defun session-root-forms (specs)
+    "Collect root definitions and the assignment pairs for reset and release."
+    (let ((definitions nil) (resets nil) (releases nil) (hint-count 0))
+      (declare (fixnum hint-count))
+      (dolist (spec specs)
+        (destructuring-bind (name make &key (entries nil entries-p) hint (empty nil) type) spec
+          (let ((root (symbolicate "**" name "**")))
+            (push `(defglobal ,root ,empty ,@(when type (list type))) definitions)
+            (push root resets)
+            (push (session-root-initializer make entries entries-p hint hint-count) resets)
+            (push root releases)
+            (push empty releases)
+            (when hint (incf hint-count)))))
+      (values hint-count (nreverse definitions) (nreverse resets) (nreverse releases)))))
+
 (defmacro define-session-roots (&rest specs)
-  "Define the session roots in SPECS and their common reset/release operations.
-Each spec is (NAME MAKE :ENTRIES n :HINT t :EMPTY value :TYPE type).  MAKE is
-a constructor name or a complete allocation form.  A hinted table's index is
-its position among the hinted specs; no numeric index or unrelated size is
-repeated elsewhere.  EMPTY is both the load-time and released value."
-  (let ((definitions '()) (resets '()) (releases '()) (hint-count 0))
-    (declare (type (unsigned-byte 8) hint-count))
-    (dolist (spec specs)
-      (destructuring-bind (name make &key (entries nil entries-p) hint (empty nil) type) spec
-        (let ((root (symbolicate "**" name "**")))
-          (push `(defglobal ,root ,empty ,@(when type (list type))) definitions)
-          (push (list root
-                      (cond (hint `(sized ,hint-count ,make ,entries))
-                            ((consp make) make)
-                            (entries-p `(,make ,entries))
-                            (t `(,make))))
-                resets)
-          (push (list root empty) releases)
-          (when hint (incf hint-count)))))
+  "Generate session globals and matching reset/release operations from SPECS.
+Each is (NAME MAKE :ENTRIES n :HINT flag :EMPTY value :TYPE type). Hinted
+constructors use their previous occupancy; EMPTY is also the initial value."
+  (multiple-value-bind (hint-count definitions resets releases) (session-root-forms specs)
     `(progn
-       (defglobal **last-counts**
-         (make-array ,hint-count :element-type 'fixnum :initial-element 0))
+       (defglobal **last-counts** (make-array ,hint-count :element-type 'fixnum :initial-element 0))
        (declaim (type (simple-array fixnum (,hint-count)) **last-counts**))
-       (defglobal **hinted** #() simple-vector) ; tables by derived hint, or 0
-       ,@(nreverse definitions)
+       (defglobal **hinted** #() simple-vector)
+       ,@definitions
        (defun reset-session-roots ()
-         (setf **hinted** (make-array ,hint-count :initial-element 0)
-               ,@(loop for (root value) in (nreverse resets)
-                       append `(,root ,value))))
+         "Allocate the session roots, recording the tables with reusable size hints."
+         (setf **hinted** (make-array ,hint-count :initial-element 0) ,@resets))
        (defun release-session-roots ()
-         (setf **hinted** #()
-               ,@(loop for (root value) in (nreverse releases)
-                       append `(,root ,value)))))))
+         "Drop references to the session's tables before releasing their arena."
+         (setf **hinted** #() ,@releases)))))
 
 (defconstant +eval-proj-bits+ 18)
 (defconstant +infer-proj-bits+ 20)
@@ -628,6 +812,7 @@ repeated elsewhere.  EMPTY is both the load-time and released value."
 (defglobal **derivations** 0 fixnum)    ; rules derived this session
 
 (defun record-counts ()
+  "Remember each hinted table's current occupancy before discarding it."
   (let ((v **hinted**))
     (dotimes (i (length v))
       (let ((tab (svref v i)))
@@ -660,20 +845,28 @@ an arena (see RAW-SET)."
   (in-table-arena (reset-tables)))
 
 (defun reset-tables ()
+  "Allocate fresh tables and reset the logical session's counters and flags."
   (reset-session-roots)
   (setf **arg-top** 0 **dummy** (dummy-value)
         **scoped** 0 **depth** 0 **steps** most-positive-fixnum **probing** nil
         **deriving** nil **derivations** 0 **ready** t)
   (stat :session))
 
+(defun universe-names-hash (params seed)
+  "Hash the ordered universe parameter names, starting from SEED."
+  (declare (type (unsigned-byte 64) seed))
+  (let ((hash seed))
+    (declare (type (unsigned-byte 64) hash))
+    (with-hk (k)
+      (dolist (param params) (setf hash (hfold-k hash (name-hash param) k))))
+    (hfin hash)))
+
 (defun canonical-uparams (params)
   "The session's one list of the universe parameter names PARAMS: the first
 declaration's own list, which the session's tables already keep."
   (if (null params)
       nil
-      (let ((h (let ((h 37)) (declare (type (unsigned-byte 64) h))
-                 (dolist (p params) (setf h (hfold h (name-hash p))))
-                 (hfin h))))
+      (let ((h (universe-names-hash params 37)))
         (or (uparams-lists-get **uparams-lists** h params)
             (uparams-lists-put **uparams-lists** h params params)))))
 
@@ -689,17 +882,17 @@ declaration's own list, which the session's tables already keep."
   "A fresh argument stack with room for NEED slots, for the frames above
 the current top (the frames below keep the vector they reserved in)."
   (declare (fixnum need))
-  (setf **arg-stack**
-        (in-table-arena (make-array (max (* 2 (length **arg-stack**)) (+ need 1024))
-                                    :initial-element 0))))
+  (let ((size (max (the fixnum (* 2 (length **arg-stack**))) (fx+ need 1024))))
+    (setf **arg-stack** (in-table-arena (make-array size :initial-element 0)))))
 
 (defmacro with-args ((stk base end n) &body body)
   "BODY's (single) value, run with STK[BASE, END), END = BASE + N, reserved
 on the argument stack."
   (let ((v (gensym "V")))
     `(let* ((,base **arg-top**) (,end (+ ,base ,n))
-            (,stk (let ((%s **arg-stack**))
-                    (if (> ,end (length %s)) (grow-arg-stack ,end) %s))))
+            (,stk
+              (let ((%s **arg-stack**))
+                (if (> ,end (length %s)) (grow-arg-stack ,end) %s))))
        (declare (fixnum ,base ,end) (simple-vector ,stk))
        (setf **arg-top** ,end)
        (let ((,v (progn ,@body)))
@@ -711,9 +904,12 @@ on the argument stack."
 ;;; probe, which then answers "not shown equal".
 
 (declaim (ftype (function () nil) exhausted))
-(defun exhausted () (throw '%exhausted :exhausted))
+(defun exhausted ()
+  "Abort the active bounded probe when its fuel runs out."
+  (throw '%exhausted :exhausted))
 
 (defmacro tick ()
+  "Consume one probe step and abort if no fuel remains."
   `(when (minusp (setf **steps** (the fixnum (1- **steps**)))) (exhausted)))
 
 (defmacro with-budget ((budget) &body body)
@@ -730,6 +926,7 @@ budgets share the outermost one."
 ;;; Constructors.  Everything but Pi values and locals is hash-consed.
 
 (defun mk-sort (l)
+  "Return the interned sort at universe level L."
   (let ((h (level-hash l)))
     (or (sorts-get **sorts** h l)
         (sorts-put **sorts** h l (%vsort (value-bits +sort+ nil) l)))))
@@ -741,44 +938,49 @@ budgets share the outermost one."
         (consts-put **consts** h name levels (%vconst (value-bits +const+ nil) name levels)))))
 
 (defun mk-nat (n)
+  "Return the interned natural-number value N."
   (declare (type unsigned-byte n))
   (let ((h (if (typep n 'fixnum) (logand n most-positive-fixnum) (logand (sxhash n) most-positive-fixnum))))
     (or (nats-get **nats** h n)
         (nats-put **nats** h n (%vnat (value-bits +nat+ nil) n)))))
 
 (defun mk-str (s)
+  "Return the interned value of character string S."
   (declare (type (simple-array character (*)) s))
   (let ((h (logand (sxhash s) most-positive-fixnum)))
     (or (strs-get **strs** h s)
         (strs-put **strs** h s (%vstr (value-bits +str+ nil) s)))))
 
 (defun mk-proj-head (sname idx struct)
+  "Intern a neutral projection IDX from the STRUCT value of type SNAME."
   (declare (fixnum idx) (type val struct))
   (let ((h (hash3 (name-hash sname) idx (vid struct))))
     (or (projs-get **projs** h sname idx struct)
-        (projs-put **projs** h sname idx struct
-                   (%vproj (value-bits +proj+ (vopen struct)) sname idx struct)))))
-
-(declaim (inline sub-key))
-(defun sub-key (s) (sub-id s))
+        (let ((value (%vproj (value-bits +proj+ (vopen struct)) sname idx struct)))
+          (projs-put **projs** h sname idx struct value)))))
 
 (defun mk-lam (dom env sub body typed)
+  "Intern the lambda closure over DOM, ENV, SUB, and BODY."
   (declare (type lazy dom) (type env env) (type sub sub) (type expr body))
   (stat :lam)
   (let ((h (hash4 (lazy-id dom) (env-id env) (sub-id sub) (logxor (expr-hash body) (if typed 1 0)))))
     (or (lams-get **lams** h dom env sub body typed)
-        (lams-put **lams** h dom env sub body typed
-                  (progn (stat :lam-miss)
-                         (%vlam (value-bits +lam+ (env-open env)) dom env sub body typed))))))
+        (progn
+          (stat :lam-miss)
+          (lams-put **lams** h dom env sub body typed
+            (%vlam (value-bits +lam+ (env-open env)) dom env sub body typed))))))
 
 (declaim (inline mk-pi))
 (defun mk-pi (dom env sub body typed)
+  "Make a Pi closure with domain DOM and codomain BODY."
   (%vpi (value-bits +pi+ (or (vopen dom) (env-open env))) dom env sub body typed))
 
 (defun fresh-local (type &optional value)
+  "Make an identity-distinct local with TYPE and optional let-bound VALUE."
   (%vlocal (value-bits +local+ t) type value))
 
 (defun mk-lazy (env sub e)
+  "Intern a thunk for expression E in the captured environment and substitution."
   (declare (type env env) (type sub sub) (type expr e))
   (let ((h (hash3 (expr-hash e) (env-id env) (sub-id sub))))
     (or (lazies-get **lazies** h e env sub)
@@ -786,74 +988,89 @@ budgets share the outermost one."
 
 ;;; Applications: F applied to ARGS[START, END).  If F is a VAPP, its head,
 ;;; arguments and raw hash accumulator are reused as the prefix.
+(declaim (inline same-app-arguments-p probe-app store-vtab-value make-spined-app))
+(defun same-app-arguments-p (v head prefix args start size)
+  "Compare a candidate application against its head, old prefix and new argument slice."
+  (declare (simple-vector prefix args) (fixnum start size))
+  (let ((stored (vapp-args v)) (old (length prefix)))
+    (and (eq (vapp-head v) head)
+         (= (length stored) size)
+         (loop for i of-type fixnum below old always (eq (svref stored i) (svref prefix i)))
+         (loop for i of-type fixnum from old below size for j of-type fixnum from start
+               always (eq (svref stored i) (svref args j))))))
+
+(defun probe-app (vec mask hash head prefix args start size)
+  "Return a matching application or the first free slot for its hash."
+  (declare (simple-vector vec prefix args) (fixnum mask hash start size))
+  (loop for index of-type fixnum = (logand hash mask) then (logand (1+ index) mask)
+    do (let* ((slot (the fixnum (* index 2))) (entry (svref vec slot)))
+         (when (eql entry 0) (return (values nil slot)))
+         (when (eq entry hash)
+           (let ((v (truly-the vapp (svref vec (1+ slot)))))
+             (when (same-app-arguments-p v head prefix args start size)
+               (return (values v slot)))))
+         (stat :app-probe))))
+
+(defun vtab-insert (tab hash value)
+  "Insert a new value into TAB, growing and finding a new slot first."
+  (declare (type mtab tab) (type (and fixnum unsigned-byte) hash))
+  (mtab-grow tab)
+  (let* ((vec (mtab-vec tab)) (slot (* 2 (free-mtab-index vec hash (mtab-mask tab) 2))))
+    (declare (fixnum slot))
+    (setf (svref vec slot) hash)
+    (raw-set vec (1+ slot) value)
+    (incf (mtab-count tab))
+    value))
+
+(defun store-vtab-value (tab vec slot hash value)
+  "Use the probed free SLOT unless growing TAB invalidates it."
+  (declare (type mtab tab) (simple-vector vec) (fixnum slot))
+  (if (< (mtab-count tab) (mtab-limit tab))
+      (progn
+        (setf (svref vec slot) hash)
+        (raw-set vec (1+ slot) value)
+        (incf (mtab-count tab))
+        value)
+      (vtab-insert tab hash value)))
+
+(defun make-spined-app (head prefix args start size acc open)
+  "Allocate a value with the merged arguments and their raw prefix hash."
+  (declare (simple-vector prefix args) (fixnum start size) (type (unsigned-byte 64) acc))
+  (let ((values (make-array size)) (old (length prefix)))
+    (dotimes (i old) (raw-set values i (svref prefix i)))
+    (loop for i of-type fixnum from old below size for j of-type fixnum from start
+          do (raw-set values i (svref args j)))
+    (%vapp (value-bits +app+ open) head values acc)))
+
+(declaim (inline intern-spined-app))
+(defun intern-spined-app (head prefix args start end acc bits k)
+  "Extend the prefix hash, probe the app table, and allocate only on a miss."
+  (declare (simple-vector prefix args) (fixnum start end)
+           (type (unsigned-byte 64) acc k) (type (and fixnum unsigned-byte) bits))
+  (let ((size (fx+ (length prefix) (- end start))))
+    (stat-add :app-len size)
+    (stat-add :app-old (length prefix))
+    (loop for i of-type fixnum from start below end
+      do (let ((b (val-bits (truly-the val (svref args i)))))
+           (setf acc (hfold-k acc b k) bits (logior bits b))))
+    (let* ((hash (tag-hash (hfin acc))) (tab **apps**) (vec (mtab-vec tab)))
+      (multiple-value-bind (hit slot) (probe-app vec (mtab-mask tab) hash head prefix args start size)
+        (when hit (return-from intern-spined-app hit))
+        (stat :app-miss)
+        (let ((value (make-spined-app head prefix args start size acc (logbitp 0 bits))))
+          (store-vtab-value tab vec slot hash value))))))
+
 (defun mk-app (f args start end)
+  "Intern F applied to ARGS[START, END), reusing an existing application prefix."
   (declare (type vneu f) (simple-vector args) (fixnum start end))
   (stat :app)
   (when (= start end) (return-from mk-app f))
-  (let* ((k (hk))
-         (ob (val-bits f))
-         (prefixp (= (vkind f) +app+))
-         (head (if prefixp (vapp-head (truly-the vapp f)) f))
-         (sp (if prefixp (vapp-args (truly-the vapp f)) #()))
-         (m (length sp))
-         (n (fx+ m (- end start)))
-         (acc (if prefixp
-                  (vapp-hash (truly-the vapp f))
-                  (hfold-k 0 ob k))))
-    (declare (type (unsigned-byte 64) acc k)
-             (type (and fixnum unsigned-byte) ob)
-             (type vneu head)
-             (simple-vector sp)
-             (fixnum m n))
-    (stat-add :app-len n) (stat-add :app-old m)
-    ;; OB gathers the OPEN bits too.
-    (loop for i of-type fixnum from start below end
-          do (let ((b (val-bits (truly-the val (svref args i)))))
-               (setf acc (hfold-k acc b k) ob (logior ob b))))
-    (let* ((h (tag-hash (hfin acc)))
-           (tab **apps**) (vec (mtab-vec tab)) (mask (mtab-mask tab))
-           (i (logand h mask)) (b (* i 2)))
-      (declare (type (and fixnum unsigned-byte) h) (fixnum i mask b) (simple-vector vec))
-      (loop (let ((eh (svref vec b)))
-              (cond ((eql eh 0) (return))
-                    ((eq eh h)
-                     (let* ((v (truly-the vapp (svref vec (1+ b)))) (va (vapp-args v)))
-                       (when (and (eq (vapp-head v) head) (= (length va) n)
-                                  (loop for j of-type fixnum below m
-                                        always (eq (svref va j) (svref sp j)))
-                                  (loop for j of-type fixnum from m below n
-                                        for k of-type fixnum from start
-                                        always (eq (svref va j) (svref args k))))
-                         (return-from mk-app v))))))
-            (stat :app-probe)
-            (setf i (logand (1+ i) mask) b (* i 2)))
-      (stat :app-miss)
-      (let ((va (make-array n)))
-        (dotimes (j m) (raw-set va j (svref sp j)))
-        (loop for j of-type fixnum from m below n
-              for k of-type fixnum from start
-              do (raw-set va j (svref args k)))
-        (let ((v (%vapp (value-bits +app+ (logbitp 0 ob)) head va acc)))
-          ;; The probe ended at a free entry, still free: the allocations
-          ;; since do not touch the table.
-          (if (< (mtab-count tab) (mtab-limit tab))
-              (progn (setf (svref vec b) h)
-                     (raw-set vec (1+ b) v)
-                     (incf (mtab-count tab)))
-              (vtab-insert tab h v))
-          v)))))
-
-(defun vtab-insert (tab h v)
-  (declare (type mtab tab) (type (and fixnum unsigned-byte) h))
-  (when (>= (mtab-count tab) (mtab-limit tab)) (mtab-grow tab))
-  (let* ((vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
-    (declare (fixnum i mask) (simple-vector vec))
-    (loop (when (eql (svref vec (* i 2)) 0)
-            (setf (svref vec (* i 2)) h)
-            (raw-set vec (1+ (* i 2)) v)
-            (incf (mtab-count tab))
-            (return v))
-          (setf i (logand (1+ i) mask)))))
+  (with-hk (k)
+    (let* ((bits (val-bits f)) (applied (= (vkind f) +app+))
+           (head (if applied (vapp-head (truly-the vapp f)) f))
+           (prefix (if applied (vapp-args (truly-the vapp f)) #()))
+           (acc (if applied (vapp-hash (truly-the vapp f)) (hfold-k 0 bits k))))
+      (intern-spined-app head prefix args start end acc bits k))))
 
 (declaim (ftype (function (simple-vector fixnum t (and fixnum unsigned-byte)) eframe) mk-frame-hashed))
 
@@ -866,61 +1083,73 @@ budgets share the outermost one."
     (dotimes (i n) (setf acc (hfold-k acc (val-bits (truly-the val (svref buf i))) k)))
     (mk-frame-hashed buf n open (hfin acc))))
 
+(declaim (inline frame-matches-p probe-frame))
+(defun frame-matches-p (frame buf count)
+  "Whether FRAME holds the same COUNT values as BUF."
+  (declare (type eframe frame) (simple-vector buf) (fixnum count))
+  (let ((values (eframe-vals frame)))
+    (and (= (length values) count)
+         (loop for i of-type fixnum below count always (eq (svref values i) (svref buf i))))))
+
+(defun probe-frame (vec mask hash buf count)
+  "Return the interned frame or the first open slot along its probe."
+  (declare (simple-vector vec buf) (fixnum mask hash count))
+  (loop for i of-type fixnum = (logand hash mask) then (logand (1+ i) mask)
+    do (let* ((slot (the fixnum (* i 2))) (entry (svref vec slot)))
+         (when (eql entry 0) (return (values nil slot)))
+         (when (eq entry hash)
+           (let ((frame (truly-the eframe (svref vec (1+ slot)))))
+             (when (frame-matches-p frame buf count) (return (values frame slot)))))
+         (stat :frame-probe))))
+
 (defun mk-frame-hashed (buf n open h)
-  "MK-FRAME for N > 0, given the hash H: HFIN of the BITS of BUF[0, N)
-folded with HFOLD-K onto N."
+  "Intern BUF[0, N) as a frame with its precomputed hash H."
   (declare (simple-vector buf) (fixnum n) (type (and fixnum unsigned-byte) h))
-  (stat :frame) (stat-add :frame-len n)
-  (let* ((h (tag-hash h))
-         (tab **frames**) (vec (mtab-vec tab)) (mask (mtab-mask tab)) (i (logand h mask)))
-    (declare (type (and fixnum unsigned-byte) h) (fixnum i mask) (simple-vector vec))
-    (loop (let* ((b (* i 2)) (eh (svref vec b)))
-            (declare (fixnum b))
-            (cond ((eql eh 0) (return))
-                  ((eq eh h)
-                   (let* ((f (truly-the eframe (svref vec (1+ b)))) (fv (eframe-vals f)))
-                     (when (and (= (length fv) n)
-                                (loop for j of-type fixnum below n
-                                      always (eq (svref fv j) (svref buf j))))
-                       (return-from mk-frame-hashed f))))))
-          (stat :frame-probe)
-          (setf i (logand (1+ i) mask)))
-    (stat :frame-miss)
-    (let ((f (%eframe (logior (ash (new-id) 1) (if open 1 0))
-                      (let ((fv (make-array n)))
-                        (dotimes (j n fv) (raw-set fv j (svref buf j)))))))
-      ;; As in MK-APP: the probe's free entry is still free.
-      (if (< (mtab-count tab) (mtab-limit tab))
-          (progn (setf (svref vec (* i 2)) h)
-                 (raw-set vec (1+ (* i 2)) f)
-                 (incf (mtab-count tab)))
-          (vtab-insert tab h f))
-      f)))
+  (stat :frame)
+  (stat-add :frame-len n)
+  (let* ((hash (tag-hash h)) (tab **frames**) (vec (mtab-vec tab)))
+    (multiple-value-bind (hit slot) (probe-frame vec (mtab-mask tab) hash buf n)
+      (when hit (return-from mk-frame-hashed hit))
+      (stat :frame-miss)
+      (let* ((bits (logior (ash (new-id) 1) (if open 1 0)))
+             (values (make-array n)))
+        (dotimes (i n) (raw-set values i (svref buf i)))
+        (store-vtab-value tab vec slot hash (%eframe bits values))))))
+
+(defun copy-env-slots (env buf start)
+  "Copy ENV's linked run and terminal frame into BUF starting at START."
+  (declare (type env env) (simple-vector buf) (fixnum start))
+  (loop while (enode-p env)
+    do (raw-set buf start (enode-head (truly-the enode env)))
+       (setf env (enode-tail (truly-the enode env)))
+       (incf start))
+  (let ((vals (eframe-vals (truly-the eframe env))))
+    (loop for value across vals for i of-type fixnum from start
+      do (raw-set buf i value))))
 
 (defun env-collapse (env v)
-  "A frame for V pushed on ENV, whose run is full."
-  (let* ((n (1+ (env-size env))) (buf (make-array n)) (open (vopen v)))
+  "Make a frame for V pushed onto ENV when its linked run is full."
+  (let* ((n (1+ (env-size env))) (buf (make-array n)))
     (raw-set buf 0 v)
-    (loop for i of-type fixnum from 1 below n
-          do (let ((x (env-get env (1- i))))
-               (raw-set buf i x)
-               (when (vopen x) (setf open t))))
-    (mk-frame buf n open)))
+    (copy-env-slots env buf 1)
+    (mk-frame buf n (or (vopen v) (env-open env)))))
 
 (defun env-push-miss (env v h)
+  "Build and memoize a pushed environment, collapsing a full run if needed."
   (declare (type env env) (type val v) (type (and fixnum unsigned-byte) h))
   (stat :push-miss)
-  (env-cache-put
-   **env-cache** h v env
-   (let ((open (or (vopen v) (env-open env))) (d (env-depth env)))
-     (cond ((= d 0) (%enode (logior (ash (new-id) 1) (if open 1 0)) 1 v env env))
-           ((>= d +run+) (env-collapse env v))
-           (t (%enode (logior (ash (new-id) 1) (if open 1 0)) (1+ d) v env
-                      (enode-base (truly-the enode env))))))))
+  (let ((depth (env-depth env)))
+    (env-cache-put **env-cache** h v env
+      (if (>= depth +run+)
+          (env-collapse env v)
+          (let ((bits (logior (ash (new-id) 1) (if (or (vopen v) (env-open env)) 1 0)))
+                (base (if (= depth 0) env (enode-base (truly-the enode env)))))
+            (%enode bits (1+ depth) v env base))))))
 
 ;;; Inline: the cache hits about half the time.
 (declaim (inline env-push))
 (defun env-push (env v)
+  "Return the environment formed by pushing V onto ENV."
   (declare (type env env) (type val v))
   (stat :push)
   (let ((h (hash2 (vid v) (env-id env))))
@@ -934,26 +1163,23 @@ folded with HFOLD-K onto N."
   "The substitution of LEVELS for PARAMS, the identity when it changes nothing."
   (when (or (null params)
             (loop for p in params for l in levels
-                  always (and (level-param-p l) (eq (level-a l) p))))
+              always (and (level-param-p l) (eq (level-a l) p))))
     (return-from mk-sub **id-sub**))
-  (let ((h (let ((h 31))
-             (declare (type (unsigned-byte 64) h))
-             (dolist (p params) (setf h (hfold h (name-hash p))))
-             (hfin h))))
-    (declare (type (and fixnum unsigned-byte) h))
-    (setf h (hash2 h (levels-hash levels)))
+  (let ((h (hash2 (universe-names-hash params 31) (levels-hash levels))))
     (or (subs-get **subs** h params levels)
         (subs-put **subs** h params levels (%sub (new-id) params levels)))))
 
 (defun subst-level (l sub)
+  "Apply SUB to universe level L, reusing the session memo."
   (if (or (id-sub-p sub) (not (level-has-param l)))
       l
       (let ((h (hash2 (level-hash l) (sub-id sub))))
         (or (level-substs-get **level-subst** h l sub)
-            (level-substs-put **level-subst** h l sub
-                              (level-instantiate l (sub-params sub) (sub-levels sub)))))))
+            (let ((value (level-instantiate l (sub-params sub) (sub-levels sub))))
+              (level-substs-put **level-subst** h l sub value))))))
 
 (defun subst-levels (ls sub)
+  "Apply SUB to every level in LS, sharing the list if they are all unchanged."
   (if (or (id-sub-p sub) (notany #'level-has-param ls))
       ls
       (mapcar (lambda (l) (subst-level l sub)) ls)))

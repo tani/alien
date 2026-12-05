@@ -12,42 +12,7 @@
 ;;;; the executable.
 ;;;; Then (asdf:test-system :clean) runs the golden-verdict fixtures.
 
-(defsystem "clean/shared/kernel"
-  :description "Shared kernel utilities and inductive/quotient checking"
-  :pathname "src"
-  :serial t
-  :components ((:module "shared"
-                :serial t
-                :components ((:file "package")
-                             (:file "name")
-                             (:file "level")
-                             (:file "expr")
-                             (:file "env")))
-               (:module "inductive"
-                :serial t
-                :components ((:file "speculation")
-                             (:file "tc")
-                             (:file "inductive")
-                             (:file "check")))))
-
-(register-system-packages "clean/shared/kernel" '(:clean :lean))
-
-;; The kernel packages each contain mutually recursive implementation files.
-(defsystem "clean/nbe/kernel"
-  :description "Normalization by evaluation for ordinary Lean declarations"
-  :pathname "src/nbe"
-  :depends-on ("clean/shared/kernel")
-  :serial t
-  :components ((:file "package")
-               (:file "value")
-               (:file "eval")
-               (:file "whnf")
-               (:file "conv")
-               (:file "infer")
-               (:file "derive")
-               (:file "decl")))
-
-(register-system-packages "clean/nbe/kernel" '(:clean-nbe))
+(register-system-packages "clean/src/cli/main" '(:lean))
 (register-system-packages "sb-sprof" '(:sb-sprof))
 
 (defsystem "clean"

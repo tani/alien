@@ -1,4 +1,22 @@
-(in-package #:clean-nbe)
+(defpackage #:clean/src/nbe/derive
+  (:use #:common-lisp)
+  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic #:kernel-error)
+  (:import-from #:clean/src/shared/name #:*n-nat-succ* #:*n-nat-zero* #:name #:name-to-string)
+  (:import-from #:clean/src/shared/expr #:binder-body #:expr #:lam-p)
+  (:import-from #:clean/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nfields #:cinfo-nparams
+    #:cinfo-value #:find-const)
+  (:import-from #:clean/src/nbe/package #:def-eq #:derive #:derive-check #:fire)
+  (:import-from #:clean/src/nbe/value #:**arg-top** #:**depth** #:**derivations** #:**deriving** #:**dummy**
+    #:**probing** #:**steps** #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+str+ #:args-of #:env-size
+    #:fresh-local #:head-of #:konst #:lazy-env #:levels= #:mk-nat #:nargs #:stat #:tick #:vconst #:vconst-levels
+    #:vconst-name #:vkind #:vlam-dom #:vlam-env #:vlocal #:vlocal-value #:vnat #:vnat-n #:vopen #:vpi-dom
+    #:%exhausted #:vpi-env #:vproj-struct)
+  (:import-from #:clean/src/nbe/eval #:apply-args #:apply-vec)
+  (:import-from #:clean/src/nbe/whnf #:*derive-checking* #:const-body #:rec-induct #:str-to-ctor #:unfold-plain #:whnf)
+  (:import-from #:clean/src/nbe/conv #:rec-major-index)
+  (:import-from #:clean/src/nbe/infer #:subst-locals))
+
+(in-package #:clean/src/nbe/derive)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Rules derived for hot definitions (nano-lean's derive.rs).  Evaluating
@@ -54,11 +72,23 @@
   (k 0 :type fixnum)
   (n 0 :type fixnum))
 
-(defvar *dslots*)                       ; adjustable vector of DSLOTs
+(defvar *dslots*)                       ; backing vector of DSLOTs
+(defvar *dslot-top* 0)
 (defvar *dnodes* 0)
-(declaim (fixnum *dnodes*))
+(declaim (simple-vector *dslots*) (fixnum *dslot-top* *dnodes*))
 
-(defun derive-stop () (throw '%derive-stop nil))
+(defun derive-stop ()
+  "Abandon the current rule exploration when it exceeds the node budget."
+  (throw '%derive-stop nil))
+
+(defun neutral-template-size (v n)
+  "Count open nodes of the head and arguments of neutral V, starting at N."
+  (declare (fixnum n))
+  (let ((head (head-of v)))
+    (when (= (vkind head) +proj+)
+      (setf n (template-size (vproj-struct head) n)))
+    (loop for arg across (args-of v) do (setf n (template-size arg n)))
+    n))
 
 (defun template-size (v n)
   "N plus the open nodes a substitution walks in V, counted up to the cap."
@@ -67,127 +97,163 @@
       n
       (let ((n (1+ n)) (k (vkind v)))
         (declare (fixnum n))
-        (cond ((>= k +const+)
-               (let ((h (head-of v)))
-                 (when (= (vkind h) +proj+) (setf n (template-size (vproj-struct h) n)))
-                 (loop for a across (args-of v) do (setf n (template-size a n)))
-                 n))
+        (cond ((>= k +const+) (neutral-template-size v n))
               ((= k +pi+) (fx+ (template-size (vpi-dom v) n) (env-size (vpi-env v))))
               ((= k +lam+) (fx+ n (env-size (lazy-env (vlam-dom v))) (env-size (vlam-env v))))
               (t n)))))
 
 (defun resolve-slot (i)
+  "Resolve slot I to its local or its recursively instantiated constructor."
   (declare (fixnum i))
-  (let ((s (aref *dslots* i)))
+  (let ((s (svref *dslots* i)))
     (if (null (dslot-head s))
         (dslot-local s)
         (let ((vs (make-array (dslot-n s))))
           (dotimes (j (dslot-n s)) (setf (svref vs j) (resolve-slot (fx+ (dslot-k s) j))))
           (apply-vec (dslot-head s) vs)))))
 
-(defun rec-major-index (rec)
-  (fx+ (cinfo-nparams rec) (cinfo-nmotives rec) (cinfo-nminors rec) (cinfo-nindices rec)))
+(defun recursor-major (value head)
+  "Return the reduced major premise of the recursor at HEAD, and its declaration."
+  (let ((rec (find-const (vconst-name head))))
+    (when (and rec (eq (cinfo-kind rec) :rec))
+      (let ((index (rec-major-index rec)) (args (args-of value)))
+        (when (< index (length args))
+          (values (whnf (svref args index)) rec))))))
+
+(defun unsplit-slot-index (local)
+  "Find the index of LOCAL's unresolved slot, or NIL."
+  (unless (vlocal-value local)
+    (loop for i of-type fixnum below *dslot-top*
+          for slot = (svref *dslots* i)
+          when (and (eq (dslot-local slot) local) (not (dslot-head slot))) return i)))
 
 (defun blocker (r)
-  "The unsplit slot whose local is the major a recursor in R waits on, the
-recursor and its levels.  Each descent consumes the caller's derive-step budget."
+  "Find the first unresolved recursor major in R; return its slot, recursor and levels."
   (loop
     (unless (>= (vkind r) +const+) (return nil))
-    (let ((h (head-of r)))
-      (cond ((= (vkind h) +const+)
-             (let ((c (find-const (vconst-name h))))
-               (unless (and c (eq (cinfo-kind c) :rec)) (return nil))
-               (let ((mi (rec-major-index c)) (args (args-of r)))
-                 (unless (< mi (length args)) (return nil))
-                 (let ((m (whnf (svref args mi))))
-                   (when (= (vkind m) +local+)
-                     (unless (null (vlocal-value m)) (return nil))
-                     (let ((s (position-if (lambda (s) (and (eq (dslot-local s) m) (null (dslot-head s))))
-                                           *dslots*)))
-                       (return (and s (values s c (vconst-levels h))))))
-                   (setf r m)
-                   (tick)))))
-            ((= (vkind h) +proj+)
-             (setf r (whnf (vproj-struct h)))
-             (tick))
-            (t (return nil))))))
+    (let* ((head (head-of r)) (kind (vkind head)))
+      (cond
+        ((= kind +const+)
+         (multiple-value-bind (major rec) (recursor-major r head)
+           (unless major (return nil))
+           (when (= (vkind major) +local+)
+             (let ((slot (unsplit-slot-index major)))
+               (return (and slot (values slot rec (vconst-levels head))))))
+           (setf r major)))
+        ((= kind +proj+) (setf r (whnf (vproj-struct head))))
+        (t (return nil))))
+    (tick)))
+
+(defun push-derivation-slot (local)
+  "Append an unresolved slot for LOCAL, growing the backing store if full."
+  (when (= *dslot-top* (length *dslots*))
+    (let ((larger (make-array (fx+ *dslot-top* *dslot-top*))))
+      (replace larger *dslots*)
+      (setf *dslots* larger)))
+  (setf (svref *dslots* *dslot-top*) (make-dslot local))
+  (incf *dslot-top*))
+
+(defun new-derivation-locals (count)
+  "Make COUNT fresh locals and register them in consecutive derivation slots."
+  (declare (fixnum count))
+  (let ((locals (make-array count)))
+    (dotimes (i count locals)
+      (let ((local (fresh-local **dummy**)))
+        (setf (svref locals i) local)
+        (push-derivation-slot local)))))
+
+(defun explore-branch (f arity depth slot name levels ctor)
+  "Bind SLOT to constructor CTOR, explore that branch, and restore the slot table."
+  (declare (fixnum arity depth) (type dslot slot) (list levels))
+  (let* ((count (fx+ (cinfo-nparams ctor) (cinfo-nfields ctor)))
+         (start *dslot-top*)
+         (locals (new-derivation-locals count)))
+    (setf (dslot-head slot) (konst name levels) (dslot-k slot) start (dslot-n slot) count)
+    (let ((node (explore f arity (1+ depth))))
+      (setf (dslot-head slot) nil *dslot-top* start)
+      (make-dbranch name levels count locals node))))
+
+(defun constructor-level-count (ind levels)
+  "Return whether LEVELS match the inductive arity, with or without a motive level."
+  (declare (list levels))
+  (let ((expected (length (cinfo-lparams ind))) (actual (length levels)))
+    (cond ((= actual expected) :exact)
+          ((= actual (1+ expected)) :motive))))
+
+(defun explore-split (f arity depth index rec levels)
+  "Explore the constructors of REC's inductive at slot INDEX, if the budget permits."
+  (declare (fixnum arity depth index) (list levels))
+  (let* ((name (rec-induct rec)) (ind (and name (find-const name))))
+    (unless (and ind (eq (cinfo-kind ind) :induct)) (return-from explore-split nil))
+    (let* ((arity-match (constructor-level-count ind levels))
+           (ctors (cinfo-ctors ind))
+           (count (length ctors)))
+      ;; Each branch uses at least one remaining tree node.
+      (unless (and arity-match (<= count (- +max-nodes+ *dnodes*)))
+        (return-from explore-split nil))
+      (let ((branches (make-array count)) (slot (svref *dslots* index))
+            (levels (if (eq arity-match :motive) (cdr levels) levels)))
+        (loop for name in ctors for i of-type fixnum from 0
+          do (let ((ctor (find-const name)))
+               (unless (and ctor (eq (cinfo-kind ctor) :ctor)) (return-from explore-split nil))
+               (setf (svref branches i) (explore-branch f arity depth slot name levels ctor))))
+        (make-dsplit index branches)))))
 
 (defun explore (f arity depth)
+  "Reduce F under the current slot assignments and refine any blocked recursor."
   (declare (fixnum arity depth))
   (when (>= *dnodes* +max-nodes+) (derive-stop))
   (let ((args (make-array arity)))
     (dotimes (i arity) (setf (svref args i) (resolve-slot i)))
-    (let* ((r (whnf (apply-vec f args)))
-           (leaf (and (<= (the fixnum (template-size r 0)) +template-nodes+) r)))
+    (let* ((result (whnf (apply-vec f args)))
+           (leaf (and (<= (the fixnum (template-size result 0)) +template-nodes+) result)))
       (incf *dnodes*)
-      (multiple-value-bind (s rec ls) (and (< depth +max-splits+) (blocker r))
-        (unless s (return-from explore leaf))
-        (let* ((ind-name (rec-induct rec)) (ind (and ind-name (find-const ind-name))))
-          (unless (and ind (eq (cinfo-kind ind) :induct)) (return-from explore leaf))
-          (let* ((nl (length (cinfo-lparams ind)))
-                 (cls (cond ((= (length ls) nl) ls)
-                            ((= (length ls) (1+ nl)) (cdr ls))
-                            (t (return-from explore leaf))))
-                 (ctors (cinfo-ctors ind)))
-            ;; Every branch needs at least one node.  Use the remaining tree
-            ;; budget as the width limit rather than a separate constructor cap.
-            (when (> (length ctors) (- +max-nodes+ *dnodes*)) (return-from explore leaf))
-            (let ((branches (make-array (length ctors))) (slot (aref *dslots* s)))
-              (loop for cn in ctors for b of-type fixnum from 0
-                    do (let ((ctor (find-const cn)))
-                         (unless (and ctor (eq (cinfo-kind ctor) :ctor)) (return-from explore leaf))
-                         (let* ((n (fx+ (cinfo-nparams ctor) (cinfo-nfields ctor)))
-                                (k (fill-pointer *dslots*))
-                                (locals (make-array n)))
-                           (dotimes (j n)
-                             (let ((l (fresh-local **dummy**)))
-                               (setf (svref locals j) l)
-                               (vector-push-extend (make-dslot l) *dslots*)))
-                           (setf (dslot-head slot) (konst cn cls) (dslot-k slot) k (dslot-n slot) n)
-                           (let ((node (explore f arity (1+ depth))))
-                             (setf (dslot-head slot) nil)
-                             (setf (fill-pointer *dslots*) k)
-                             (setf (svref branches b) (make-dbranch cn cls n locals node))))))
-              (make-dsplit s branches))))))))
+      (multiple-value-bind (slot rec levels) (and (< depth +max-splits+) (blocker result))
+        (or (and slot (explore-split f arity depth slot rec levels)) leaf)))))
+
+(defun definition-arity (body)
+  "Count the leading lambda binders of BODY."
+  (loop for expr = body then (binder-body expr)
+    while (lam-p expr) count expr))
+
+(defun explore-root (value arity)
+  "Return the explored root, treating a probe failure as no derived rule."
+  (let ((result
+          (catch '%derive-stop
+            (catch '%exhausted
+              (handler-case (explore value arity 0)
+                (kernel-error () :exhausted))))))
+    (unless (eq result :exhausted) result)))
+
+(defun explore-with-budget (value arity)
+  "Explore VALUE within the derive budget, restoring the caller's counters and stacks."
+  (declare (fixnum arity))
+  (let* ((outer **steps**) (probing **probing**) (depth **depth**) (arg-top **arg-top**)
+         (budget (min outer +derive-budget+)))
+    (declare (fixnum outer budget))
+    (setf **steps** budget **probing** t **deriving** t)
+    (unwind-protect
+         (explore-root value arity)
+      (setf **deriving** nil **probing** probing **depth** depth **arg-top** arg-top
+            **steps** (- outer (- budget (max **steps** 0)))))))
 
 (defun derive (h c)
-  "A derived rule for the constant H (naming the definition C), or NIL."
+  "Return a derived rule for H, naming definition C, or NIL."
   (declare (type vconst h))
-  (let ((arity 0) (e (cinfo-value c)))
-    (declare (fixnum arity))
-    (loop while (lam-p e) do (incf arity) (setf e (binder-body e)))
+  (let ((arity (definition-arity (cinfo-value c))))
+    (declare (type (integer 0 #.most-positive-fixnum) arity))
     (when (or (= arity 0) (> arity +max-arity+) (>= **derivations** +max-derivations+))
       (return-from derive nil))
     (incf **derivations**)
     (stat :derive)
-    (let* ((f (const-body h c))
-           (outer **steps**) (probing **probing**)
-           (depth **depth**) (arg-top **arg-top**)
-           (budget (min outer +derive-budget+))
-           (locals (make-array arity))
-           (*dslots* (make-array (* 2 arity) :adjustable t :fill-pointer 0))
+    (let* ((value (const-body h c))
+           (*dslots* (make-array (* 2 arity)))
+           (*dslot-top* 0)
            (*dnodes* 0)
-           (root nil))
-      (declare (fixnum outer budget))
-      (dotimes (i arity)
-        (let ((l (fresh-local **dummy**)))
-          (setf (svref locals i) l)
-          (vector-push-extend (make-dslot l) *dslots*)))
-      (setf **steps** budget **probing** t **deriving** t)
-      (unwind-protect
-           (setf root (catch '%derive-stop
-                        (let ((r (catch '%exhausted
-                                   (handler-case (explore f arity 0)
-                                     (kernel-error () :exhausted)))))
-                          (if (eq r :exhausted) nil r))))
-        (setf **deriving** nil **probing** probing
-              **depth** depth **arg-top** arg-top
-              **steps** (- outer (- budget (max **steps** 0)))))
-      (if root
-          (make-drule arity locals root)
-          (progn (stat :derive-fail) nil)))))
+           (locals (new-derivation-locals arity))
+           (root (explore-with-budget value arity)))
+      (if root (make-drule arity locals root) (progn (stat :derive-fail) nil)))))
 
-(declaim (inline extend-fire-bindings match-nat-branch match-constructor-branch))
 (defun extend-fire-bindings (locals arguments n binds vals)
   "Bind N corresponding LOCALS and ARGUMENTS, extending the firing environment."
   (declare (simple-vector locals arguments) (fixnum n))
@@ -200,8 +266,8 @@ recursor and its levels.  Each descent consumes the caller's derive-step budget.
   "The branch matching literal V, and its predecessor argument for Nat.succ."
   (declare (type vnat v) (simple-vector branches))
   (let* ((n (vnat-n v))
-         (b (find (if (eql n 0) *n-nat-zero* *n-nat-succ*) branches
-                  :key #'dbranch-ctor :test #'eq)))
+         (name (if (eql n 0) *n-nat-zero* *n-nat-succ*))
+         (b (find name branches :key #'dbranch-ctor :test #'eq)))
     (when b
       (if (eql n 0)
           b
@@ -220,48 +286,54 @@ recursor and its levels.  Each descent consumes the caller's derive-step budget.
                (= (length (args-of v)) (dbranch-nargs b))
                b))))))
 
+(defun fire-nat-split (v branches binds vals nbound)
+  "Match a Nat split and extend the firing bindings for a successor."
+  (declare (fixnum nbound))
+  (multiple-value-bind (branch predecessor) (match-nat-branch v branches)
+    (when branch
+      (when predecessor
+        (push (cons (svref (dbranch-locals branch) 0) predecessor) binds)
+        (push predecessor vals)
+        (incf nbound))
+      (values t (dbranch-node branch) binds vals nbound))))
+
+(defun fire-constructor-split (v branches binds vals nbound)
+  "Match a constructor split and extend the firing bindings with its arguments."
+  (declare (fixnum nbound))
+  (let ((branch (match-constructor-branch v branches)))
+    (when branch
+      (let ((count (dbranch-nargs branch)))
+        (multiple-value-setq (binds vals)
+          (extend-fire-bindings (dbranch-locals branch) (args-of v) count binds vals))
+        (values t (dbranch-node branch) binds vals (fx+ nbound count))))))
+
+(defun fire-split (node binds vals nbound)
+  "Follow NODE's guard, returning success, next node and extended firing state."
+  (declare (type dsplit node) (list vals) (fixnum nbound))
+  (let ((v (whnf (nth (- nbound 1 (dsplit-slot node)) vals)))
+        (branches (dsplit-branches node)))
+    (when (= (vkind v) +str+)
+      (setf v (whnf (str-to-ctor v))))
+    (let ((kind (vkind v)))
+      (cond ((= kind +nat+) (fire-nat-split v branches binds vals nbound))
+            ((>= kind +const+) (fire-constructor-split v branches binds vals nbound))))))
+
 (defun fire (rule args)
-  "The derived RULE applied to ARGS, or NIL when its guards do not match."
+  "Apply derived RULE to ARGS, or return NIL if a guard has no matching branch."
   (declare (type drule rule) (simple-vector args))
   (let ((arity (drule-arity rule)) (nargs (length args)))
-    (declare (fixnum arity nargs))
     (when (< nargs arity) (return-from fire nil))
-    (let ((binds '()) (vals '()) (nbound 0) (node (drule-root rule)))
-      (declare (list binds vals) (fixnum nbound))
-      (let ((locals (drule-locals rule)))
-        (multiple-value-setq (binds vals)
-          (extend-fire-bindings locals args arity binds vals))
-        (setf nbound arity))
-      (loop
-        (cond ((null node) (stat :fire-miss) (return nil))
-              ((dsplit-p node)
-               (let ((v (whnf (nth (- nbound 1 (dsplit-slot node)) vals)))
-                     (branches (dsplit-branches node)))
-                 (when (= (vkind v) +str+) (setf v (whnf (str-to-ctor v))))
-                 (let ((k (vkind v)))
-                   (cond
-                     ((= k +nat+)
-                      (multiple-value-bind (b p) (match-nat-branch v branches)
-                        (unless b (stat :fire-miss) (return nil))
-                        (when p
-                          (push (cons (svref (dbranch-locals b) 0) p) binds)
-                          (push p vals)
-                          (incf nbound))
-                        (setf node (dbranch-node b))))
-                     ((>= k +const+)
-                      (let ((b (match-constructor-branch v branches)))
-                        (unless b (stat :fire-miss) (return nil))
-                        (let ((locals (dbranch-locals b))
-                              (vargs (args-of v))
-                              (n (dbranch-nargs b)))
-                          (declare (fixnum n))
-                          (multiple-value-setq (binds vals)
-                            (extend-fire-bindings locals vargs n binds vals))
-                          (incf nbound n)
-                          (setf node (dbranch-node b)))))
-                     (t (stat :fire-miss) (return nil))))))
-              (t (stat :fire)
-                 (return (apply-args (subst-locals binds node) args arity nargs))))))))
+    (multiple-value-bind (binds vals)
+        (extend-fire-bindings (drule-locals rule) args arity nil nil)
+      (let ((node (drule-root rule)) (nbound arity) (matched nil))
+        (declare (fixnum nbound))
+        (loop while (dsplit-p node)
+          do (multiple-value-setq (matched node binds vals nbound)
+               (fire-split node binds vals nbound))
+             (unless matched (setf node nil) (loop-finish)))
+        (unless node (stat :fire-miss) (return-from fire nil))
+        (stat :fire)
+        (apply-args (subst-locals binds node) args arity nargs)))))
 
 #+nbe-derivecheck
 (defun derive-check (v h c r)
