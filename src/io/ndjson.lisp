@@ -1,18 +1,18 @@
-(defpackage #:clean/src/io/ndjson
+(defpackage #:alien/src/io/ndjson
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:generic-arithmetic #:kernel-error #:kernel-error-message #:kfail
+  (:import-from #:alien/src/shared/package #:generic-arithmetic #:kernel-error #:kernel-error-message #:kfail
     #:reject-declaration #:unsupported-export)
-  (:import-from #:clean/src/shared/name #:*anonymous* #:mk-name #:name #:name-decl #:name-table-reserve
+  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name #:name-decl #:name-table-reserve
     #:name-to-string)
-  (:import-from #:clean/src/shared/level #:*level-zero* #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ)
-  (:import-from #:clean/src/shared/expr #:%mk-let #:%mk-proj #:*intern-perm* #:binder-bvr #:expr #:expr-info
+  (:import-from #:alien/src/shared/level #:*level-zero* #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ)
+  (:import-from #:alien/src/shared/expr #:%mk-let #:%mk-proj #:*intern-perm* #:binder-bvr #:expr #:expr-info
     #:info-bvr #:info-flags #:info-hash #:let-hash #:mk-bvar #:mk-const #:mk-natlit #:mk-sort #:mk-strlit
     #:proj-hash #:raw-app #:raw-lam #:raw-node #:raw-pi #:truly-the #:with-support)
-  (:import-from #:clean/src/shared/env #:cinfo-block #:cinfo-quot-kind #:make-cinfo #:make-ind-block
+  (:import-from #:alien/src/shared/env #:cinfo-block #:cinfo-quot-kind #:make-cinfo #:make-ind-block
     #:make-rec-rule)
   (:export #:load-ndjson #:reset-keys))
 
-(in-package #:clean/src/io/ndjson)
+(in-package #:alien/src/io/ndjson)
 (declaim (optimize (speed 3)
                 (safety 0)
                 (debug 0)

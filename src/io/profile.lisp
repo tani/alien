@@ -1,10 +1,10 @@
-(defpackage #:clean/src/io/profile
+(defpackage #:alien/src/io/profile
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:generic-arithmetic)
+  (:import-from #:alien/src/shared/package #:generic-arithmetic)
   (:import-from #:sb-sprof)
   (:export #:call-with-profiling #:write-perf-map))
 
-(in-package #:clean/src/io/profile)
+(in-package #:alien/src/io/profile)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0)))
 
@@ -23,7 +23,7 @@
   (format *error-output* "~&profile written to ~A~%" out))
 
 ;;; A perf map (/tmp/perf-PID.map) of compiled code, so that `perf record`
-;;; and `perf annotate` can name Lisp functions.  Written when CLEAN_PERFMAP
+;;; and `perf annotate` can name Lisp functions.  Written when ALIEN_PERFMAP
 ;;; is set; code in the saved core does not move.
 
 (declaim (ftype (function (t fixnum) (values (and fixnum unsigned-byte) &optional)) code-entry-address))

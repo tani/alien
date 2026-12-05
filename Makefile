@@ -1,7 +1,7 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SBCL ?= sbcl
 SBCL_RUNTIME := --dynamic-space-size 16GB --control-stack-size 64MB
-BIN := $(ROOT)/build/clean
+BIN := $(ROOT)/build/alien
 STD ?= $(ROOT)/reference/nano-lean/.local/std-v4.34.1.ndjson
 NANO_LEAN ?= $(ROOT)/reference/nano-lean/target/release/nl-fast
 OUT ?= $(ROOT)/out
@@ -10,19 +10,19 @@ OUT ?= $(ROOT)/out
 
 all: build
 
-# asdf:make dumps build/clean (program-op). The system is compiled in a
+# asdf:make dumps build/alien (program-op). The system is compiled in a
 # separate process first: compiling leaves garbage scattered over the heap,
 # which would otherwise be saved into the executable as zero pages.
 build: $(BIN)
 
-$(BIN): $(wildcard $(ROOT)/src/shared/*.lisp) $(wildcard $(ROOT)/src/inductive/*.lisp) $(wildcard $(ROOT)/src/io/*.lisp) $(wildcard $(ROOT)/src/cli/*.lisp) $(wildcard $(ROOT)/src/nbe/*.lisp) $(ROOT)/clean.asd
+$(BIN): $(wildcard $(ROOT)/src/shared/*.lisp) $(wildcard $(ROOT)/src/inductive/*.lisp) $(wildcard $(ROOT)/src/io/*.lisp) $(wildcard $(ROOT)/src/cli/*.lisp) $(wildcard $(ROOT)/src/nbe/*.lisp) $(ROOT)/alien.asd
 	@mkdir -p $(ROOT)/build
 	$(SBCL) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
-	  --eval '(asdf:compile-system :clean)'
+	  --eval '(asdf:load-asd #p"$(ROOT)/alien.asd")' \
+	  --eval '(asdf:compile-system :alien)'
 	$(SBCL) $(SBCL_RUNTIME) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
-	  --eval '(asdf:make :clean)'
+	  --eval '(asdf:load-asd #p"$(ROOT)/alien.asd")' \
+	  --eval '(asdf:make :alien)'
 	@test -x $(BIN)
 
 test: fixtures mutate
@@ -30,8 +30,8 @@ test: fixtures mutate
 # Golden verdicts from nano-lean's test fixtures.
 fixtures: build
 	$(SBCL) --non-interactive --eval '(require :asdf)' \
-	  --eval '(asdf:load-asd #p"$(ROOT)/clean.asd")' \
-	  --eval '(asdf:test-system :clean)'
+	  --eval '(asdf:load-asd #p"$(ROOT)/alien.asd")' \
+	  --eval '(asdf:test-system :alien)'
 
 # Soundness smoke test: corrupted declarations must be rejected.
 mutate: build
@@ -42,12 +42,12 @@ mutate: build
 # Check the whole Std export.
 check-std: build
 	@mkdir -p $(OUT)
-	/usr/bin/time -v -o $(OUT)/clean-std.time.txt $(BIN) $(STD) 2>&1 | tee $(OUT)/clean-std.log
+	/usr/bin/time -v -o $(OUT)/alien-std.time.txt $(BIN) $(STD) 2>&1 | tee $(OUT)/alien-std.log
 
-# Statistical profile of clean with sb-sprof (cpu mode).
+# Statistical profile of alien with sb-sprof (cpu mode).
 profile-std: build
 	@mkdir -p $(OUT)
-	$(BIN) --profile $(OUT)/clean-std.sprof.txt $(STD) 2>&1 | tee $(OUT)/clean-std.sprof.log
+	$(BIN) --profile $(OUT)/alien-std.sprof.txt $(STD) 2>&1 | tee $(OUT)/alien-std.sprof.log
 
 # perf profile of nano-lean on the same input, single worker.
 perf-nano-lean:

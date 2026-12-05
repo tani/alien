@@ -31,9 +31,9 @@ jobs:
       - name: Build from scratch
         run: |
           make clean
-          make build 2>&1 | tee "$RUNNER_TEMP/clean-build.log"
+          make build 2>&1 | tee "$RUNNER_TEMP/alien-build.log"
           if grep -Ei '^WARNING:|^;[[:space:]]*(caught[[:space:]]+(style-warning|warning|error)|note([:[:space:]]|$))' \
-              "$RUNNER_TEMP/clean-build.log"; then
+              "$RUNNER_TEMP/alien-build.log"; then
             echo "::error::SBCL emitted a note, warning, or error."
             exit 1
           fi

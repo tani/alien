@@ -1,5 +1,5 @@
 {
-  description = "Build and test the clean Lean kernel checker";
+  description = "Build and test the Alien Lean kernel checker";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/02c2b5b48355961ddce5bb2b7d5dd1a56449ed65";
 

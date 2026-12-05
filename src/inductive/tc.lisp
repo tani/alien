@@ -1,13 +1,13 @@
-(defpackage #:clean/src/inductive/tc
+(defpackage #:alien/src/inductive/tc
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic #:kfail #:nat=)
-  (:import-from #:clean/src/shared/name #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat*
+  (:import-from #:alien/src/shared/package #:fx+ #:generic-arithmetic #:kfail #:nat=)
+  (:import-from #:alien/src/shared/name #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat*
     #:*n-list-cons* #:*n-list-nil* #:*n-nat* #:*n-nat-succ* #:*n-nat-zero* #:*n-quot-mk* #:*n-string*
     #:*n-string-oflist* #:name #:name-nat-op #:name-to-string)
-  (:import-from #:clean/src/shared/level #:*level-zero* #:level-equiv #:level-instantiate #:level-normalize
+  (:import-from #:alien/src/shared/level #:*level-zero* #:level-equiv #:level-instantiate #:level-normalize
     #:level-not-zero-p #:level-params-ok-p #:level-to-string #:level-zero-p #:levels-equiv #:mk-imax #:mk-succ)
-  (:shadowing-import-from #:clean/src/shared/expr #:pi #:sort)
-  (:import-from #:clean/src/shared/expr #:*fvar-depth* #:*intern-perm* #:*prop* #:+temp+ #:abstract-fvars #:app
+  (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
+  (:import-from #:alien/src/shared/expr #:*fvar-depth* #:*intern-perm* #:*prop* #:+temp+ #:abstract-fvars #:app
     #:app-arg #:app-fn #:app-p #:binder #:binder-bi #:binder-bname #:binder-body #:binder-dom
     #:binder-telescope-length #:bvar #:bvar-idx #:bvar-p #:const #:const-levels #:const-name #:const-p #:expr
     #:expr-bvr #:expr-equal #:expr-flags #:expr-has-fvar-in #:expr-hash #:expr-to-string #:fvar #:fvar-p
@@ -18,12 +18,12 @@
     #:mk-let #:mk-local #:mk-natlit #:mk-pi #:mk-proj #:mk-sort #:mk-strlit #:natlit #:natlit-p #:natlit-val
     #:pi-p #:proj #:proj-idx #:proj-p #:proj-sname #:proj-struct #:sort-level #:sort-p #:stab #:stab-clear
     #:stab-get #:stab-put #:strlit #:strlit-p #:strlit-val #:with-memo)
-  (:import-from #:clean/src/shared/env #:cinfo-added #:cinfo-ctors #:cinfo-has-value-p #:cinfo-hints
+  (:import-from #:alien/src/shared/env #:cinfo-added #:cinfo-ctors #:cinfo-has-value-p #:cinfo-hints
     #:cinfo-induct #:cinfo-k #:cinfo-kind #:cinfo-lparams #:cinfo-name #:cinfo-nfields #:cinfo-nindices
     #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams #:cinfo-quot-kind #:cinfo-result-level #:cinfo-rules
     #:cinfo-trial-runs #:cinfo-trial-visits #:cinfo-trial-wins #:cinfo-type #:cinfo-value #:find-const #:get-const
     #:is-structure-like #:rec-rule-ctor #:rec-rule-nfields #:rec-rule-rhs)
-  (:import-from #:clean/src/inductive/speculation #:*argument-probe-fuel* #:*spec-calls* #:*spec-table*
+  (:import-from #:alien/src/inductive/speculation #:*argument-probe-fuel* #:*spec-calls* #:*spec-table*
     #:head-name #:note-exhausted-trial #:with-trial)
   (:export #:*check-cache* #:*check-token* #:*const-type-cache* #:*const-value-cache* #:*eqv-cache* #:*fail-cache*
     #:*g-check-cache* #:*g-eqv-cache* #:*g-infer-only-cache* #:*g-whnf-cache* #:*global-const-type-cache*
@@ -32,7 +32,7 @@
     #:check-token #:ensure-sort #:infer #:is-def-eq #:make-materialize-cache #:rec-major-induct #:reset-tc-caches
     #:whnf #:with-lparams))
 
-(in-package #:clean/src/inductive/tc)
+(in-package #:alien/src/inductive/tc)
 (declaim (optimize (speed 3)
           (safety 0)
           (debug 0)

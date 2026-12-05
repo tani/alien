@@ -1,13 +1,13 @@
-(defpackage #:clean/src/shared/name
+(defpackage #:alien/src/shared/name
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic #:mix #:nat=)
+  (:import-from #:alien/src/shared/package #:fx+ #:generic-arithmetic #:mix #:nat=)
   (:export #:*anonymous* #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat* #:*n-eq* #:*n-eq-refl*
     #:*n-list-cons* #:*n-list-nil* #:*n-nat* #:*n-nat-succ* #:*n-nat-zero* #:*n-quot* #:*n-quot-ind*
     #:*n-quot-lift* #:*n-quot-mk* #:*n-string* #:*n-string-oflist* #:*name-count* #:*name-counter* #:*name-table*
     #:init-builtin-names #:mk-name #:name #:name-append-index #:name-decl #:name-hash #:name-id #:name-nat-op
     #:name-prefix #:name-replace-prefix #:name-table-reserve #:name-to-string))
 
-(in-package #:clean/src/shared/name)
+(in-package #:alien/src/shared/name)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0)))
 

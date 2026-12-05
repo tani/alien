@@ -1,22 +1,22 @@
-(defpackage #:clean/src/nbe/decl
+(defpackage #:alien/src/nbe/decl
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:kfail)
-  (:import-from #:clean/src/shared/level #:*level-zero* #:level #:level-equiv #:level-zero-p #:mk-imax)
-  (:shadowing-import-from #:clean/src/shared/expr #:sort)
-  (:import-from #:clean/src/shared/expr #:binder-body #:binder-dom #:expr-bvr #:lam-p #:pi-p)
-  (:import-from #:clean/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-type #:cinfo-value)
-  (:import-from #:clean/src/nbe/package #:def-eq #:infer)
-  (:import-from #:clean/src/nbe/value #:**empty-env** #:**id-sub** #:**infer-closed** #:**ready** #:**scoped**
+  (:import-from #:alien/src/shared/package #:kfail)
+  (:import-from #:alien/src/shared/level #:*level-zero* #:level #:level-equiv #:level-zero-p #:mk-imax)
+  (:shadowing-import-from #:alien/src/shared/expr #:sort)
+  (:import-from #:alien/src/shared/expr #:binder-body #:binder-dom #:expr-bvr #:lam-p #:pi-p)
+  (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-type #:cinfo-value)
+  (:import-from #:alien/src/nbe/package #:def-eq #:infer)
+  (:import-from #:alien/src/nbe/value #:**empty-env** #:**id-sub** #:**infer-closed** #:**ready** #:**scoped**
     #:**uparams** #:canonical-uparams #:env #:env-push #:infer-closed-get #:mk-sort #:nbe-declaration-reset
     #:nbe-reset #:tick)
-  (:import-from #:clean/src/nbe/eval #:closed-expr-hash #:ev)
-  (:import-from #:clean/src/nbe/conv #:binder-local #:restoring-depth)
-  (:import-from #:clean/src/nbe/infer #:ensure-sort #:store-inferred)
+  (:import-from #:alien/src/nbe/eval #:closed-expr-hash #:ev)
+  (:import-from #:alien/src/nbe/conv #:binder-local #:restoring-depth)
+  (:import-from #:alien/src/nbe/infer #:ensure-sort #:store-inferred)
   ;; Load the derivation implementations declared in the recursive NbE protocol.
-  (:import-from #:clean/src/nbe/derive)
+  (:import-from #:alien/src/nbe/derive)
   (:export #:check-ordinary))
 
-(in-package #:clean/src/nbe/decl)
+(in-package #:alien/src/nbe/decl)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Ordinary declarations.

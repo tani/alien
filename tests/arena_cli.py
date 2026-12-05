@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
-CHECKER = Path(os.environ.get("CLEAN_BIN", ROOT / "build" / "clean")).resolve()
+CHECKER = Path(os.environ.get("ALIEN_BIN", ROOT / "build" / "alien")).resolve()
 
 
 class ArenaCLITest(unittest.TestCase):
@@ -40,7 +40,7 @@ class ArenaCLITest(unittest.TestCase):
 
     def test_accepts_path_containing_spaces(self) -> None:
         """An accepting checked-in fixture is valid at an absolute spaced path."""
-        with tempfile.TemporaryDirectory(prefix="clean arena ") as directory:
+        with tempfile.TemporaryDirectory(prefix="alien arena ") as directory:
             spaced = Path(directory) / "accepting export.ndjson"
             shutil.copyfile(FIXTURES / "proof-arguments.ndjson", spaced)
             self.assert_result(self.run_cli(spaced), 0)
@@ -75,7 +75,7 @@ class ArenaCLITest(unittest.TestCase):
         valid = FIXTURES / "proof-arguments.ndjson"
         for args in ((), (valid, valid), ("--profile-mode", "invalid", valid)):
             with self.subTest(args=args):
-                self.assert_result(self.run_cli(*args), 64, "usage:")
+                self.assert_result(self.run_cli(*args), 64, "usage: alien")
 
 
 if __name__ == "__main__":

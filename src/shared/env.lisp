@@ -1,7 +1,7 @@
-(defpackage #:clean/src/shared/env
+(defpackage #:alien/src/shared/env
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:kfail)
-  (:import-from #:clean/src/shared/name #:name #:name-decl #:name-to-string)
+  (:import-from #:alien/src/shared/package #:kfail)
+  (:import-from #:alien/src/shared/name #:name #:name-decl #:name-to-string)
   (:export #:*visible-limit* #:cinfo #:cinfo-added #:cinfo-all #:cinfo-block #:cinfo-cidx #:cinfo-ctors
     #:cinfo-has-value-p #:cinfo-hints #:cinfo-induct #:cinfo-is-rec #:cinfo-is-reflexive #:cinfo-k #:cinfo-kind
     #:cinfo-lparams #:cinfo-name #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nnested
@@ -10,7 +10,7 @@
     #:ind-block-recs #:ind-block-types #:is-structure-like #:make-cinfo #:make-ind-block #:make-rec-rule
     #:rec-rule-ctor #:rec-rule-nfields #:rec-rule-rhs))
 
-(in-package #:clean/src/shared/env)
+(in-package #:alien/src/shared/env)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0)))
 

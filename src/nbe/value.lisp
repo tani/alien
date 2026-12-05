@@ -1,11 +1,11 @@
-(defpackage #:clean/src/nbe/value
+(defpackage #:alien/src/nbe/value
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:kfail #:nat=)
-  (:import-from #:clean/src/shared/name #:name #:name-hash)
-  (:import-from #:clean/src/shared/level #:*level-zero* #:level #:level-a #:level-has-param #:level-hash
+  (:import-from #:alien/src/shared/package #:fx+ #:kfail #:nat=)
+  (:import-from #:alien/src/shared/name #:name #:name-hash)
+  (:import-from #:alien/src/shared/level #:*level-zero* #:level #:level-a #:level-has-param #:level-hash
     #:level-instantiate #:level-param-p)
-  (:shadowing-import-from #:clean/src/shared/expr #:pi)
-  (:import-from #:clean/src/shared/expr #:app #:app-cache-slot #:expr #:expr-hash #:truly-the)
+  (:shadowing-import-from #:alien/src/shared/expr #:pi)
+  (:import-from #:alien/src/shared/expr #:app #:app-cache-slot #:expr #:expr-hash #:truly-the)
   (:export #:**app-memo** #:**arg-masks** #:**arg-top** #:**conv-locals** #:**depth** #:**derivations** #:**deriving**
     #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open** #:**fails** #:**id-sub**
     #:**included** #:**infer-closed** #:**infer-open** #:**inst-cache** #:**probing**
@@ -29,7 +29,7 @@
     #:vpi-dom #:vpi-env #:vpi-inst-arg #:vpi-inst-result #:vpi-sub #:vpi-typed #:vproj #:vproj-idx #:vproj-sname
     #:vproj-struct #:vsort-level #:vstr #:vstr-s #:with-args #:with-budget #:with-hk))
 
-(in-package #:clean/src/nbe/value)
+(in-package #:alien/src/nbe/value)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Values, environments, universe substitutions and the tables that

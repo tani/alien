@@ -1,15 +1,15 @@
-(defpackage #:clean/src/nbe/eval
+(defpackage #:alien/src/nbe/eval
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:*import-arena* #:fx+ #:kfail)
-  (:import-from #:clean/src/shared/name #:name-to-string)
-  (:shadowing-import-from #:clean/src/shared/expr #:pi #:sort)
-  (:import-from #:clean/src/shared/expr #:app #:app-arg #:app-fn #:app-p #:binder #:binder-body #:binder-dom
+  (:import-from #:alien/src/shared/package #:*import-arena* #:fx+ #:kfail)
+  (:import-from #:alien/src/shared/name #:name-to-string)
+  (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
+  (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-fn #:app-p #:binder #:binder-body #:binder-dom
     #:bvar #:bvar-idx #:bvar-p #:const #:const-levels #:const-name #:expr #:expr-bvr #:expr-checked-type
     #:expr-hash #:get-app-num-args #:lam #:lam-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit
     #:natlit-val #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val #:truly-the)
-  (:import-from #:clean/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type #:find-const)
-  (:import-from #:clean/src/nbe/package #:infer)
-  (:import-from #:clean/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
+  (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type #:find-const)
+  (:import-from #:alien/src/nbe/package #:infer)
+  (:import-from #:alien/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
     #:**prune-cache** #:**trim-buf** #:+const+ #:+lam+ #:app-memo-index #:args-of #:eframe
     #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-push
     #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:hash2 #:head-of
@@ -23,7 +23,7 @@
     #:ev-closed-memo #:ev-memo #:ev-open-memo #:force #:inst #:inst-pi #:memo-expr-hash #:open-expr-hash
     #:sub-prefix #:support #:support-list #:trim #:uses-arg #:with-wide-support-batch))
 
-(in-package #:clean/src/nbe/eval)
+(in-package #:alien/src/nbe/eval)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Evaluation of syntax into values.

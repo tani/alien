@@ -1,34 +1,34 @@
-(defpackage #:clean/src/cli/main
+(defpackage #:alien/src/cli/main
   (:use #:common-lisp)
-  (:nicknames #:lean)
-  (:import-from #:clean/src/shared/package #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration
+  (:nicknames #:alien)
+  (:import-from #:alien/src/shared/package #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration
     #:kernel-error #:kernel-error-message #:unsupported-export)
-  (:import-from #:clean/src/shared/name #:*anonymous* #:*name-count* #:*name-counter* #:*name-table*
+  (:import-from #:alien/src/shared/name #:*anonymous* #:*name-count* #:*name-counter* #:*name-table*
     #:init-builtin-names #:name-decl #:name-to-string)
-  (:import-from #:clean/src/shared/level #:*input-levels* #:*leq-cache* #:*level-table* #:*level-zero*
+  (:import-from #:alien/src/shared/level #:*input-levels* #:*leq-cache* #:*level-table* #:*level-zero*
     #:*normalize-cache*)
-  (:import-from #:clean/src/shared/expr #:*const-tab* #:*fvar-counter* #:*fvar-depth* #:*intern-perm*
+  (:import-from #:alien/src/shared/expr #:*const-tab* #:*fvar-counter* #:*fvar-depth* #:*intern-perm*
     #:*memo-pool* #:*perm-tab* #:*prop* #:*recent-applications* #:*subst-cache* #:*subst-tags* #:*temp-tab*
     #:*universe-keys* #:*universe-substitutions* #:htab-count #:htab-hashes #:htab-vec #:make-htab #:make-stab
     #:make-subst-cache #:make-subst-tags #:mk-sort #:reset-temp-tab #:to-character-string)
-  (:import-from #:clean/src/shared/env #:*visible-limit* #:cinfo #:cinfo-block #:cinfo-kind #:cinfo-name
+  (:import-from #:alien/src/shared/env #:*visible-limit* #:cinfo #:cinfo-block #:cinfo-kind #:cinfo-name
     #:cinfo-pos #:ind-block-ctors #:ind-block-recs #:ind-block-types)
-  (:import-from #:clean/src/inductive/speculation #:*spec-calls* #:*spec-dropped* #:*spec-table* #:make-spec-table
+  (:import-from #:alien/src/inductive/speculation #:*spec-calls* #:*spec-dropped* #:*spec-table* #:make-spec-table
     #:write-spec-log)
-  (:import-from #:clean/src/inductive/tc #:*check-cache* #:*check-token* #:*const-type-cache*
+  (:import-from #:alien/src/inductive/tc #:*check-cache* #:*check-token* #:*const-type-cache*
     #:*const-value-cache* #:*eqv-cache* #:*fail-cache* #:*g-check-cache* #:*g-eqv-cache* #:*g-infer-only-cache*
     #:*g-whnf-cache* #:*global-const-type-cache* #:*global-const-value-cache* #:*infer-cache* #:*infer-only-cache*
     #:*lparams* #:*materialize-cache* #:*occurs-cache* #:*prefix-cache* #:*rec-rhs-cache* #:*scope-tokens*
     #:*whnf-cache* #:*whnf-core-cache* #:make-materialize-cache #:reset-tc-caches)
-  (:import-from #:clean/src/inductive/check #:check-special-decl #:mark-added)
-  (:import-from #:clean/src/io/ndjson #:load-ndjson #:reset-keys)
-  (:import-from #:clean/src/io/profile #:call-with-profiling #:write-perf-map)
-  (:import-from #:clean/src/nbe/eval #:with-wide-support-batch)
-  (:import-from #:clean/src/nbe/value #:nbe-release #:nbe-reset #:nbe-start #:report-stats)
-  (:import-from #:clean/src/nbe/decl #:check-ordinary)
+  (:import-from #:alien/src/inductive/check #:check-special-decl #:mark-added)
+  (:import-from #:alien/src/io/ndjson #:load-ndjson #:reset-keys)
+  (:import-from #:alien/src/io/profile #:call-with-profiling #:write-perf-map)
+  (:import-from #:alien/src/nbe/eval #:with-wide-support-batch)
+  (:import-from #:alien/src/nbe/value #:nbe-release #:nbe-reset #:nbe-start #:report-stats)
+  (:import-from #:alien/src/nbe/decl #:check-ordinary)
   (:export #:check #:toplevel))
 
-(in-package #:clean/src/cli/main)
+(in-package #:alien/src/cli/main)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0)))
 
@@ -74,13 +74,13 @@
   (format *error-output* "~&error: ~A: ~A~%" (name-to-string (cinfo-name c)) msg))
 
 (defvar *slow-threshold* nil
-  "When set (CLEAN_SLOW, in milliseconds), report sequentially checked
+  "When set (ALIEN_SLOW, in milliseconds), report sequentially checked
 declarations that take longer than this many seconds.")
 (declaim (type (or null double-float) *slow-threshold*))
 
 (defun progress-stats ()
-  "Allocation and GC totals for the progress line, when CLEAN_STATS is set."
-  (when (uiop:getenv "CLEAN_STATS")
+  "Allocation and GC totals for the progress line, when ALIEN_STATS is set."
+  (when (uiop:getenv "ALIEN_STATS")
     (generic-arithmetic                 ; boxes the float for FORMAT
      (format nil "consed ~DM gc ~,2Fs heap ~DM"
             (floor (sb-ext:get-bytes-consed) 1048576)
@@ -384,7 +384,7 @@ declarations that take longer than this many seconds.")
   (declare (type (or null fixnum) limit) (fixnum skip))
   (init-globals)
   (nbe-start)
-  (let* ((spec-path (uiop:getenv "CLEAN_SPECLOG"))
+  (let* ((spec-path (uiop:getenv "ALIEN_SPECLOG"))
          (log (and spec-path (plusp (length (the string spec-path))) spec-path)))
     (with-check-state log
       (let* ((t0 (clock-ticks))
@@ -507,7 +507,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
 (declaim (ftype (function () nil) usage)) ; exits
 (defun usage ()
   "Print accepted arguments and exit with the usage status."
-  (format *error-output* "usage: clean ~A ~A FILE.ndjson~%"
+  (format *error-output* "usage: alien ~A ~A FILE.ndjson~%"
     "[--only NAME]... [--limit N] [--skip N] [--verbose]"
     "[--profile OUT] [--profile-mode cpu|alloc]")
   (sb-ext:exit :code 64))
@@ -539,12 +539,12 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
 
 (defun init-cli-diagnostics ()
   "Enable the requested timing, perf-map, and garbage-collection diagnostics."
-  (when (uiop:getenv "CLEAN_PERFMAP") (write-perf-map))
-  (let ((s (uiop:getenv "CLEAN_SLOW")))
+  (when (uiop:getenv "ALIEN_PERFMAP") (write-perf-map))
+  (let ((s (uiop:getenv "ALIEN_SLOW")))
     (when (and s (> (length (the string s)) 0))
       (generic-arithmetic
        (setf *slow-threshold* (/ (float (the fixnum (parse-count s)) 1d0) 1000d0)))))
-  (let ((f (uiop:getenv "CLEAN_GCFILE")))
+  (let ((f (uiop:getenv "ALIEN_GCFILE")))
     (when (and f (> (length (the string f)) 0)) (setf (sb-ext:gc-logfile) f))))
 
 (defun check-cli-file (file only limit skip verbose profile mode)

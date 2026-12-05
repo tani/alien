@@ -1,14 +1,14 @@
-(defpackage #:clean/src/inductive/speculation
+(defpackage #:alien/src/inductive/speculation
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:mix)
-  (:import-from #:clean/src/shared/name #:*name-counter* #:*name-table* #:name #:name-decl #:name-id
+  (:import-from #:alien/src/shared/package #:fx+ #:mix)
+  (:import-from #:alien/src/shared/name #:*name-counter* #:*name-table* #:name #:name-decl #:name-id
     #:name-to-string)
-  (:import-from #:clean/src/shared/expr #:binder-body #:const-name #:const-p #:get-app-fn #:pi-p)
-  (:import-from #:clean/src/shared/env #:cinfo-hints #:cinfo-kind #:cinfo-type)
+  (:import-from #:alien/src/shared/expr #:binder-body #:const-name #:const-p #:get-app-fn #:pi-p)
+  (:import-from #:alien/src/shared/env #:cinfo-hints #:cinfo-kind #:cinfo-type)
   (:export #:*argument-probe-fuel* #:*spec-calls* #:*spec-dropped* #:*spec-table* #:head-name #:make-spec-table
     #:note-exhausted-trial #:with-trial #:write-spec-log))
 
-(in-package #:clean/src/inductive/speculation)
+(in-package #:alien/src/inductive/speculation)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0)))
 
@@ -16,7 +16,7 @@
 ;;;
 ;;; A trial runs a cheap but incomplete test before the complete path:
 ;;; comparing arguments before unfolding, inferring a type for proof
-;;; irrelevance, and so on.  When CLEAN_SPECLOG names a file, CHECK-FILE
+;;; irrelevance, and so on.  When ALIEN_SPECLOG names a file, CHECK-FILE
 ;;; records, for every trial point, head constant and nesting (outermost or
 ;;; inside another trial), the trials, the successes, the exhausted budgets,
 ;;; and the time and IS-DEF-EQ-CORE calls spent in successful and in failed

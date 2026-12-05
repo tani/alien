@@ -1,15 +1,15 @@
-(defpackage #:clean/src/nbe/conv
+(defpackage #:alien/src/nbe/conv
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic #:kfail #:nat=)
-  (:import-from #:clean/src/shared/name #:*n-bool-true* #:*n-nat-succ* #:*n-nat-zero* #:*n-string-oflist* #:name
+  (:import-from #:alien/src/shared/package #:fx+ #:generic-arithmetic #:kfail #:nat=)
+  (:import-from #:alien/src/shared/name #:*n-bool-true* #:*n-nat-succ* #:*n-nat-zero* #:*n-string-oflist* #:name
     #:name-hash)
-  (:import-from #:clean/src/shared/level #:level-a #:level-b #:level-equiv #:level-kind)
-  (:import-from #:clean/src/shared/expr #:app-fn #:app-p #:binder-body #:binder-dom #:bvar-idx #:bvar-p
+  (:import-from #:alien/src/shared/level #:level-a #:level-b #:level-equiv #:level-kind)
+  (:import-from #:alien/src/shared/expr #:app-fn #:app-p #:binder-body #:binder-dom #:bvar-idx #:bvar-p
     #:const-name #:const-p #:lam-p #:pi-p #:sort-level #:sort-p)
-  (:import-from #:clean/src/shared/env #:cinfo-induct #:cinfo-k #:cinfo-kind #:cinfo-nfields #:cinfo-nindices
+  (:import-from #:alien/src/shared/env #:cinfo-induct #:cinfo-k #:cinfo-kind #:cinfo-nfields #:cinfo-nindices
     #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams #:cinfo-type #:cinfo-value #:find-const #:is-structure-like)
-  (:import-from #:clean/src/nbe/package #:def-eq #:is-prop #:vtype)
-  (:import-from #:clean/src/nbe/value #:**arg-masks** #:**conv-locals** #:**depth** #:**dummy** #:**fails**
+  (:import-from #:alien/src/nbe/package #:def-eq #:is-prop #:vtype)
+  (:import-from #:alien/src/nbe/value #:**arg-masks** #:**conv-locals** #:**depth** #:**dummy** #:**fails**
     #:**probing** #:**verdicts** #:+app+ #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+
     #:arg-masks-get #:arg-masks-put #:args-of #:conv-locals-get #:conv-locals-put #:defglobal #:enode-head
     #:enode-p #:enode-tail #:env-get #:env-size #:fails-get #:fails-put #:fresh-local #:hash2 #:head-of #:hfin
@@ -17,12 +17,12 @@
     #:vapp-head #:vconst-levels #:vconst-name #:verdicts-get #:verdicts-put #:vid #:vkind #:vlam-body #:vlam-dom
     #:vlam-env #:vlam-sub #:vlam-typed #:vlocal-type #:vnat-n #:vopen #:vpi-body #:vpi-dom #:vpi-env #:vpi-sub
     #:vpi-typed #:vproj-idx #:vproj-sname #:vproj-struct #:vsort-level #:vstr-s #:with-budget)
-  (:import-from #:clean/src/nbe/eval #:apply1 #:do-proj #:force #:inst #:support #:support-list #:uses-arg)
-  (:import-from #:clean/src/nbe/whnf #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
+  (:import-from #:alien/src/nbe/eval #:apply1 #:do-proj #:force #:inst #:support #:support-list #:uses-arg)
+  (:import-from #:alien/src/nbe/whnf #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
     #:structure-ctor #:unfold #:whnf #:whnf-core)
   (:export #:binder-local #:rec-major-index #:restoring-depth))
 
-(in-package #:clean/src/nbe/conv)
+(in-package #:alien/src/nbe/conv)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Definitional equality of values.

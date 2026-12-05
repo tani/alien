@@ -1,18 +1,18 @@
-(defpackage #:clean/src/nbe/infer
+(defpackage #:alien/src/nbe/infer
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:kfail)
-  (:import-from #:clean/src/shared/name #:*n-nat* #:*n-string* #:name #:name-to-string)
-  (:import-from #:clean/src/shared/level #:*level-zero* #:level-equiv #:level-has-param #:level-params-ok-p
+  (:import-from #:alien/src/shared/package #:kfail)
+  (:import-from #:alien/src/shared/name #:*n-nat* #:*n-string* #:name #:name-to-string)
+  (:import-from #:alien/src/shared/level #:*level-zero* #:level-equiv #:level-has-param #:level-params-ok-p
     #:level-to-string #:level-zero-p #:mk-imax #:mk-succ)
-  (:shadowing-import-from #:clean/src/shared/expr #:pi #:sort)
-  (:import-from #:clean/src/shared/expr #:app #:app-arg #:app-fn #:app-p #:binder-body #:binder-dom #:bvar
+  (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
+  (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-fn #:app-p #:binder-body #:binder-dom #:bvar
     #:bvar-idx #:bvar-p #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr #:expr-hash
     #:get-app-num-args #:lam #:lam-p #:let-e #:let-e-body #:let-e-p #:let-e-type #:let-e-val #:natlit #:pi-p
     #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:truly-the)
-  (:import-from #:clean/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams
+  (:import-from #:alien/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams
     #:find-const)
-  (:import-from #:clean/src/nbe/package #:def-eq #:infer #:is-prop #:vtype)
-  (:import-from #:clean/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**included** #:**infer-closed**
+  (:import-from #:alien/src/nbe/package #:def-eq #:infer #:is-prop #:vtype)
+  (:import-from #:alien/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**included** #:**infer-closed**
     #:**infer-open** #:**inst-cache** #:**scoped** #:**uparams** #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+
     #:+proj+ #:+sort+ #:+str+ #:app-memo-index #:args-of #:define-mtab #:eframe-vals #:enode-head
     #:enode-p #:enode-tail #:env #:env-get #:env-open #:env-push #:expr-case #:fresh-local #:hash2 #:head-of
@@ -24,14 +24,14 @@
     #:vconst-name #:vid #:vkind #:vlam-body #:vlam-dom #:vlam-env #:vlam-sub #:vlam-typed #:vlocal #:vlocal-type
     #:vopen #:vpi #:vpi-body #:vpi-dom #:vpi-env #:vpi-inst-arg #:vpi-inst-result #:vpi-sub #:vpi-typed
     #:vproj-idx #:vproj-sname #:vproj-struct #:vsort-level #:with-args #:with-hk)
-  (:import-from #:clean/src/nbe/eval #:agree #:apply-vec #:closed-expr-hash #:const-type #:do-proj #:env-prefix
+  (:import-from #:alien/src/nbe/eval #:agree #:apply-vec #:closed-expr-hash #:const-type #:do-proj #:env-prefix
     #:ev #:ev-closed-memo #:ev-memo #:ev-open-memo #:force #:inst-pi #:memo-expr-hash #:open-expr-hash
     #:sub-prefix #:support #:trim #:uses-arg)
-  (:import-from #:clean/src/nbe/whnf #:whnf)
-  (:import-from #:clean/src/nbe/conv #:binder-local #:restoring-depth)
+  (:import-from #:alien/src/nbe/whnf #:whnf)
+  (:import-from #:alien/src/nbe/conv #:binder-local #:restoring-depth)
   (:export #:ensure-sort #:store-inferred #:subst-locals))
 
-(in-package #:clean/src/nbe/infer)
+(in-package #:alien/src/nbe/infer)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Type inference.  MODE is :CHECK (check the term and compute its type) or

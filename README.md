@@ -1,7 +1,8 @@
-# clean
+# Alien
 
-clean is a Lean 4 kernel checker written in Common Lisp. It checks declarations
-from `leanexport` NDJSON using normalization by evaluation.
+Alien takes its name from ILEAN, short for **Independent Lean Kernel**.
+It is written in Common Lisp and checks Lean 4 declarations from
+`leanexport` NDJSON using normalization by evaluation.
 
 It has checked the complete Lean 4.36.0 Mathlib export, including all
 721,845 declaration groups (739,167 constants) without failures, as well
@@ -20,19 +21,19 @@ sbcl --dynamic-space-size 16GB --control-stack-size 64MB
 
 ```lisp
 (require :asdf)
-(asdf:load-asd (truename "clean.asd"))
-(asdf:load-system :clean)
-(lean:check "Init.ndjson")
+(asdf:load-asd (truename "alien.asd"))
+(asdf:load-system :alien)
+(alien:check "Init.ndjson")
 ```
 
-`lean:check` returns `T` if the export is accepted and `NIL` if it is rejected.
+`alien:check` returns `T` if the export is accepted and `NIL` if it is rejected.
 It prints diagnostics, progress, and a summary to `*error-output*`. Use
-`(describe 'lean:check)` for details. ASDF compiles the system on first load
+`(describe 'alien:check)` for details. ASDF compiles the system on first load
 and reuses the compiled files afterwards.
 
 ```sh
 make build
-build/clean Init.ndjson
+build/alien Init.ndjson
 ```
 
 The CLI requires an input filename. It exits `0` for acceptance, `1` for
@@ -42,14 +43,14 @@ errors use other nonzero statuses.
 
 ## Checking Mathlib
 
-From the `clean` checkout, download the matching Mathlib release and its
+From the Alien checkout, download the matching Mathlib release and its
 compiled modules, then export and check it.
 
 ```sh
 git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git
 (cd mathlib4 && lake exe cache get)
 (cd mathlib4 && lake env leanexport Mathlib) > Mathlib.ndjson
-build/clean Mathlib.ndjson
+build/alien Mathlib.ndjson
 ```
 
 ## Single-core benchmark
@@ -58,7 +59,7 @@ Both checkers verified the same [Lean Kernel Arena Mathlib export][arena-mathlib
 in one run each on the same ARM64 Linux core. Wall time and retired user-space
 instructions include startup, NDJSON import, and kernel verification.
 [nano-lean](https://github.com/sdiehl/nano-lean) v0.4.4 ran with its cache
-disabled (`--no-cache --import-threads 1 -j 1`). `clean` ran under a
+disabled (`--no-cache --import-threads 1 -j 1`). Alien ran under a
 16,000,000,000-byte memory limit with no swap. These are local measurements,
 not results from the Arena's x86-64 runner.
 
@@ -73,17 +74,17 @@ config:
     showDataLabelOutsideBar: true
 ---
 xychart-beta horizontal
-    x-axis ["clean", "nano-lean"]
+    x-axis ["Alien", "nano-lean"]
     y-axis "Mathlib instructions (billions; lower is better)" 0 --> 500
     bar [402.207, 414.357]
 ```
 
 | Checker | Wall time | Peak RSS |
 | --- | ---: | ---: |
-| clean | 110.49 s | 13.14 GiB |
+| Alien | 110.49 s | 13.14 GiB |
 | nano-lean | 71.43 s | 4.99 GiB |
 
-`clean` retired 2.93% fewer instructions, but nano-lean finished sooner and used
+Alien retired 2.93% fewer instructions, but nano-lean finished sooner and used
 less memory.
 
 ## Development
@@ -97,7 +98,7 @@ make profile-std STD=Std.ndjson
 
 `make fixtures` checks expected verdicts. `make mutate` uses Python to corrupt
 declarations from a Std export and checks that each mutation is rejected.
-`make profile-std` writes an SBCL CPU profile to `out/clean-std.sprof.txt`.
+`make profile-std` writes an SBCL CPU profile to `out/alien-std.sprof.txt`.
 
 ## Lean Kernel Arena
 
@@ -112,11 +113,12 @@ python3 tests/arena.py results.json --tarball lean-arena-tests.tar.gz
 For an unpacked set of all exports, pass the input directory instead of
 `--tarball`.
 
-[`arena/clean.yaml`](arena/clean.yaml) is the proposed checker declaration.
+[`arena/alien.yaml`](arena/alien.yaml) is the proposed checker declaration.
 It builds with `nix develop -c make build` and passes the Arena's `$IN`
-filename directly to `build/clean`. To prepare a submission, copy the
-declaration to `checkers/clean.yaml` in the Arena repository and add `rev:`
-with the full SHA of the pushed `clean` revision to benchmark.
+filename directly to `build/alien`. To prepare a submission, copy the
+declaration to `checkers/alien.yaml` in the Arena repository, set `url:`
+to the current GitHub repository URL, and add `rev:` with the full SHA
+of the pushed Alien revision to benchmark.
 
 The [current Arena schema][arena-schema] does not list Common Lisp. Apply
 [`arena/common-lisp.patch`](arena/common-lisp.patch) in the Arena checkout

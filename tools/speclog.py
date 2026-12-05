@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize the speculation logs written with CLEAN_SPECLOG=FILE build/clean EXPORT.
+"""Summarize the speculation logs written with ALIEN_SPECLOG=FILE build/alien EXPORT.
 
 usage: speclog.py NAME=LOG [NAME=LOG ...]
 

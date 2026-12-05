@@ -1,28 +1,28 @@
-(defpackage #:clean/src/nbe/whnf
+(defpackage #:alien/src/nbe/whnf
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic)
-  (:import-from #:clean/src/shared/name #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat*
+  (:import-from #:alien/src/shared/package #:fx+ #:generic-arithmetic)
+  (:import-from #:alien/src/shared/name #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat*
     #:*n-list-cons* #:*n-list-nil* #:*n-nat-succ* #:*n-nat-zero* #:*n-quot-mk* #:*n-string-oflist* #:name
     #:name-hash #:name-nat-op #:name-prefix)
-  (:import-from #:clean/src/shared/level #:*level-zero*)
-  (:import-from #:clean/src/shared/expr #:truly-the)
-  (:import-from #:clean/src/shared/env #:cinfo #:cinfo-ctors #:cinfo-hints #:cinfo-k #:cinfo-kind #:cinfo-lparams
+  (:import-from #:alien/src/shared/level #:*level-zero*)
+  (:import-from #:alien/src/shared/expr #:truly-the)
+  (:import-from #:alien/src/shared/env #:cinfo #:cinfo-ctors #:cinfo-hints #:cinfo-k #:cinfo-kind #:cinfo-lparams
     #:cinfo-name #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams
     #:cinfo-quot-kind #:cinfo-rules #:cinfo-value #:find-const #:is-structure-like #:rec-rule-ctor
     #:rec-rule-nfields #:rec-rule-rhs)
-  (:import-from #:clean/src/inductive/tc #:rec-major-induct)
-  (:import-from #:clean/src/nbe/package #:def-eq #:derive #:derive-check #:fire #:is-prop #:vtype)
-  (:import-from #:clean/src/nbe/value #:**deriving** #:**empty-env** #:**rec-inducts** #:**rec-rules** #:+app+
+  (:import-from #:alien/src/inductive/tc #:rec-major-induct)
+  (:import-from #:alien/src/nbe/package #:def-eq #:derive #:derive-check #:fire #:is-prop #:vtype)
+  (:import-from #:alien/src/nbe/value #:**deriving** #:**empty-env** #:**rec-inducts** #:**rec-rules** #:+app+
     #:+const+ #:+local+ #:+nat+ #:+proj+ #:+str+ #:args-of #:hash3 #:head-of #:konst #:levels-hash #:mk-nat
     #:mk-proj-head #:mk-sub #:nargs #:neutral-p #:rec-inducts-get #:rec-inducts-put #:rec-rules-get
     #:rec-rules-put #:stat #:tick #:val #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta
     #:vconst-hot #:vconst-levels #:vconst-name #:vkind #:vlocal #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf
     #:vneu-wc #:vneu-wh #:vopen #:vproj #:vproj-idx #:vproj-struct #:vstr #:vstr-s)
-  (:import-from #:clean/src/nbe/eval #:apply-args #:apply-vec #:apply1 #:do-proj #:ev)
+  (:import-from #:alien/src/nbe/eval #:apply-args #:apply-vec #:apply1 #:do-proj #:ev)
   (:export #:*derive-checking* #:const-body #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
     #:structure-ctor #:unfold #:unfold-plain #:whnf #:whnf-core))
 
-(in-package #:clean/src/nbe/whnf)
+(in-package #:alien/src/nbe/whnf)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Weak head normal forms of values.

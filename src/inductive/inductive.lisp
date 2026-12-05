@@ -1,28 +1,28 @@
-(defpackage #:clean/src/inductive/inductive
+(defpackage #:alien/src/inductive/inductive
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:kfail)
-  (:import-from #:clean/src/shared/name #:*anonymous* #:mk-name #:name #:name-append-index #:name-decl
+  (:import-from #:alien/src/shared/package #:fx+ #:kfail)
+  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name #:name-append-index #:name-decl
     #:name-replace-prefix #:name-to-string)
-  (:import-from #:clean/src/shared/level #:*level-zero* #:level-a #:level-equiv #:level-geq #:level-not-zero-p
+  (:import-from #:alien/src/shared/level #:*level-zero* #:level-a #:level-equiv #:level-geq #:level-not-zero-p
     #:level-param-p #:level-zero-p #:mk-param)
-  (:shadowing-import-from #:clean/src/shared/expr #:pi)
-  (:import-from #:clean/src/shared/expr #:abstract-fvars #:app #:app-arg #:app-fn #:app-p #:binder-bi
+  (:shadowing-import-from #:alien/src/shared/expr #:pi)
+  (:import-from #:alien/src/shared/expr #:abstract-fvars #:app #:app-arg #:app-fn #:app-p #:binder-bi
     #:binder-bname #:binder-body #:binder-dom #:const-levels #:const-name #:const-p #:expr-equal
     #:expr-has-const-p #:expr-to-string #:fvar-type #:get-app-args #:get-app-fn #:has-loose-bvars-p
     #:instantiate-lparams #:instantiate-rev #:instantiate1 #:lam #:lam-p #:let-e #:let-e-bname #:let-e-body
     #:let-e-type #:let-e-val #:mk-app #:mk-app-list #:mk-app-vec #:mk-binding-fvars #:mk-const #:mk-fvar #:mk-lam
     #:mk-lambda-fvars #:mk-let #:mk-pi #:mk-pi-fvars #:mk-proj #:mk-sort #:pi-p #:proj #:proj-idx #:proj-sname
     #:proj-struct #:sort-level #:sort-p #:with-memo)
-  (:import-from #:clean/src/shared/env #:cinfo-added #:cinfo-all #:cinfo-cidx #:cinfo-ctors #:cinfo-induct
+  (:import-from #:alien/src/shared/env #:cinfo-added #:cinfo-all #:cinfo-cidx #:cinfo-ctors #:cinfo-induct
     #:cinfo-is-rec #:cinfo-is-reflexive #:cinfo-k #:cinfo-kind #:cinfo-lparams #:cinfo-name #:cinfo-nfields
     #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nnested #:cinfo-nparams #:cinfo-result-level
     #:cinfo-rules #:cinfo-type #:find-const #:get-const #:ind-block-ctors #:ind-block-recs #:ind-block-types
     #:make-cinfo #:rec-rule-ctor #:rec-rule-nfields #:rec-rule-rhs)
-  (:import-from #:clean/src/inductive/tc #:*check-token* #:*lparams* #:check-token #:ensure-sort #:infer
+  (:import-from #:alien/src/inductive/tc #:*check-token* #:*lparams* #:check-token #:ensure-sort #:infer
     #:is-def-eq #:whnf #:with-lparams)
   (:export #:check-inductive-block))
 
-(in-package #:clean/src/inductive/inductive)
+(in-package #:alien/src/inductive/inductive)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0))) ; see package.lisp
 

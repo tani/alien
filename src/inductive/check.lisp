@@ -1,18 +1,18 @@
-(defpackage #:clean/src/inductive/check
+(defpackage #:alien/src/inductive/check
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:kfail)
-  (:import-from #:clean/src/shared/name #:*n-eq* #:*n-eq-refl* #:*n-quot* #:*n-quot-ind* #:*n-quot-lift*
+  (:import-from #:alien/src/shared/package #:kfail)
+  (:import-from #:alien/src/shared/name #:*n-eq* #:*n-eq-refl* #:*n-quot* #:*n-quot-ind* #:*n-quot-lift*
     #:*n-quot-mk* #:name-to-string)
-  (:import-from #:clean/src/shared/level #:mk-param)
-  (:import-from #:clean/src/shared/expr #:*prop* #:expr-equal #:mk-app #:mk-bvar #:mk-const #:mk-pi #:mk-sort)
-  (:import-from #:clean/src/shared/env #:cinfo-added #:cinfo-block #:cinfo-ctors #:cinfo-kind #:cinfo-lparams
+  (:import-from #:alien/src/shared/level #:mk-param)
+  (:import-from #:alien/src/shared/expr #:*prop* #:expr-equal #:mk-app #:mk-bvar #:mk-const #:mk-pi #:mk-sort)
+  (:import-from #:alien/src/shared/env #:cinfo-added #:cinfo-block #:cinfo-ctors #:cinfo-kind #:cinfo-lparams
     #:cinfo-name #:cinfo-quot-kind #:cinfo-type #:find-const #:get-const #:ind-block-ctors #:ind-block-recs
     #:ind-block-types)
-  (:import-from #:clean/src/inductive/tc #:*scope-tokens* #:ensure-sort #:infer #:with-lparams)
-  (:import-from #:clean/src/inductive/inductive #:check-inductive-block)
+  (:import-from #:alien/src/inductive/tc #:*scope-tokens* #:ensure-sort #:infer #:with-lparams)
+  (:import-from #:alien/src/inductive/inductive #:check-inductive-block)
   (:export #:check-special-decl #:mark-added))
 
-(in-package #:clean/src/inductive/check)
+(in-package #:alien/src/inductive/check)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
           (space 0) (compilation-speed 0)))
 

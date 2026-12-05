@@ -1,22 +1,22 @@
-(defpackage #:clean/src/nbe/derive
+(defpackage #:alien/src/nbe/derive
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:fx+ #:generic-arithmetic #:kernel-error)
-  (:import-from #:clean/src/shared/name #:*n-nat-succ* #:*n-nat-zero* #:name #:name-to-string)
-  (:import-from #:clean/src/shared/expr #:binder-body #:expr #:lam-p)
-  (:import-from #:clean/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nfields #:cinfo-nparams
+  (:import-from #:alien/src/shared/package #:fx+ #:generic-arithmetic #:kernel-error)
+  (:import-from #:alien/src/shared/name #:*n-nat-succ* #:*n-nat-zero* #:name #:name-to-string)
+  (:import-from #:alien/src/shared/expr #:binder-body #:expr #:lam-p)
+  (:import-from #:alien/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nfields #:cinfo-nparams
     #:cinfo-value #:find-const)
-  (:import-from #:clean/src/nbe/package #:def-eq #:derive #:derive-check #:fire)
-  (:import-from #:clean/src/nbe/value #:**arg-top** #:**depth** #:**derivations** #:**deriving** #:**dummy**
+  (:import-from #:alien/src/nbe/package #:def-eq #:derive #:derive-check #:fire)
+  (:import-from #:alien/src/nbe/value #:**arg-top** #:**depth** #:**derivations** #:**deriving** #:**dummy**
     #:**probing** #:**steps** #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+str+ #:args-of #:env-size
     #:fresh-local #:head-of #:konst #:lazy-env #:levels= #:mk-nat #:nargs #:stat #:tick #:vconst #:vconst-levels
     #:vconst-name #:vkind #:vlam-dom #:vlam-env #:vlocal #:vlocal-value #:vnat #:vnat-n #:vopen #:vpi-dom
     #:%exhausted #:vpi-env #:vproj-struct)
-  (:import-from #:clean/src/nbe/eval #:apply-args #:apply-vec)
-  (:import-from #:clean/src/nbe/whnf #:*derive-checking* #:const-body #:rec-induct #:str-to-ctor #:unfold-plain #:whnf)
-  (:import-from #:clean/src/nbe/conv #:rec-major-index)
-  (:import-from #:clean/src/nbe/infer #:subst-locals))
+  (:import-from #:alien/src/nbe/eval #:apply-args #:apply-vec)
+  (:import-from #:alien/src/nbe/whnf #:*derive-checking* #:const-body #:rec-induct #:str-to-ctor #:unfold-plain #:whnf)
+  (:import-from #:alien/src/nbe/conv #:rec-major-index)
+  (:import-from #:alien/src/nbe/infer #:subst-locals))
 
-(in-package #:clean/src/nbe/derive)
+(in-package #:alien/src/nbe/derive)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0)))
 
 ;;; Rules derived for hot definitions (nano-lean's derive.rs).  Evaluating

@@ -1,13 +1,13 @@
-(defpackage #:clean/src/shared/level
+(defpackage #:alien/src/shared/level
   (:use #:common-lisp)
-  (:import-from #:clean/src/shared/package #:kfail #:mix)
-  (:import-from #:clean/src/shared/name #:name-hash #:name-id #:name-to-string)
+  (:import-from #:alien/src/shared/package #:kfail #:mix)
+  (:import-from #:alien/src/shared/name #:name-hash #:name-id #:name-to-string)
   (:export #:*input-levels* #:*leq-cache* #:*level-table* #:*level-zero* #:*normalize-cache* #:level #:level-a
     #:level-b #:level-equiv #:level-geq #:level-has-param #:level-hash #:level-instantiate #:level-kind
     #:level-normalize #:level-not-zero-p #:level-param-p #:level-params-ok-p #:level-to-string #:level-zero-p
     #:levels-equiv #:mk-imax #:mk-imax-core #:mk-max-core #:mk-param #:mk-succ))
 
-(in-package #:clean/src/shared/level)
+(in-package #:alien/src/shared/level)
 (declaim (optimize (speed 3) (safety 0) (debug 0) (space 0) (compilation-speed 0))) ; see package.lisp
 
 ;;; Universe levels, hash-consed (structural equality = EQ).

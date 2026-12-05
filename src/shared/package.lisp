@@ -1,14 +1,14 @@
-;;;; clean (CL-Lean) — a Lean 4 kernel checker for olean-export NDJSON, in Common Lisp.
+;;;; alien — a Lean 4 kernel checker for olean-export NDJSON, in Common Lisp.
 ;;;;
-;;;; The entry point is (lean:check "file.ndjson") in a REPL; the executable
-;;;; build/clean runs the same checker from the command line (src/cli/main.lisp).
+;;;; The entry point is (alien:check "file.ndjson") in a REPL; the executable
+;;;; build/alien runs the same checker from the command line (src/cli/main.lisp).
 
-(defpackage #:clean/src/shared/package
+(defpackage #:alien/src/shared/package
   (:use #:common-lisp)
   (:export #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration #:kernel-error #:kernel-error-message
     #:kfail #:mix #:nat= #:reject-declaration #:unsupported-export))
 
-(in-package #:clean/src/shared/package)
+(in-package #:alien/src/shared/package)
 
 (defvar *import-arena* nil)
 

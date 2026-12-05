@@ -1,9 +1,9 @@
-(defpackage #:clean/src/shared/expr
+(defpackage #:alien/src/shared/expr
   (:use #:common-lisp)
   (:shadow #:pi #:sort)
-  (:import-from #:clean/src/shared/package #:generic-arithmetic #:kfail #:mix #:nat=)
-  (:import-from #:clean/src/shared/name #:name #:name-hash #:name-to-string)
-  (:import-from #:clean/src/shared/level #:level #:level-a #:level-has-param #:level-hash #:level-instantiate
+  (:import-from #:alien/src/shared/package #:generic-arithmetic #:kfail #:mix #:nat=)
+  (:import-from #:alien/src/shared/name #:name #:name-hash #:name-to-string)
+  (:import-from #:alien/src/shared/level #:level #:level-a #:level-has-param #:level-hash #:level-instantiate
     #:level-param-p #:level-to-string)
   (:export #:%mk-let #:%mk-proj #:*const-tab* #:*fvar-counter* #:*fvar-depth* #:*intern-perm* #:*memo-pool*
     #:*perm-tab* #:*prop* #:*recent-applications* #:*subst-cache* #:*subst-tags* #:*temp-tab* #:*universe-keys*
@@ -23,7 +23,7 @@
     #:sort-level #:sort-p #:stab #:stab-clear #:stab-get #:stab-put #:strlit #:strlit-p #:strlit-val
     #:to-character-string #:truly-the #:with-memo #:with-support))
 
-(in-package #:clean/src/shared/expr)
+(in-package #:alien/src/shared/expr)
 (declaim (optimize (speed 3)
                 (safety 0)
                 (debug 0)

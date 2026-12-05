@@ -127,7 +127,7 @@ def main():
     parser.add_argument("--tarball", type=Path,
                         help="official test archive; omit INPUTS and replay every "
                              "downloadable accept/reject case (up to 10 MiB)")
-    parser.add_argument("--checker", type=Path, default=Path("build/clean"))
+    parser.add_argument("--checker", type=Path, default=Path("build/alien"))
     args = parser.parse_args()
     if (args.inputs is None) == (args.tarball is None):
         parser.error("specify exactly one of INPUTS and --tarball")
@@ -137,7 +137,7 @@ def main():
         cases = downloadable_cases(cases)
         print(f"Selected {len(cases)} official downloadable accept/reject cases")
         with tarfile.open(args.tarball, "r:gz") as archive, \
-                tempfile.TemporaryDirectory(prefix="clean-arena-") as directory:
+                tempfile.TemporaryDirectory(prefix="alien-arena-") as directory:
             members = archive_members(archive, cases)
             return replay(checker, cases, None, archive, Path(directory), members)
     return replay(checker, cases, args.inputs)

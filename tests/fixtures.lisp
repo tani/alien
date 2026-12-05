@@ -1,23 +1,23 @@
-;;;; Golden-verdict tests: run build/clean on nano-lean's top-level fixtures and
+;;;; Golden-verdict tests: run build/alien on nano-lean's top-level fixtures and
 ;;;; compare the exit status with the "reference:" line of each .verdict file.
-;;;; Run with (asdf:test-system :clean) after (asdf:make :clean).
+;;;; Run with (asdf:test-system :alien) after (asdf:make :alien).
 
-(defpackage #:clean/tests/fixtures
+(defpackage #:alien/tests/fixtures
   (:use #:common-lisp)
   (:export #:run-fixtures))
 
-(in-package #:clean/tests/fixtures)
+(in-package #:alien/tests/fixtures)
 
 (defun fixture-dir ()
   "The directory containing nano-lean's reference fixtures."
-  (asdf:system-relative-pathname "clean" "reference/nano-lean/tests/fixtures/"))
+  (asdf:system-relative-pathname "alien" "reference/nano-lean/tests/fixtures/"))
 
 (defun executable ()
-  "build/clean, or the executable that CLEAN_BIN names."
-  (let ((bin (uiop:getenv "CLEAN_BIN")))
+  "build/alien, or the executable that ALIEN_BIN names."
+  (let ((bin (uiop:getenv "ALIEN_BIN")))
     (if (and bin (plusp (length bin)))
         (uiop:parse-native-namestring bin)
-        (asdf:system-relative-pathname "clean" "build/clean"))))
+        (asdf:system-relative-pathname "alien" "build/alien"))))
 
 (defun expected-verdict (verdict-file)
   "The reference checker's verdict, from a line such as \"reference: rejected: ...\"."
@@ -41,7 +41,7 @@
   (let ((primary (directory (merge-pathnames "*.verdict" dir))))
     (if supplied-dir-p
         primary
-        (let ((own-dir (asdf:system-relative-pathname "clean" "tests/fixtures/")))
+        (let ((own-dir (asdf:system-relative-pathname "alien" "tests/fixtures/")))
           (append primary (directory (merge-pathnames "*.verdict" own-dir)))))))
 
 (defun check-fixture (input verdict verbose)
@@ -58,7 +58,7 @@
 (defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
-    (error "~A not found; build it first with (asdf:make :clean)" (executable)))
+    (error "~A not found; build it first with (asdf:make :alien)" (executable)))
   (let ((pass 0) (fail 0))
     (dolist (verdict (verdict-files dir supplied-dir-p))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))
