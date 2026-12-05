@@ -1,4 +1,4 @@
-name: Arena Mathlib memory check
+name: Arena Mathlib memory check (1 GiB worker arena)
 on:
   push:
     branches: [arena/mathlib-16g-check]
@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Build Clean with SBCL 2.6.4
@@ -49,4 +49,13 @@ jobs:
         shell: bash
         run: |
           free -h
-          /usr/bin/time -v env GC_THREADS=0 ./build/clean "$RUNNER_TEMP/arena-mathlib.ndjson"
+          /usr/bin/time -v env GC_THREADS=0 CLEAN_STATS=1 ./build/clean "$RUNNER_TEMP/arena-mathlib.ndjson" &
+          measurement=$!
+          while kill -0 "$measurement" 2>/dev/null; do
+            sleep 10
+            child="$(pgrep -P "$measurement" -x clean || true)"
+            if [[ -n "$child" && -r "/proc/$child/status" ]]; then
+              awk '/^VmRSS:/ || /^VmHWM:/' "/proc/$child/status"
+            fi
+          done
+          wait "$measurement"

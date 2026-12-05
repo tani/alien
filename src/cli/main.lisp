@@ -216,7 +216,7 @@ declarations that take longer than this many seconds.")
           (set-nursery-size old)))))
 
 ;;; Bound the retained checking arena; begin a fresh session at the boundary.
-(defconstant +worker-arena-budget+ (ash 4 30))
+(defconstant +worker-arena-budget+ (ash 1 30))
 
 (defun check-worker-item (item results next)
   "Check one positioned declaration and save any error in RESULTS outside the worker arena."
