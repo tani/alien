@@ -50,6 +50,39 @@ class ArenaCLITest(unittest.TestCase):
         result = self.run_cli(FIXTURES / "proof-arguments-bad.ndjson")
         self.assert_result(result, 1, "error: ProofArgs.witness:")
 
+    def test_rejects_loose_bvar_in_definition_value(self) -> None:
+        """The official loose bound variable export is rejected by declaration name."""
+        result = self.run_cli(FIXTURES / "loose-bvar-value.ndjson")
+        self.assert_result(result, 1, "error: f:")
+
+    def test_rejects_loose_bvar_after_skipping_definition(self) -> None:
+        """Skipping the bad definition must not crash its later checked reduction."""
+        result = self.run_cli("--skip", "1", FIXTURES / "loose-bvar-value.ndjson")
+        self.assert_result(result, 1, "error: T:")
+
+    def test_accepts_loose_bvar_value_with_restored_lambda(self) -> None:
+        """The official inductive declaration accepts the intended identity function."""
+        source = FIXTURES / "loose-bvar-value.ndjson"
+        records = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
+        definition_index = next(
+            index for index, record in enumerate(records)
+            if record.get("def", {}).get("name") == 1
+        )
+        expression_id = 1 + max(record["ie"] for record in records if "ie" in record)
+        records.insert(definition_index, {
+            "ie": expression_id,
+            "lam": {"binderInfo": "default", "body": 2, "name": 3, "type": 0},
+        })
+        records[definition_index + 1]["def"]["value"] = expression_id
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "restored-lambda.ndjson"
+            path.write_text(
+                "\n".join(json.dumps(record, separators=(",", ":")) for record in records) + "\n",
+                encoding="utf-8",
+            )
+            result = self.run_cli(path)
+        self.assert_result(result, 0)
+
     def test_declines_unsupported_format_version(self) -> None:
         """A well-formed future format version produces a typed decline."""
         source = FIXTURES / "proof-arguments.ndjson"

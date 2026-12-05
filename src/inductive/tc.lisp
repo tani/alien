@@ -1325,7 +1325,11 @@ materialising its constructor arguments."
         (typecase e
           (app (run-head-app-case))
           (lam (run-head-beta-case))
-          (bvar (moved) (resume-head-entry (nth (bvar-idx e) env) e env))
+          (bvar
+            (moved)
+            (let ((entry (nth (bvar-idx e) env)))
+              (unless entry (kfail "unexpected loose bound variable"))
+              (resume-head-entry entry e env)))
           (let-e (moved) (setf env (cons (env-entry (let-e-val e) env) env) e (let-e-body e)))
           (fvar (if (fvar-value e) (progn (moved) (setf e (fvar-value e) env nil)) (return)))
           (proj (run-head-projection-case))
