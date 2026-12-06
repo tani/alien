@@ -61,8 +61,8 @@ in one single-threaded run each on the same ARM64 Linux core. Both checked
 retired user-space instructions from startup through import and verification.
 [nano-lean main `c0b4239`][nano-main] was built with the Arena's [PGO script][nano-pgo]
 and ran with `--no-cache --import-threads 1 -j 1`. Both processes ran under a
-16,000,000,000-byte memory limit with no swap. These are local measurements,
-not results from the Arena's x86-64 runner.
+12,000,000,000-byte cgroup memory limit with no swap. These are local
+measurements, not results from the Arena's x86-64 runner.
 
 [arena-mathlib]: https://github.com/leanprover/lean-kernel-arena/blob/215fcdc44eb1cbb871a580e2221575608044eb18/tests/mathlib.yaml
 [nano-main]: https://github.com/sdiehl/nano-lean/commit/c0b4239d0ab38f9e2bbaad3ef1cd75a782c98c03
@@ -70,14 +70,17 @@ not results from the Arena's x86-64 runner.
 
 | Checker | Instructions (billions) | Wall time | Peak RSS |
 | --- | ---: | ---: | ---: |
-| Alien | 310.255 | 88.41 s | 13.90 GiB |
-| nano-lean main `c0b4239` | 338.466 | 84.12 s | 5.02 GiB |
+| Alien | 323.003 | 90.07 s | 10.76 GiB |
+| nano-lean main `c0b4239` | 338.495 | 68.26 s | 5.04 GiB |
 
-Alien retired 8.34% fewer instructions; nano-lean finished sooner and used less memory.
+Alien retired 4.58% fewer instructions; nano-lean finished sooner and used less memory.
+Alien's cgroup peaked at 11.55 GB (11,548,950,528 bytes), with no OOM events.
+The previous Alien revision on the same core, under a 16 GB cap, retired
+310.255G instructions at 13.90 GiB peak RSS.
 
 [Alien `76b6f97` passed full Mathlib on Arena's x86-64 runner][arena-alien-run]
-with peak RSS of 13.08 GiB. The 13.90 GiB above is from ARM64 under the
-stated memory cap; it does not establish the newer revision's x86-64 peak.
+with peak RSS of 13.08 GiB. The local ARM64 result does not establish the
+current revision's x86-64 peak.
 Arena marks full Mathlib `skip-on-ci`, so a correctness CI pass is not
 evidence of full Mathlib fitting on the benchmark runner.
 

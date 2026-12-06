@@ -7,9 +7,9 @@
   (:import-from #:alien/src/shared/level #:*level-zero* #:mk-succ)
   (:import-from #:alien/src/shared/expr #:mk-bvar #:mk-pi)
   (:import-from #:alien/src/nbe/eval #:ev)
-  (:import-from #:alien/src/nbe/package #:vtype)
-  (:import-from #:alien/src/nbe/value #:**empty-env** #:**id-sub** #:fresh-local
-    #:mk-app #:mk-sort #:nbe-release #:nbe-reset #:with-budget)
+  (:import-from #:alien/src/nbe/package #:infer #:vtype)
+  (:import-from #:alien/src/nbe/value #:**app-memo** #:**empty-env** #:**id-sub** #:app-memo-index
+    #:env-push #:fresh-local #:mk-app #:mk-sort #:nbe-release #:nbe-reset #:with-budget)
   (:export #:run-fixtures))
 
 (in-package #:alien/tests/fixtures)
@@ -83,11 +83,34 @@
         (assert (eq (vtype value) expected)))
     (nbe-release)))
 
+(defun check-infer-app-memo-growth ()
+  "Infer an open application at the first row beyond the current memo vector."
+  (nbe-reset)
+  (unwind-protect
+      (let* ((row-size alien/src/nbe/value::+app-memo-row-size+)
+             (domain (alien/src/shared/expr:mk-sort (mk-succ *level-zero*)))
+             (type (ev **empty-env** **id-sub** (mk-pi domain (mk-bvar 0))))
+             (argument (mk-sort *level-zero*))
+             (env (env-push (env-push **empty-env** argument) (fresh-local type)))
+             (f (mk-bvar 0))
+             (a (mk-bvar 1))
+             (first (alien/src/shared/expr:mk-app a f))
+             (application (alien/src/shared/expr:mk-app f a)))
+        (setf **app-memo** (make-array row-size :initial-element 0))
+        (assert (zerop (app-memo-index first)))
+        (let ((old **app-memo**))
+          (assert (eq (infer env **id-sub** application :check) argument))
+          (assert (not (eq old **app-memo**)))
+          (assert (eq (infer env **id-sub** application :check) argument))))
+    (nbe-release)))
+
 (defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
     (error "~A not found; build it first with (asdf:make :alien)" (executable)))
-  (unless supplied-dir-p (check-spine-budget))
+  (unless supplied-dir-p
+    (check-spine-budget)
+    (check-infer-app-memo-growth))
   (let ((pass 0) (fail 0))
     (dolist (verdict (verdict-files dir supplied-dir-p))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))

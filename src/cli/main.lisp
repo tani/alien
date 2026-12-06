@@ -217,7 +217,7 @@ declarations that take longer than this many seconds.")
           (set-nursery-size old)))))
 
 ;;; Bound the retained checking arena; begin a fresh session at the boundary.
-(defconstant +worker-arena-budget+ (ash 4 30))
+(defconstant +worker-arena-budget+ (ash 2 30))
 
 (defun check-worker-item (item results next)
   "Check one positioned declaration and save any error in RESULTS outside the worker arena."
@@ -290,10 +290,10 @@ declarations that take longer than this many seconds.")
           (sb-vm:switch-to-arena arena)
           (unwind-protect
               (handler-bind ((serious-condition #'leave-arena-on-error))
-                (load-ndjson path))
+                (load-ndjson path :discard-importer t))
             ;; This is also safe when LEAVE-ARENA-ON-ERROR has already run.
             (sb-vm:unuse-arena)))
-        (load-ndjson path))))
+        (load-ndjson path :discard-importer t))))
 
 (defun skipped-declaration-p (c pos skip only-names)
   "Whether C is excluded by SKIP or by the requested name set."

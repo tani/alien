@@ -357,8 +357,9 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
 (defun infer-open-app (env sub e mode)
   "Infer an open application's type using the row indexed by its syntax."
   (declare (type env env) (type sub sub) (type app e))
-  (or (infer-row-type **app-memo** (app-memo-index e) env sub e mode)
-      (infer-open-app-miss env sub e mode)))
+  (let ((row (app-memo-index e)))
+    (or (infer-row-type **app-memo** row env sub e mode)
+        (infer-open-app-miss env sub e mode))))
 
 (defmacro infer-open-memo (env sub e mode hash)
   "Check or infer open E; applications use their worker-local memo row."

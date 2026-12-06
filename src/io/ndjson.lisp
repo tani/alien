@@ -354,6 +354,22 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
 ;;; ------------------------------------------------------------------
 ;;; Import
 
+;; ID tables and parser buffers may point into the import arena, but
+;; imported declarations and their terms must never point back to scratch.
+(defvar *import-scratch-arena* nil)
+
+(defmacro with-import-scratch (&body body)
+  "Allocate BODY's bookkeeping in scratch and restore the caller's allocation context."
+  (let ((previous (gensym "ARENA")))
+    `(if *import-scratch-arena*
+         (let ((,previous (sb-vm:thread-current-arena)))
+           (sb-vm:unuse-arena)
+           (unwind-protect
+               (progn (sb-vm:switch-to-arena *import-scratch-arena*) ,@body)
+             (sb-vm:unuse-arena)
+             (when (sb-vm:arena-p ,previous) (sb-vm:switch-to-arena ,previous))))
+         (progn ,@body))))
+
 ;;; Only the first COUNT ids have been initialized.  TABLE-STORE fills gaps
 ;;; before exposing them, so unused capacity need not be initialized to NIL.
 (defstruct (itab
@@ -377,7 +393,7 @@ Each run of bytes between escapes is decoded as UTF-8 by itself."
   "Grow TAB to hold index K, copying only its defined prefix."
   (declare (fixnum k))
   (let* ((vec (itab-vec tab))
-         (new (make-array (max (* 2 (length vec)) (1+ k)))))
+         (new (with-import-scratch (make-array (max (* 2 (length vec)) (1+ k))))))
     (replace new vec :end2 (itab-count tab))
     (setf (itab-vec tab) new)))
 
@@ -1526,17 +1542,25 @@ read, the slot LINE of ST holds its byte offset."
         (kernel-error (e) (report-chunk-error e buf st p lines))))
     (car lines)))
 
-(defun load-ndjson (path)
-  "Parse PATH, intern everything into the permanent tables, return the
-list of top-level declarations (cinfos) in file order."
+(defun load-ndjson (path &key discard-importer)
+  "Parse PATH and return declarations in file order and, unless discarded, the importer.
+When DISCARD-IMPORTER is true in an import arena, release temporary ID tables
+and parser buffers after parsing."
   (init-keys)
-  (import-file path))
+  (cond
+    ((and discard-importer (sb-vm:arena-p (sb-vm:thread-current-arena)))
+     (let ((*import-scratch-arena* (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24))))
+       (unwind-protect
+           (values (import-file path))
+         (sb-sys:without-gcing (sb-vm:destroy-arena *import-scratch-arena*)))))
+    (discard-importer (values (import-file path)))
+    (t (import-file path))))
 
 (defun grow-import-buffer (p buf cap end)
   "Double BUF's unpadded capacity and carry its unread bytes through END."
   (declare (jparser p) (octets buf) (fixnum cap end))
-  (let ((new (make-array (+ (* 2 cap) +buffer-padding+)
-              :element-type '(unsigned-byte 8))))
+  (let ((new (with-import-scratch
+               (make-array (+ (* 2 cap) +buffer-padding+) :element-type '(unsigned-byte 8)))))
     (replace new buf :end2 end)
     (setf (jparser-buf p) new)
     new))
@@ -1545,7 +1569,7 @@ list of top-level declarations (cinfos) in file order."
   "Import a complete buffer prefix and retain its unread partial line."
   (declare (importer imp) (scanner sc) (fast-state st) (jparser p) (octets buf)
     (fixnum have line lim end))
-  (let ((rest (subseq buf lim end)))
+  (let ((rest (with-import-scratch (subseq buf lim end))))
     (fill buf 10 :start lim :end (+ lim +buffer-padding+))
     (setf line (import-chunk imp sc st p lim line))
     (when eof (return-from import-buffer-tail (values buf have line t)))
@@ -1564,26 +1588,32 @@ list of top-level declarations (cinfos) in file order."
           (values (grow-import-buffer p buf cap end) end line nil)
           (import-buffer-tail imp sc st p buf have line eof lim end)))))
 
+(defun make-import-state (size)
+  "Allocate the importer's tables and parser bookkeeping, with room for SIZE expression IDs."
+  (with-import-scratch
+    (let* ((imp (make-importer size))
+           (sc (make-scanner))
+           (st (make-fast-state))
+           (buf (make-array (+ +chunk-size+ +buffer-padding+) :element-type '(unsigned-byte 8))))
+      (values imp sc st buf (make-jparser buf 0 0)))))
+
 (defun import-file (path)
   "Parse PATH into permanent tables, returning declarations and the importer."
   ;; HAVE: bytes of a partial line kept at the front of BUF.
   (with-open-file (in path :element-type '(unsigned-byte 8))
-    (let* ((imp (make-importer (+ 1024 (floor (the (unsigned-byte 50) (file-length in)) 50))))
-           (sc (make-scanner)) (st (make-fast-state))
-           (buf (make-array (+ +chunk-size+ +buffer-padding+)
-                :element-type '(unsigned-byte 8)))
-           (p (make-jparser buf 0 0)) (*intern-perm* t)
-           (have 0) (line 0) (eof nil))
-      (declare (fixnum have line))
-      ;; Reserve roughly one name per kilobyte instead of growing repeatedly.
-      (name-table-reserve (floor (the (unsigned-byte 50) (file-length in)) 1024))
-      (table-set (importer-names imp) 0 *anonymous* "name")
-      (table-set (importer-levels imp) 0 *level-zero* "level")
-      (loop
-        (multiple-value-setq (buf have line eof)
-          (read-import-buffer imp in sc st p buf have line eof))
-        (when eof (return)))
-      (values (reverse (importer-decls imp)) imp))))
+    (multiple-value-bind (imp sc st buf p)
+        (make-import-state (+ 1024 (floor (the (unsigned-byte 50) (file-length in)) 50)))
+      (let ((*intern-perm* t) (have 0) (line 0) (eof nil))
+        (declare (fixnum have line))
+        ;; Reserve roughly one name per kilobyte instead of growing repeatedly.
+        (name-table-reserve (floor (the (unsigned-byte 50) (file-length in)) 1024))
+        (table-set (importer-names imp) 0 *anonymous* "name")
+        (table-set (importer-levels imp) 0 *level-zero* "level")
+        (loop
+          (multiple-value-setq (buf have line eof)
+            (read-import-buffer imp in sc st p buf have line eof))
+          (when eof (return)))
+        (values (reverse (importer-decls imp)) imp)))))
 
 (setf **fast-words**
   (make-array #.(length *fast-words*) :element-type '(unsigned-byte 64)
