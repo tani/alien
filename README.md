@@ -75,6 +75,14 @@ not results from the Arena's x86-64 runner.
 
 Alien retired 8.34% fewer instructions; nano-lean finished sooner and used less memory.
 
+[Alien `76b6f97` passed full Mathlib on Arena's x86-64 runner][arena-alien-run]
+with peak RSS of 13.08 GiB. The 13.90 GiB above is from ARM64 under the
+stated memory cap; it does not establish the newer revision's x86-64 peak.
+Arena marks full Mathlib `skip-on-ci`, so a correctness CI pass is not
+evidence of full Mathlib fitting on the benchmark runner.
+
+[arena-alien-run]: https://github.com/leanprover/lean-kernel-arena/actions/runs/47503897364/job/145624064039
+
 ## Development
 
 ```sh
