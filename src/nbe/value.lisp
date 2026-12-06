@@ -11,22 +11,23 @@
     #:expr #:expr-kind #:truly-the)
   (:export #:**app-memo** #:**arg-masks** #:**arg-top** #:**conv-locals** #:**depth** #:**derivations** #:**deriving**
     #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open** #:**fails** #:**id-sub**
-    #:**included** #:**infer-closed** #:**infer-open** #:**inst-cache** #:**probing**
+    #:**infer-closed** #:**infer-open** #:**inst-cache** #:**probing**
     #:**prune-cache** #:**ready** #:**rec-inducts** #:**rec-rules** #:**scoped** #:**steps** #:**trim-buf**
     #:**uparams** #:**verdicts** #:+app+ #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+ #:+proj+ #:+sort+ #:+str+
-    #:app-memo-index #:arg-masks-get #:arg-masks-put #:args-of #:canonical-uparams
+    #:app-memo-index #:arg-masks-get #:arg-masks-put #:args-of #:canonical-scope
     #:conv-locals-get #:conv-locals-put #:defglobal #:define-mtab #:eframe #:eframe-vals #:enode #:enode-base
-    #:enode-head #:enode-p #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-open #:env-push
+    #:enode-head #:enode-p #:enode-tail #:env #:env-depth #:env-get #:env-open #:env-push
     #:env-run-node #:env-size
     #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case #:fails-get #:fails-put
-    #:**lambda-checks** #:fresh-local #:hash2 #:hash3 #:head-of #:hfin #:hfold #:hfold-k #:included-get
-    #:included-put #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get
+    #:**lambda-checks** #:fresh-local #:hash2 #:hash3 #:head-of #:hfin #:hfold #:hfold-k
+    #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get
     #:inst-cache-put #:lambda-checks-get #:lambda-checks-put #:const-declaration #:konst #:lazy #:lazy-env
     #:lazy-expr #:lazy-sub #:lazy-val #:levels-hash #:levels= #:mk-app #:mk-frame #:vconst-rec-kind
     #:memo-address #:memo-pointer-pair
     #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:nargs
     #:nbe-declaration-reset #:nbe-release #:nbe-reset #:nbe-start #:neutral-p #:prune-cache-get #:prune-cache-put
-    #:raw-set #:rec-inducts-get #:rec-inducts-put #:rec-rules-get #:rec-rules-put #:report-stats #:stat #:sub
+    #:raw-set #:rec-inducts-get #:rec-inducts-put #:rec-rules-get #:rec-rules-put #:report-stats
+    #:scope-names #:scope-within-p #:stat #:sub
     #:sub-id #:subst-level #:subst-levels #:tick #:unbound-bvar #:universe-names-hash #:val #:val-bits #:val-ty
     #:%exhausted #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta #:vconst-hot
     #:vconst-levels #:vconst-name #:vconst-nonproof-arity #:verdicts-get
@@ -119,8 +120,8 @@
       do (format *error-output* "~&stat ~(~A~) ~D~%" n (aref **stats** i)))))
 
 ;;; ------------------------------------------------------------------
-;;; Identities.  Every value, environment, substitution and thunk has an
-;;; id, which keys the tables (addresses would move under the collector).
+;;; Identities.  Every value and substitution has an id, which keys the
+;;; tables (addresses would move under the collector).
 ;;; Ids from different sessions may coincide; tables compare keys with EQ.
 
 (defglobal **next-id** 1 (unsigned-byte 56))
@@ -334,7 +335,7 @@
 ;;; DEPTH, the nodes in the run down to the frame (0 for a frame), tells
 ;;; the two apart without a layout test.
 (defstruct (env (:constructor nil) (:copier nil) (:predicate nil))
-  (bits 0 :type fixnum)                 ; id and OPEN
+  (bits 0 :type fixnum)                 ; 1 when OPEN
   (depth 0 :type fixnum))
 
 (defstruct (enode (:include env) (:constructor %enode (bits depth head tail base)) (:copier nil)
@@ -348,11 +349,7 @@
 
 (declaim (sb-ext:freeze-type env enode eframe))
 
-(declaim (inline env-id env-open enode-p))
-(defun env-id (e)
-  "Return environment E's identity for hashing."
-  (ash (env-bits e) -1))
-
+(declaim (inline env-open enode-p))
 (defun env-open (e)
   "Whether E contains a value mentioning a free local."
   (logbitp 0 (env-bits e)))
@@ -532,15 +529,16 @@
            (dotimes (k stride)
              (raw-set new (fx+ slot k) (svref old (fx+ base k)))))))))
 
-(defun mtab-grow (tab)
-  "Double TAB and rehash its live buckets."
+(defun mtab-grow (tab &optional (rehash #'rehash-mtab))
+  "Double TAB, relocating its live buckets with REHASH."
+  (declare (function rehash))
   (stat :grow)
   (let* ((old (mtab-vec tab)) (stride (mtab-stride tab))
          (n (the fixnum (* 2 (1+ (mtab-mask tab))))) (mask (1- n)))
     #+nbe-stats (format *error-output* "~&grow stride ~D to ~D count ~D~%" stride n (mtab-count tab))
     (let ((new (in-table-arena (make-array (the fixnum (* stride n)) :initial-element 0))))
       (when (mtab-log tab) (setf (aref (the mtab-log (mtab-log tab)) 0) (1+ +log+)))
-      (rehash-mtab old new mask stride)
+      (funcall rehash old new mask stride)
       (setf (mtab-vec tab) new (mtab-mask tab) mask (mtab-limit tab) (grow-limit mask)))))
 
 (defun clear-logged-mtab (vec stride log count)
@@ -718,8 +716,7 @@ or (VARIABLE COMPARATOR TYPE); the default comparator is EQ."
 (define-mtab conv-locals depth dom)
 (define-mtab arg-masks name count)
 (define-mtab rec-rules name idx (levels levels=))
-(define-mtab (included :log t) (params levels=))
-(define-mtab uparams-lists (params levels=))
+(define-mtab scopes (params levels=))
 (define-mtab level-substs level sub)
 (define-mtab rec-inducts name)
 (define-lossy env-cache 22 val env)
@@ -727,8 +724,7 @@ or (VARIABLE COMPARATOR TYPE); the default comparator is EQ."
 (define-lossy inst-cache 20 pi arg)
 (define-lossy prune-cache 18 env mask)
 
-;; Applications and frames are keyed by their argument vectors; their
-;; tables keep [hash value].
+;; Frames are keyed by their value vectors; their table keeps [hash value].
 (defun make-vtab (&optional (entries 4096))
   "Make a memo table holding only the hash and interned value in each bucket."
   (make-mtab 2 entries))
@@ -820,9 +816,9 @@ constructors use their previous occupancy; EMPTY is also the initial value."
      :initial-element 0)))
 
 (defun make-app-vtab (entries)
-  "Reserve twice the occupancy-adjusted application table size."
+  "Reserve one pointer per application bucket at half load."
   (declare (type (unsigned-byte 46) entries))
-  (make-vtab (ash entries 1)))
+  (make-mtab 1 (ash entries 1)))
 
 (define-session-roots
   (sorts make-sorts :entries +table-tiny+ :hint t)
@@ -845,8 +841,7 @@ constructors use their previous occupancy; EMPTY is also the initial value."
   (arg-masks make-arg-masks :entries +table-small+ :hint t)
   (lambda-checks make-lambda-checks :empty #() :type simple-vector)
   (rec-rules make-rec-rules :entries +table-small+ :hint t)
-  (included make-included :entries +table-rare+)
-  (uparams-lists make-uparams-lists :entries +table-rare+)
+  (scopes make-scopes :entries +table-rare+)
   (rec-inducts make-rec-inducts :entries +table-small+ :hint t)
   (env-cache make-env-cache :empty #() :type simple-vector)
   (inst-cache make-inst-cache :empty #() :type simple-vector)
@@ -865,6 +860,24 @@ constructors use their previous occupancy; EMPTY is also the initial value."
   "Advance the row base past every previously assigned application token."
   (setf **app-row-base** **app-row-next**))
 
+(defmacro vector-data-address (vector)
+  "The machine address of the first element of the simple vector VECTOR."
+  `(the sb-ext:word
+        (+ (- (sb-kernel:get-lisp-obj-address ,vector) sb-vm:other-pointer-lowtag)
+           (* sb-vm:vector-data-offset sb-vm:n-word-bytes))))
+
+(declaim (inline memory-copy))
+(locally (declare (optimize (space 1)))
+  (sb-alien:define-alien-routine ("memcpy" memory-copy) sb-alien:void
+    (to sb-alien:unsigned-long) (from sb-alien:unsigned-long) (bytes sb-alien:unsigned-long)))
+
+(defun copy-memo-vector (old new)
+  "Copy OLD into the larger arena vector NEW. As with RAW-SET, no card mark is needed."
+  (declare (simple-vector old new) (optimize (space 1)))
+  (sb-sys:with-pinned-objects (old new)
+    (let ((bytes (* sb-vm:n-word-bytes (length old))))
+      (memory-copy (vector-data-address new) (vector-data-address old) bytes))))
+
 (defun grow-app-memo (needed)
   "Relocate the rows with room through NEEDED, leaving the extension zero."
   (declare (type (and fixnum unsigned-byte) needed))
@@ -872,7 +885,7 @@ constructors use their previous occupancy; EMPTY is also the initial value."
          (size (max needed +app-memo-initial-size+ (* 2 (length old))))
          (new (in-table-arena (make-array size :initial-element 0))))
     (declare (simple-vector old new) (fixnum size))
-    (replace new old)
+    (copy-memo-vector old new)
     (setf **app-memo** new)))
 
 (defun assign-app-memo-index (e)
@@ -893,9 +906,9 @@ constructors use their previous occupancy; EMPTY is also the initial value."
 (defun app-memo-index (e)
   "Return E's current-session row index, assigning a fresh row on a miss."
   (declare (type app e))
-  (let ((token (app-cache-slot e)))
-    (if (>= token **app-row-base**)
-        (- token **app-row-base**)
+  (let ((token (app-cache-slot e)) (base **app-row-base**))
+    (if (>= token base)
+        (- token base)
         (assign-app-memo-index e))))
 
 ;;; Application spines occupy **ARG-STACK**[base, base + n), above
@@ -904,7 +917,13 @@ constructors use their previous occupancy; EMPTY is also the initial value."
 ;;; Non-local exits restore the top in WITH-BUDGET or at declaration/reset.
 (defglobal **arg-top** 0 fixnum)
 
-(defglobal **uparams** nil list)        ; the universe parameters in scope
+(defstruct (scope (:constructor make-scope (names)) (:copier nil) (:predicate nil))
+  "The universe parameter names of a declaration, interned within an NbE session."
+  (names nil :type list :read-only t)
+  (host nil)                           ; the last scope against which NAMES were tested
+  (inside nil))                        ; whether HOST contained every name
+
+(defglobal **uparams** nil (or null scope)) ; the declaration's universe scope
 (defglobal **scoped** 0 fixnum)         ; bumped when a check depends on them
 (defglobal **depth** 0 fixnum)          ; binders opened by conversion and inference
 (defglobal **steps** most-positive-fixnum fixnum)
@@ -967,19 +986,30 @@ an arena (see RAW-SET)."
       (dolist (param params) (setf hash (hfold-k hash (name-hash param) k))))
     (hfin hash)))
 
-(defun canonical-uparams (params)
-  "The session's one list of the universe parameter names PARAMS: the first
-declaration's own list, which the session's tables already keep."
-  (if (null params)
-      nil
-      (let ((h (universe-names-hash params 37)))
-        (or (uparams-lists-get **uparams-lists** h params)
-            (uparams-lists-put **uparams-lists** h params params)))))
+(defun canonical-scope (params)
+  "Intern the scope for PARAMS, using NIL for the empty scope."
+  (when params
+    (let ((h (universe-names-hash params 37)))
+      (or (scopes-get **scopes** h params)
+          (scopes-put **scopes** h params (make-scope params))))))
+
+(defun scope-covered-p (host scope)
+  "Whether the nonempty SCOPE is included in HOST, which may be NIL."
+  (and host
+       (loop with names = (scope-names host)
+             for p in (scope-names scope) always (member p names :test #'eq))))
+
+(defun scope-within-p (scope)
+  "Check inclusion in the current scope, reusing the most recent comparison."
+  (let ((current **uparams**))
+    (if (eq (scope-host scope) current)
+        (scope-inside scope)
+        (setf (scope-host scope) current
+              (scope-inside scope) (scope-covered-p current scope)))))
 
 (defun nbe-declaration-reset ()
   "Clear declaration-local state without discarding session sizing history."
   (mtab-clear **fails**)
-  (mtab-clear **included**)
   (setf **depth** 0 **steps** most-positive-fixnum **probing** nil
         **arg-top** 0 **deriving** nil))
 
@@ -1102,28 +1132,16 @@ budgets share the outermost one."
 
 ;;; Applications: F applied to ARGS[START, END).  If F is a VAPP, its head,
 ;;; arguments and raw hash accumulator are reused as the prefix.
-(declaim (inline same-app-arguments-p probe-app store-vtab-value make-spined-app))
-(defun same-app-arguments-p (v head prefix args start size)
-  "Compare a candidate application against its head, old prefix and new argument slice."
-  (declare (simple-vector prefix args) (fixnum start size))
+(declaim (inline same-app-arguments-p store-vtab-value make-spined-app))
+(defun same-app-arguments-p (v prefix args start size)
+  "Compare a candidate's old prefix and new argument slice after its head matched."
+  (declare (type vapp v) (simple-vector prefix args) (type (and fixnum unsigned-byte) start size))
   (let ((stored (vapp-args v)) (old (length prefix)))
-    (and (eq (vapp-head v) head)
-         (= (length stored) size)
-         (loop for i of-type fixnum below old always (eq (svref stored i) (svref prefix i)))
-         (loop for i of-type fixnum from old below size for j of-type fixnum from start
+    (and (= (length stored) size)
+         (loop for i of-type (and fixnum unsigned-byte) below old always (eq (svref stored i) (svref prefix i)))
+         (loop for i of-type (and fixnum unsigned-byte) from old below size
+               for j of-type (and fixnum unsigned-byte) from start
                always (eq (svref stored i) (svref args j))))))
-
-(defun probe-app (vec mask hash head prefix args start size)
-  "Return a matching application or the first free slot for its hash."
-  (declare (simple-vector vec prefix args) (fixnum mask hash start size))
-  (loop for index of-type fixnum = (logand hash mask) then (logand (1+ index) mask)
-    do (let* ((slot (the fixnum (* index 2))) (entry (svref vec slot)))
-         (when (eql entry 0) (return (values nil slot)))
-         (when (eq entry hash)
-           (let ((v (truly-the vapp (svref vec (1+ slot)))))
-             (when (same-app-arguments-p v head prefix args start size)
-               (return (values v slot)))))
-         (stat :app-probe))))
 
 (defun vtab-insert (tab hash value)
   "Insert a new value into TAB, growing and finding a new slot first."
@@ -1149,45 +1167,80 @@ budgets share the outermost one."
 
 (defun make-spined-app (head prefix args start size acc bits)
   "Allocate an application and determine openness while copying new arguments."
-  (declare (simple-vector prefix args) (fixnum start size) (type (unsigned-byte 64) acc)
+  (declare (simple-vector prefix args) (type (and fixnum unsigned-byte) start size) (type (unsigned-byte 64) acc)
            (type (and fixnum unsigned-byte) bits))
   (let ((values (make-array size)) (old (length prefix)))
     (dotimes (i old) (raw-set values i (svref prefix i)))
-    (loop for i of-type fixnum from old below size for j of-type fixnum from start
+    (loop for i of-type (and fixnum unsigned-byte) from old below size
+          for j of-type (and fixnum unsigned-byte) from start
           for arg = (svref args j)
           do (raw-set values i arg)
              (setf bits (logior bits (val-bits (truly-the val arg)))))
     (%vapp (value-bits +app+ (logbitp 0 bits)) head values acc)))
 
+(declaim (inline app-vtab-hash store-app-vtab-value))
+(defun app-vtab-hash (value)
+  "Derive VALUE's bucket hash from its retained rolling hash."
+  (declare (type vapp value))
+  (hfin (vapp-hash value)))
+
+(defun rehash-app-vtab (old new mask stride)
+  "Reinsert every occupied application bucket in NEW without eviction."
+  (declare (simple-vector old new) (fixnum mask) (ignore stride))
+  (loop for value across old unless (eql value 0)
+    do (stat :grow-slots)
+       (let ((slot (free-mtab-index new (app-vtab-hash (truly-the vapp value)) mask 1 t)))
+         (raw-set new slot value))))
+
+(defun app-vtab-insert (tab value)
+  "Insert VALUE after growing and reprobing its application table."
+  (declare (type mtab tab) (type vapp value))
+  (mtab-grow tab #'rehash-app-vtab)
+  (let* ((vec (mtab-vec tab))
+         (slot (free-mtab-index vec (app-vtab-hash value) (mtab-mask tab) 1)))
+    (raw-set vec slot value)
+    (incf (mtab-count tab))
+    value))
+
+(defun store-app-vtab-value (tab vec slot value)
+  "Store VALUE at SLOT, or grow and reinsert at the half-load boundary."
+  (declare (type mtab tab) (simple-vector vec) (fixnum slot) (type vapp value))
+  (if (< (mtab-count tab) (mtab-limit tab))
+      (progn (raw-set vec slot value) (incf (mtab-count tab)) value)
+      (app-vtab-insert tab value)))
+
 (declaim (inline intern-spined-app))
 (defun intern-spined-app (head prefix args start end acc bits k)
   "Extend the prefix hash, probe the app table, and allocate only on a miss."
-  (declare (simple-vector prefix args) (fixnum start end)
+  (declare (simple-vector prefix args) (type (and fixnum unsigned-byte) start end)
            (type (unsigned-byte 64) acc k) (type (and fixnum unsigned-byte) bits))
   (let ((size (fx+ (length prefix) (- end start))))
     (stat-add :app-len size)
     (stat-add :app-old (length prefix))
-    (loop for i of-type fixnum from start below end
+    (loop for i of-type (and fixnum unsigned-byte) from start below end
       do (setf acc (hfold-k acc (val-bits (truly-the val (svref args i))) k)))
-    (let* ((hash (tag-hash (hfin acc))) (tab **apps**) (vec (mtab-vec tab)))
-      (multiple-value-bind (hit slot) (probe-app vec (mtab-mask tab) hash head prefix args start size)
-        (when hit (return-from intern-spined-app hit))
-        (stat :app-miss)
-        (let ((value (make-spined-app head prefix args start size acc bits)))
-          (store-vtab-value tab vec slot hash value))))))
+    (let ((hash (hfin acc)) (tab **apps**))
+      (with-mtab-probe (vec slot entry tab hash 1)
+        (cond
+          ((eql entry 0)
+           (stat :app-miss)
+           (return (store-app-vtab-value tab vec slot (make-spined-app head prefix args start size acc bits))))
+          ((and (eq (vapp-head (truly-the vapp entry)) head)
+                (same-app-arguments-p (truly-the vapp entry) prefix args start size))
+           (return entry)))
+        (stat :app-probe)))))
 
 (defun mk-app (f args start end)
   "Intern F applied to ARGS[START, END), reusing an existing application prefix."
-  (declare (type vneu f) (simple-vector args) (fixnum start end))
+  (declare (type vneu f) (simple-vector args) (type (and fixnum unsigned-byte) start end))
   (stat :app)
   (when (= start end) (return-from mk-app f))
   (with-hk (k)
     (let ((bits (val-bits f)))
-      (multiple-value-bind (head prefix acc)
-          (if (= (ldb (byte 4 1) bits) +app+)
-              (let ((app (truly-the vapp f))) (values (vapp-head app) (vapp-args app) (vapp-hash app)))
-              (values f #() (hfold-k 0 bits k)))
-        (intern-spined-app head prefix args start end acc bits k)))))
+      (if (= (ldb (byte 4 1) bits) +app+)
+          (let ((app (truly-the vapp f)))
+            (intern-spined-app (vapp-head app) (vapp-args app) args start end (vapp-hash app) bits k))
+          (intern-spined-app f #() args start end (hfold-k 0 bits k) bits k)))))
 
 (declaim (ftype (function (simple-vector fixnum t (and fixnum unsigned-byte)) eframe) mk-frame-hashed))
 
@@ -1228,7 +1281,7 @@ budgets share the outermost one."
     (multiple-value-bind (hit slot) (probe-frame vec (mtab-mask tab) hash buf n)
       (when hit (return-from mk-frame-hashed hit))
       (stat :frame-miss)
-      (let* ((bits (logior (ash (new-id) 1) (if open 1 0)))
+      (let* ((bits (if open 1 0))
              (values (make-array n)))
         (dotimes (i n) (raw-set values i (svref buf i)))
         (store-vtab-value tab vec slot hash (%eframe bits values))))))
@@ -1259,7 +1312,7 @@ budgets share the outermost one."
     (env-cache-put **env-cache** h v env
       (if (>= depth +run+)
           (env-collapse env v)
-          (let ((bits (logior (ash (new-id) 1) (if (or (vopen v) (env-open env)) 1 0)))
+          (let ((bits (if (or (vopen v) (env-open env)) 1 0))
                 (base (if (= depth 0) env (enode-base (truly-the enode env)))))
             (%enode bits (1+ depth) v env base))))))
 

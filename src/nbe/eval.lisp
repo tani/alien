@@ -3,18 +3,18 @@
   (:import-from #:alien/src/shared/package #:*import-arena* #:fx+ #:kfail)
   (:import-from #:alien/src/shared/name #:name-to-string)
   (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
-  (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-expression-p #:app-fn #:binder #:binder-body
-    #:binder-dom #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name #:expr #:expr-bvr
-    #:expr-checked-type #:get-app-num-args #:lam #:lam-expression-p #:let-e #:let-e-body #:let-e-type #:let-e-val
-    #:natlit #:natlit-val #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val
-    #:truly-the)
+  (:import-from #:alien/src/shared/expr #:+app-kind+ #:+bvar-kind+ #:app #:app-arg #:app-fn #:binder
+    #:binder-body #:binder-dom #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name
+    #:expr #:expr-bvr #:expr-checked-type #:expr-info #:get-app-num-args #:info-bvr #:info-kind #:lam
+    #:lam-expression-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit #:natlit-val #:proj #:proj-idx
+    #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val #:truly-the)
   (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type)
   (:import-from #:alien/src/nbe/package #:infer)
   (:import-from #:alien/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**eval-closed** #:**eval-open**
     #:**prune-cache** #:**trim-buf** #:+const+ #:+lam+ #:app-memo-index #:args-of #:const-declaration #:eframe
-    #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-id #:env-push
+    #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-push
     #:env-run-node #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case
-    #:hash2 #:head-of #:memo-address
+    #:head-of #:memo-address
     #:hfin #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-frame
     #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:neutral-p
     #:prune-cache-get #:prune-cache-put #:raw-set #:stat #:sub #:subst-level #:subst-levels #:tick
@@ -43,12 +43,17 @@
 
 (declaim (ftype (function (expr) t) store-support))
 
+(declaim (inline open-support))
+(defun open-support (e)
+  "Return E's support when E is already known to be open."
+  (or (expr-checked-type e) (store-support e)))
+
 (declaim (inline support))
 (defun support (e)
   "Return the cached set of loose bound-variable indices read by E."
   (if (= 0 (expr-bvr e))
       0
-      (or (expr-checked-type e) (store-support e))))
+      (open-support e)))
 
 (defun support-list (s)
   "The indices of support S, increasing."
@@ -251,13 +256,18 @@ only a term points to would be collected), or in the heap without one."
   (declare (type env env) (fixnum count size))
   (and (= count size) (= (env-size env) size) (<= (env-depth env) +shallow+)))
 
+(defmacro prune-hash (env mask)
+  "Hash ENV's address with MASK's low word for the lossy pruning cache."
+  `(logxor (memo-address ,env)
+           (logand (* (logand ,mask #xFFFFFFFF) 2654435761) #xFFFFFFFF)))
+
 (defun trim-mask (env mask)
   "Intern a compact environment retaining precisely MASK's selected slots."
   (declare (type env env) (type (and fixnum unsigned-byte) mask))
   (let ((size (integer-length mask)))
     (declare (fixnum size))
     (when (compact-env-p env (logcount mask) size) (return-from trim-mask env))
-    (let* ((h (hash2 (env-id env) mask)) (cache **prune-cache**))
+    (let* ((h (prune-hash env mask)) (cache **prune-cache**))
       (or (prune-cache-get cache h env mask)
           (progn
             (stat :prune-miss)
@@ -290,17 +300,10 @@ only a term points to would be collected), or in the heap without one."
 ;;; ------------------------------------------------------------------
 ;;; Evaluation
 
-(declaim (ftype (function (env sub expr) val) ev ev-compound)
+(declaim (ftype (function (env sub expr) val) ev)
          (ftype (function (t simple-vector fixnum fixnum) val) apply-args)
          (ftype (function (env sub expr) val) ev-miss)
          (ftype (function (env sub expr t) val) infer))
-
-(declaim (inline ev))
-(defun ev (env sub e)
-  "Evaluate E in environment ENV with universe substitution SUB."
-  (if (bvar-expression-p e)
-      (env-get env (bvar-idx (truly-the bvar e)))
-      (ev-compound env sub e)))
 
 (defmacro do-support ((j s) &body body)
   "Run BODY with J bound to each index of the support S (not :WIDE), increasing."
@@ -409,33 +412,45 @@ cursor (environment and its index) to continue from."
        (or (eval-closed-get **eval-closed** ,hash ,e ,sub)
            (ev-closed-miss ,sub ,e ,hash)))))
 
-(defmacro ev-open-memo (env sub e h)
-  "Evaluate open E using a syntax row for applications and HASH otherwise."
+(defmacro ev-open-memo-kind (env sub e kind h)
+  "Evaluate open E with dense KIND, computing H only for nonapplications."
   (let ((hash (gensym "HASH")))
     `(progn
        (stat :ev-open)
-       (if (app-expression-p ,e)
+       (if (= ,kind +app-kind+)
            (eval-open-app ,env ,sub (truly-the app ,e))
            (let ((,hash ,h))
              (or (eval-open-get **eval-open** ,hash ,e ,sub ,env)
                 (progn (stat :ev-open-miss) (ev-open-miss ,env ,sub ,e ,hash))))))))
 
+(defmacro ev-open-memo (env sub e h)
+  "Evaluate open E using a syntax row for applications and H otherwise."
+  `(ev-open-memo-kind ,env ,sub ,e (info-kind (expr-info ,e)) ,h))
+
+(defmacro ev-memo-info (env sub e info kind cp op)
+  "Evaluate non-variable E with packed INFO, dense KIND and a memo probe."
+  `(if (= 0 (info-bvr ,info))
+       (ev-closed-memo ,sub ,e (memo-expr-hash ,cp ,e))
+       (ev-open-memo-kind ,env ,sub ,e ,kind (memo-expr-hash ,op ,e))))
+
 (defmacro ev-memo (env sub e cp op)
   "EV of the non-variable term E, with its memo probe inline."
-  `(if (= 0 (expr-bvr ,e))
-       (ev-closed-memo ,sub ,e (memo-expr-hash ,cp ,e))
-       (ev-open-memo ,env ,sub ,e (memo-expr-hash ,op ,e))))
+  (let ((info (gensym "INFO")))
+    `(let ((,info (expr-info ,e)))
+       (ev-memo-info ,env ,sub ,e ,info (info-kind ,info) ,cp ,op))))
 
 (defmacro ev-inline (env sub e cp op)
   "EV with the memo probe inline.  ENV, SUB and E are variables."
-  `(if (bvar-expression-p ,e)
-       (env-get ,env (bvar-idx (truly-the bvar ,e)))
-       (ev-memo ,env ,sub ,e ,cp ,op)))
+  (let ((info (gensym "INFO")) (kind (gensym "KIND")))
+    `(let* ((,info (expr-info ,e)) (,kind (info-kind ,info)))
+       (if (= ,kind +bvar-kind+)
+           (env-get ,env (bvar-idx (truly-the bvar ,e)))
+           (ev-memo-info ,env ,sub ,e ,info ,kind ,cp ,op)))))
 
-(defun ev-compound (env sub e)
-  "Evaluate a non-variable expression with the appropriate memo key."
-  (let ((cp (sub-prefix sub)))
-    (ev-memo env sub e cp (env-prefix cp env))))
+(declaim (inline ev))
+(defun ev (env sub e)
+  "Evaluate E in environment ENV with universe substitution SUB."
+  (ev-inline env sub e (sub-prefix sub) (env-prefix (sub-prefix sub) env)))
 
 
 (declaim (ftype (function (env sub app) val) ev-app)
@@ -465,12 +480,14 @@ cursor (environment and its index) to continue from."
   (declare (type app e))
   (let* ((row (app-memo-index e)) (vec **app-memo**))
     (stat :eproj)
-    (when (eq (svref vec row) sub)
+    (block reuse
+      (unless (eq (svref vec row) sub) (return-from reuse))
       (let ((saved (svref vec (+ row 1))))
-        (when (or (eq saved env) (agree saved env (support e)))
-          (unless (eq saved env) (raw-set vec (+ row 1) env))
-          (stat :eproj-hit)
-          (return-from eval-open-app (svref vec (+ row 2))))))
+        (unless (eq saved env)
+          (unless (agree saved env (open-support e)) (return-from reuse))
+          (raw-set vec (+ row 1) env)))
+      (stat :eproj-hit)
+      (return-from eval-open-app (svref vec (+ row 2))))
     (tick)
     (let* ((value (ev-app env sub e)) (vec **app-memo**))
       (raw-set vec row sub)

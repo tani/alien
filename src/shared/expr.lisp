@@ -15,8 +15,8 @@
     #:expr-equal #:expr-flags #:expr-has-const-p #:expr-has-fvar-in #:expr-hash #:expr-info #:expr-kind
     #:expr-to-string #:fvar #:fvar-p #:fvar-type #:fvar-value #:get-app-args #:get-app-args-list #:get-app-fn
     #:get-app-num-args #:has-free-fvar-p #:has-fvar-p #:has-loose-bvars-p #:has-lparam-p #:htab-count
-    #:htab-hashes #:htab-vec #:info-bvr #:info-flags #:info-hash #:instantiate-lparams #:instantiate-rev
-    #:instantiate1 #:is-app-of #:is-const-of #:lam #:lam-expression-p #:lam-p #:let-e
+    #:htab-hashes #:htab-vec #:info-bvr #:info-flags #:info-hash #:info-kind #:instantiate-lparams
+    #:instantiate-rev #:instantiate1 #:is-app-of #:is-const-of #:lam #:lam-expression-p #:lam-p #:let-e
     #:let-e-bname #:let-e-body #:let-e-p #:let-e-type #:let-e-val #:let-hash #:lift-loose #:make-htab #:make-stab
     #:make-subst-cache #:make-subst-tags #:mk-app #:mk-app-list #:mk-app-vec #:mk-binding-fvars #:mk-bvar
     #:mk-const #:mk-fvar #:mk-lam #:mk-lambda-fvars #:mk-let #:mk-local #:mk-natlit #:mk-pi #:mk-pi-fvars
@@ -120,7 +120,8 @@
   (levels nil :type list))
 (defstruct (app (:include expr)
                 (:constructor %mk-app
-                (raw-info fn arg arity &aux (info (kind-info raw-info +app-kind+)))) (:copier nil))
+                (raw-info fn arg arity &optional checked-type &aux (info (kind-info raw-info +app-kind+))))
+                (:copier nil))
   (fn nil :type expr)
   (arg nil :type expr)
   (arity 1 :type fixnum :read-only t)
@@ -415,18 +416,18 @@ there is none, put MAKE's value in the empty slot the search ended at."
        (let ((s (expr-checked-type ,child)))
          (and (typep s 'fixnum) (ash (the (and fixnum unsigned-byte) s) ,(- shift))))))
 
+(defmacro combined-support (bvr &rest children)
+  "Union the known CHILDREN supports when BVR fits a nonempty mask, or return NIL."
+  (let ((masks (loop for child in children collect (gensym "MASK"))))
+    `(when (<= 1 ,bvr +support-bits+)
+       (let ,(loop for mask in masks for child in children collect `(,mask (child-support ,@child)))
+         (when (and ,@masks)
+           (logior ,@(loop for mask in masks collect `(the (and fixnum unsigned-byte) ,mask))))))))
+
 (defmacro with-support ((node bvr) &rest children)
-  "NODE, with its support stored when each child's mask (CHILD INFO [SHIFT])
-is known.  The mask is computed before NODE is made, so that fewer values
-stay live across its allocation."
-  (let ((e (gensym)) (b (gensym)) (s (gensym))
-        (ms (loop for child in children collect (gensym))))
-    `(let* ((,b ,bvr)
-            (,s (when (<= 1 ,b +support-bits+)
-                (let ,(loop for m in ms for c in children collect `(,m (child-support ,@c)))
-                (when (and ,@ms)
-                (logior ,@(loop for m in ms collect `(the (and fixnum unsigned-byte) ,m)))))))
-            (,e ,node))
+  "Compute the combined support before allocating NODE, then store it when known."
+  (let ((e (gensym "NODE")) (s (gensym "SUPPORT")))
+    `(let* ((,s (combined-support ,bvr ,@children)) (,e ,node))
        (when ,s (setf (expr-checked-type ,e) (the (and fixnum unsigned-byte) ,s)))
        ,e)))
 
@@ -434,12 +435,12 @@ stay live across its allocation."
 (defun raw-app (f fi a ai)
   "Construct an uninterned application from children F, A and their info FI, AI."
   (declare (type expr f a) (type fixnum fi ai) (inline %mk-app))
-  (let ((bvr (max (info-bvr fi) (info-bvr ai))))
-    (with-support ((raw-node (lambda (info) (%mk-app info f a (1+ (get-app-num-args f))))
-                (app-hash (info-hash fi) (info-hash ai)) bvr
-                (logior (info-flags fi) (info-flags ai)))
-                bvr)
-      (f fi) (a ai))))
+  (let* ((bvr (max (info-bvr fi) (info-bvr ai)))
+         (support (combined-support bvr (f fi) (a ai)))
+         (arity (if (= (info-kind fi) +app-kind+) (1+ (app-arity (truly-the app f))) 1)))
+    (raw-node (lambda (info) (%mk-app info f a arity support))
+      (app-hash (info-hash fi) (info-hash ai)) bvr
+      (logior (info-flags fi) (info-flags ai)))))
 
 (defun raw-lam (dom di body bi* bname bi)
   "Construct an uninterned lambda with explicitly supplied child info words."

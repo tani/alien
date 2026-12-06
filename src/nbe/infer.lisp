@@ -12,16 +12,16 @@
   (:import-from #:alien/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams
     #:find-const)
   (:import-from #:alien/src/nbe/package #:def-eq #:infer #:is-prop #:vtype)
-  (:import-from #:alien/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env** #:**included**
+  (:import-from #:alien/src/nbe/value #:**app-memo** #:**dummy** #:**empty-env**
     #:**infer-closed** #:**infer-open** #:**inst-cache** #:**lambda-checks** #:**probing** #:**scoped**
     #:**uparams** #:lambda-checks-get #:lambda-checks-put #:+const+ #:+lam+ #:+local+ #:+nat+ #:+pi+
     #:+proj+ #:+sort+ #:+str+ #:app-memo-index #:args-of #:define-mtab #:eframe-vals #:enode-head
     #:enode-p #:enode-tail #:env #:env-get #:env-open #:env-push #:expr-case #:fresh-local #:head-of
-    #:included-get #:included-put #:infer-closed-get #:infer-closed-put #:infer-open-get
-    #:infer-open-put #:inst-cache-get #:inst-cache-put #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:levels=
+    #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get #:inst-cache-put
+    #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub
     #:memo-pointer-pair
     #:mk-app #:mk-frame #:mk-lam #:mk-lazy #:mk-pi #:mk-proj-head #:mk-sort #:neutral-p #:raw-set #:stat #:sub
-    #:subst-level #:subst-levels #:tick #:universe-names-hash #:val #:val-ty #:vapp-args #:vapp-head
+    #:scope-names #:scope-within-p #:subst-level #:subst-levels #:tick #:val #:val-ty #:vapp-args #:vapp-head
     #:vconst-levels
     #:vconst-name #:vid #:vkind #:vlam-body #:vlam-dom #:vlam-env #:vlam-sub #:vlam-typed #:vlocal #:vlocal-type
     #:vopen #:vpi #:vpi-body #:vpi-dom #:vpi-env #:vpi-inst-arg #:vpi-inst-result #:vpi-sub #:vpi-typed
@@ -60,33 +60,20 @@
   "Check L's universe parameters and record any dependence on their scope."
   (when (level-has-param l)
     (incf **scoped**)
-    (unless (level-params-ok-p l **uparams**)
+    (unless (and **uparams** (level-params-ok-p l (scope-names **uparams**)))
       (kfail "undeclared universe parameter in ~A" (level-to-string l)))))
 
-(defun within-slow (params)
-  "Determine and remember whether the current universe scope includes PARAMS."
-  (or (levels= params **uparams**)
-      (let* ((hash (universe-names-hash params 37))
-             (entry (included-get **included** hash params)))
-        (if entry
-            (eq entry :yes)
-            (let ((ok (every (lambda (p) (member p **uparams** :test #'eq)) params)))
-              (included-put **included** hash params (if ok :yes :no))
-              ok)))))
-
 (declaim (inline within))
-(defun within (params)
-  "Whether every name of PARAMS is a universe parameter in scope.  Parameter
-lists are canonical within a session (see CANONICAL-UPARAMS), so a type
-cached under the same parameters carries the very list in force."
-  (or (null params) (eq params **uparams**) (within-slow params)))
+(defun within (scope)
+  "Whether every name of a cached entry's SCOPE is in the current universe scope."
+  (or (null scope) (eq scope **uparams**) (scope-within-p scope)))
 
 (declaim (inline admit))
 (defun admit (entry)
-  "The type of a cached ENTRY (TYPE . PARAMS) when its parameters are in scope."
-  (let ((params (cdr entry)))
-    (cond ((null params) (car entry))
-          ((within params) (incf **scoped**) (car entry))
+  "The type of a cached ENTRY (TYPE . SCOPE) when its scope is included in the current one."
+  (let ((scope (cdr entry)))
+    (cond ((null scope) (car entry))
+          ((within scope) (incf **scoped**) (car entry))
           (t nil))))
 
 (defun literal-type (name)
@@ -346,6 +333,33 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
           (infer-closed-app sub (truly-the app e) mode hash)
           (infer-slow env sub e mode t hash))))
 
+(declaim (ftype (function (env sub app t) val) infer-app-spine))
+
+(declaim (inline infer-row-type))
+(defun infer-row-type (vec row env sub e mode)
+  "Return the type in ROW if its environment, substitution and scope agree."
+  (declare (simple-vector vec) (fixnum row))
+  (stat :iproj)
+  (when (and (eq (svref vec (+ row 3)) sub)
+             (not (and (eq (svref vec (+ row 7)) :only) (eq mode :check))))
+    (let ((saved (svref vec (+ row 4))))
+      (when (or (eq saved env) (agree saved env (support e)))
+        (let ((scope (svref vec (+ row 6))))
+          (when (or (null scope) (within scope))
+            (when scope (incf **scoped**))
+            (unless (eq saved env) (raw-set vec (+ row 4) env))
+            (stat :iproj-hit)
+            (svref vec (+ row 5))))))))
+
+(declaim (ftype (function (env sub app t) val) infer-open-app-miss))
+
+(declaim (inline infer-open-app))
+(defun infer-open-app (env sub e mode)
+  "Infer an open application's type using the row indexed by its syntax."
+  (declare (type env env) (type sub sub) (type app e))
+  (or (infer-row-type **app-memo** (app-memo-index e) env sub e mode)
+      (infer-open-app-miss env sub e mode)))
+
 (defmacro infer-open-memo (env sub e mode hash)
   "Check or infer open E; applications use their worker-local memo row."
   (let ((h (gensym "HASH")))
@@ -383,38 +397,6 @@ and A substituted into its type."
         (let* ((x (binder-local dom))
                (ty (infer (env-push env x) sub body :check)))
           (if v (zeta x v ty) ty))))))
-
-(declaim (inline infer-row-type))
-(defun infer-row-type (vec row env sub e mode)
-  "Return the type in ROW if its environment, substitution and scope agree."
-  (declare (simple-vector vec) (fixnum row))
-  (stat :iproj)
-  (when (and (eq (svref vec (+ row 3)) sub)
-             (not (and (eq (svref vec (+ row 7)) :only) (eq mode :check))))
-    (let ((saved (svref vec (+ row 4))))
-      (when (or (eq saved env) (agree saved env (support e)))
-        (let ((scope (svref vec (+ row 6))))
-          (when (or (null scope) (within scope))
-            (when scope (incf **scoped**))
-            (unless (eq saved env) (raw-set vec (+ row 4) env))
-            (stat :iproj-hit)
-            (svref vec (+ row 5))))))))
-
-(defun infer-open-app (env sub e mode)
-  "Infer an open application's type using the row indexed by its syntax."
-  (declare (type env env) (type sub sub) (type app e))
-  (let ((row (app-memo-index e)) (mark **scoped**))
-    (or (infer-row-type **app-memo** row env sub e mode)
-        (progn
-          (tick)
-          (stat :infer-miss)
-          (let* ((type (infer-app-spine env sub e mode)) (vec **app-memo**))
-            (raw-set vec (+ row 3) sub)
-            (raw-set vec (+ row 4) env)
-            (raw-set vec (+ row 5) type)
-            (raw-set vec (+ row 6) (and (eq mode :check) (/= **scoped** mark) **uparams**))
-            (raw-set vec (+ row 7) mode)
-            type)))))
 
 (declaim (inline check-app-domain))
 (defun check-app-domain (at dom)
@@ -617,6 +599,7 @@ intermediate domains."
         (infer-app-argument env sub type a :check cp op)
         (infer-app-argument env sub type a :only cp op))))
 
+(declaim (inline infer-app-spine))
 (defun infer-app-spine (env sub e mode)
   "Infer E from head to arguments, checking lambda redexes under canonical locals."
   (declare (type env env) (type sub sub) (type app e))
@@ -626,6 +609,20 @@ intermediate domains."
            (infer-redex env sub
             (binder-dom (truly-the lam f)) (binder-body (truly-the lam f)) a))
           (t (infer-unary-app env sub f a mode)))))
+
+(defun infer-open-app-miss (env sub e mode)
+  "Infer an open application's type on a row miss and record it in the row."
+  (declare (type env env) (type sub sub) (type app e))
+  (let ((row (app-memo-index e)) (mark **scoped**))
+    (tick)
+    (stat :infer-miss)
+    (let* ((type (infer-app-spine env sub e mode)) (vec **app-memo**))
+      (raw-set vec (+ row 3) sub)
+      (raw-set vec (+ row 4) env)
+      (raw-set vec (+ row 5) type)
+      (raw-set vec (+ row 6) (and (eq mode :check) (/= **scoped** mark) **uparams**))
+      (raw-set vec (+ row 7) mode)
+      type)))
 
 (defun infer-closed-app (sub e mode hash)
   "Infer a closed application's type and record its checking scope."

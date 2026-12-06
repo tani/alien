@@ -7,7 +7,7 @@
   (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-type #:cinfo-value)
   (:import-from #:alien/src/nbe/package #:def-eq #:infer)
   (:import-from #:alien/src/nbe/value #:**empty-env** #:**id-sub** #:**infer-closed** #:**ready** #:**scoped**
-    #:**uparams** #:canonical-uparams #:env #:env-push #:infer-closed-get #:mk-sort #:nbe-declaration-reset
+    #:**uparams** #:canonical-scope #:env #:env-push #:infer-closed-get #:mk-sort #:nbe-declaration-reset
     #:nbe-reset #:tick)
   (:import-from #:alien/src/nbe/eval #:closed-expr-hash #:ev)
   (:import-from #:alien/src/nbe/conv #:binder-local #:restoring-depth)
@@ -76,7 +76,7 @@ own domain needs no check, since the type is well formed."
   "Check an axiom, definition, theorem or opaque constant."
   (unless **ready** (nbe-reset))
   (nbe-declaration-reset)
-  (setf **uparams** (canonical-uparams (cinfo-lparams c)))
+  (setf **uparams** (canonical-scope (cinfo-lparams c)))
   (handler-bind ((serious-condition (lambda (e) (declare (ignore e)) (setf **ready** nil))))
     (ecase (cinfo-kind c)
       (:axiom (check-sort-of (cinfo-type c)))

@@ -946,16 +946,36 @@ universe parameters and type."
     (declare (simple-string str) (fixnum start width) (optimize (speed 1)))
     (loop for j below width sum (ash (char-code (char str (+ start j))) (* 8 j)))))
 
-(declaim (inline digits8))
-(defun digits8 (x)
-  "The value of eight decimal digits, one per byte of X (0-9 each, the most
-significant in the lowest byte): three multiplications, each folding
-adjacent groups (digits, pairs, quads).  Masks come before shifts so that
-every step stays in word arithmetic."
-  (declare (type (unsigned-byte 64) x))
-  (let* ((d (ash (logand (* x 2561) #xff00ff00ff00ff00) -8))
-         (d (ash (logand (* d 6553601) #xffff0000ffff0000) -16)))
-    (ash (logand (* d 42949672960001) #xffffffffffffffff) -32)))
+;;; Load frequently used wide constants instead of rebuilding their immediate
+;;; values at every match.  The table is populated after macro expansion.
+(declaim (type (simple-array (unsigned-byte 64) (*)) **fast-words**))
+(sb-ext:defglobal **fast-words** (make-array 0 :element-type '(unsigned-byte 64)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter *fast-words* nil "Wide literals collected in index order during this file's expansion.")
+  (defun fast-word-index (word)
+    "Return WORD's index in the literal table, adding it if necessary."
+    (declare (optimize (speed 1)))
+    (or (position word *fast-words*)
+        (progn (setf *fast-words* (append *fast-words* (list word)))
+          (1- (length *fast-words*)))))
+  (defun fast-word-form (word)
+    "Generate a literal or table read for WORD."
+    (declare (type (unsigned-byte 64) word))
+    (if (< word (ash 1 16)) word
+        `(aref (the (simple-array (unsigned-byte 64) (*)) words) ,(fast-word-index word)))))
+
+(defmacro fast-word (word)
+  "Generate the load of an integer or an eight-byte literal word."
+  (fast-word-form (if (stringp word) (literal-word word 0 8) word)))
+
+(defmacro digits8 (x)
+  "Convert eight decimal digits in X from byte lanes to an integer."
+  `(let* ((x ,x)
+          (d (ash (logand (* x 2561) #xff00ff00ff00ff00) -8))
+          (d (ash (logand (* d (fast-word 6553601)) #xffff0000ffff0000) -16)))
+    (declare (type (unsigned-byte 64) x d))
+    (ash (logand (* d (fast-word 42949672960001)) #xffffffffffffffff) -32)))
 
 (defun count-lines-between (buf start end)
   "The number of non-blank lines that begin in BUF[START, END]."
@@ -988,7 +1008,7 @@ every step stays in word arithmetic."
     (let ((last (- (length str) 8)))
       (loop for off = (min skip last) then (min (+ off 8) last)
         collect `(unless (= (sb-sys:sap-ref-64 q ,off)
-                ,(literal-word str off 8))
+                ,(fast-word-form (literal-word str off 8)))
                 (fast-failure))
         until (= off last))))
 
@@ -1005,7 +1025,7 @@ every step stays in word arithmetic."
                (fast-failure)))))
         ((< len 8)
          `((unless (= (logand (sb-sys:sap-ref-64 q 0) ,(1- (ash 1 (* 8 len))))
-                ,(literal-word str 0 len))
+                ,(fast-word-form (literal-word str 0 len)))
              (fast-failure))))
         (t (literal-word-checks str 0))))))
 
@@ -1085,11 +1105,11 @@ every step stays in word arithmetic."
   "Read one canonical quoted binder annotation at Q without allocating."
   '(let ((w (sb-sys:sap-ref-64 q 0)))
     (cond
-      ((= w #.(literal-word "default\"" 0 8))
+      ((= w (fast-word "default\""))
        (setf q (sb-sys:sap+ q 8)) :default)
-      ((= w #.(literal-word "implicit" 0 8))
+      ((= w (fast-word "implicit"))
        (fast-literal "implicit\"") :implicit)
-      ((= w #.(literal-word "instImpl" 0 8))
+      ((= w (fast-word "instImpl"))
        (fast-literal "instImplicit\"") :inst-implicit)
       (t (fast-literal "strictImplicit\"") :strict-implicit))))
 
@@ -1413,14 +1433,14 @@ every step stays in word arithmetic."
   '(let ((w (sb-sys:sap-ref-64 q 0)))
     (declare (type (unsigned-byte 64) w))
     (cond
-      ((= w #.(literal-word "{\"app\":{" 0 8)) (fast-app-line))
+      ((= w (fast-word "{\"app\":{")) (fast-app-line))
       ((= (logand w #xff) 10)
        (setf q (sb-sys:sap+ q 1)) (decf n))
-      ((= w #.(literal-word "{\"forall" 0 8)) (fast-forall-line))
+      ((= w (fast-word "{\"forall")) (fast-forall-line))
       ((= (logand w #xffffffffffff) #.(literal-word "{\"ie\":" 0 6))
        (fast-id-expression-line))
-      ((= w #.(literal-word "{\"bvar\":" 0 8)) (fast-bvar-line))
-      ((= w #.(literal-word "{\"const\"" 0 8)) (fast-constant-line))
+      ((= w (fast-word "{\"bvar\":")) (fast-bvar-line))
+      ((= w (fast-word "{\"const\"")) (fast-constant-line))
       ((= (logand w #xffffffffffff) #.(literal-word "{\"in\":" 0 6))
        (fast-name-line))
       ((= (logand w #xffffffffffff) #.(literal-word "{\"il\":" 0 6))
@@ -1435,7 +1455,7 @@ read, the slot LINE of ST holds its byte offset."
     (type importer imp) (ignorable imp) (optimize (speed 3) (safety 0) (debug 0)))
   #-little-endian (progn st lim (values pos 0))
   #+little-endian
-  (let* ((ptr (sb-sys:vector-sap buf)) (q (sb-sys:sap+ ptr pos))
+  (let* ((ptr (sb-sys:vector-sap buf)) (q (sb-sys:sap+ ptr pos)) (words **fast-words**)
          (end (sb-sys:sap+ ptr lim)) (n 0)
          (tab (importer-exprs imp)) (vec (itab-vec tab)) (count (itab-count tab)))
     (declare (type sb-sys:system-area-pointer ptr q end) (fixnum n count) (simple-vector vec))
@@ -1565,4 +1585,6 @@ list of top-level declarations (cinfos) in file order."
         (when eof (return)))
       (values (reverse (importer-decls imp)) imp))))
 
-
+(setf **fast-words**
+  (make-array #.(length *fast-words*) :element-type '(unsigned-byte 64)
+    :initial-contents '#.*fast-words*))
