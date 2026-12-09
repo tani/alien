@@ -6,6 +6,9 @@
   (:use #:common-lisp)
   (:import-from #:alien/src/shared/level #:*level-zero* #:mk-succ)
   (:import-from #:alien/src/shared/expr #:mk-bvar #:mk-pi)
+  (:import-from #:alien/src/shared/env #:cinfo-name #:cinfo-native-nat-op)
+  (:import-from #:alien/src/shared/name #:name-decl)
+  (:import-from #:alien/src/io/ndjson #:load-nat-reference)
   (:import-from #:alien/src/nbe/eval #:ev)
   (:import-from #:alien/src/nbe/package #:infer #:vtype)
   (:import-from #:alien/src/nbe/value #:**app-memo** #:**empty-env** #:**id-sub** #:app-memo-index
@@ -104,13 +107,32 @@
           (assert (eq (infer env **id-sub** application :check) argument))))
     (nbe-release)))
 
+(defun check-native-nat-dependencies ()
+  "Require the whole prelude dependency group before enabling native arithmetic."
+  (alien/src/cli/main::reset-state)
+  (unwind-protect
+      (progn
+        (alien/src/cli/main::init-globals)
+        (let* ((group (first (load-nat-reference))) (operation (first group))
+               (dependency (cinfo-name (second group))))
+          (dolist (reference group)
+            (setf (name-decl (cinfo-name reference)) reference))
+          (setf (name-decl dependency) nil)
+          (alien/src/io/nat-prelude::enable-native-nat-operations (list group))
+          (assert (null (cinfo-native-nat-op operation)))
+          (setf (name-decl dependency) (second group))
+          (alien/src/io/nat-prelude::enable-native-nat-operations (list group))
+          (assert (eq (cinfo-native-nat-op operation) :add))))
+    (alien/src/cli/main::reset-state)))
+
 (defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
     (error "~A not found; build it first with (asdf:make :alien)" (executable)))
   (unless supplied-dir-p
     (check-spine-budget)
-    (check-infer-app-memo-growth))
+    (check-infer-app-memo-growth)
+    (check-native-nat-dependencies))
   (let ((pass 0) (fail 0))
     (dolist (verdict (verdict-files dir supplied-dir-p))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))

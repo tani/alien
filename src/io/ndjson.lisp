@@ -10,7 +10,8 @@
     #:proj-hash #:raw-app #:raw-lam #:raw-node #:raw-pi #:truly-the #:with-support)
   (:import-from #:alien/src/shared/env #:cinfo-block #:cinfo-quot-kind #:make-cinfo #:make-ind-block
     #:make-rec-rule)
-  (:export #:load-ndjson #:reset-keys))
+  (:import-from #:alien/src/io/nat-reference #:*nat-reference-snapshots*)
+  (:export #:load-nat-reference #:load-ndjson #:reset-keys))
 
 (in-package #:alien/src/io/ndjson)
 (declaim (optimize (speed 3)
@@ -1555,6 +1556,42 @@ and parser buffers after parsing."
          (sb-sys:without-gcing (sb-vm:destroy-arena *import-scratch-arena*)))))
     (discard-importer (values (import-file path)))
     (t (import-file path))))
+
+(defun read-nat-reference (imp records)
+  "Read the bundled prelude fragment using the normal export reader."
+  (let* ((bytes (sb-ext:string-to-octets records :external-format :utf-8))
+         (end (length bytes))
+         (buf (make-array (+ end +buffer-padding+) :element-type '(unsigned-byte 8) :initial-element 10))
+         (*intern-perm* t))
+    (replace buf bytes)
+    (init-keys)
+    (table-set (importer-names imp) 0 *anonymous* "name")
+    (table-set (importer-levels imp) 0 *level-zero* "level")
+    (import-chunk imp (make-scanner) (make-fast-state) (make-jparser buf 0 end) end 0)))
+
+(defun nat-reference-group (imp ids)
+  "Resolve the reference declaration followed by the declarations it depends on."
+  (mapcar (lambda (id) (name-decl (imp-name imp id))) ids))
+
+(defun unbind-nat-reference (names)
+  "Clear the bindings for interned names in the reference export."
+  (let ((vec (itab-vec names)))
+    (dotimes (i (itab-count names))
+      (let ((name (svref vec i)))
+        (when name (setf (name-decl name) nil))))))
+
+(defun load-nat-reference-snapshot (snapshot)
+  "Read one snapshot and return its operation groups with no environment bindings."
+  (let ((imp (make-importer 4096)))
+    (unwind-protect
+         (progn
+           (read-nat-reference imp (car snapshot))
+           (loop for ids in (cdr snapshot) collect (nat-reference-group imp ids)))
+      (unbind-nat-reference (importer-names imp)))))
+
+(defun load-nat-reference ()
+  "Load the reference groups before any input declarations enter the environment."
+  (mapcan #'load-nat-reference-snapshot *nat-reference-snapshots*))
 
 (defun grow-import-buffer (p buf cap end)
   "Double BUF's unpadded capacity and carry its unread bytes through END."

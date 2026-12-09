@@ -21,7 +21,8 @@
     #:*lparams* #:*materialize-cache* #:*occurs-cache* #:*prefix-cache* #:*rec-rhs-cache* #:*scope-tokens*
     #:*whnf-cache* #:*whnf-core-cache* #:make-materialize-cache #:reset-tc-caches)
   (:import-from #:alien/src/inductive/check #:check-special-decl #:mark-added)
-  (:import-from #:alien/src/io/ndjson #:load-ndjson #:reset-keys)
+  (:import-from #:alien/src/io/ndjson #:reset-keys)
+  (:import-from #:alien/src/io/nat-prelude #:load-checkable-export)
   (:import-from #:alien/src/io/profile #:call-with-profiling #:write-perf-map)
   (:import-from #:alien/src/nbe/eval #:with-wide-support-batch)
   (:import-from #:alien/src/nbe/value #:nbe-release #:nbe-reset #:nbe-start #:report-stats)
@@ -290,10 +291,10 @@ declarations that take longer than this many seconds.")
           (sb-vm:switch-to-arena arena)
           (unwind-protect
               (handler-bind ((serious-condition #'leave-arena-on-error))
-                (load-ndjson path :discard-importer t))
+                (load-checkable-export path))
             ;; This is also safe when LEAVE-ARENA-ON-ERROR has already run.
             (sb-vm:unuse-arena)))
-        (load-ndjson path :discard-importer t))))
+        (load-checkable-export path))))
 
 (defun skipped-declaration-p (c pos skip only-names)
   "Whether C is excluded by SKIP or by the requested name set."
