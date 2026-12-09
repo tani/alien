@@ -42,6 +42,7 @@
   (params #() :type simple-vector)      ; param fvars
   (ind-consts #() :type simple-vector)  ; const exprs
   (nindices #() :type simple-vector)    ; of fixnum
+  (aux-declarations nil :type list)
   result-level is-not-zero elim-level k-target
   (rec-infos #() :type simple-vector))
 
@@ -685,11 +686,14 @@
 (defun elim-nested-constructor (ns as asv nparams ctor)
   "Replace nested applications throughout one constructor signature."
   (let* ((type (instantiate-pi-params (cdr ctor) nparams asv))
-         (type (replace-pre type
-                (lambda (e d)
-                (declare (ignore d))
-                (ns-replace-if-nested ns as e)))))
-    (cons (car ctor) (mk-pi-fvars as type))))
+         (changed nil)
+         (replacement (replace-pre type
+                        (lambda (e d)
+                          (declare (ignore d))
+                          (let ((nested (ns-replace-if-nested ns as e)))
+                            (when nested (setf changed t))
+                            nested)))))
+    (if changed (cons (car ctor) (mk-pi-fvars as replacement)) ctor)))
 
 (defun elim-nested-type (ns as asv nparams i)
   "Replace nested applications throughout extended block type I."
@@ -912,6 +916,12 @@
     (cinfo-ctors c) (mapcar #'car (itype-ctors it))
     (cinfo-is-rec c) is-rec))
 
+(defun register-aux-declaration (st name declaration)
+  "Install a temporary declaration and remember its binding for cleanup."
+  (when (name-decl name) (kfail "auxiliary declaration name clash"))
+  (push name (ist-aux-declarations st))
+  (setf (name-decl name) declaration))
+
 (defun register-extended-type (st types it i is-rec is-reflexive)
   "Make one original or auxiliary inductive type visible during checking."
   (declare (ind-state st) (list types) (fixnum i))
@@ -922,7 +932,7 @@
               (make-cinfo :kind :induct :name (itype-name it)
                 :type (itype-type it)))))
     (unless exported
-      (setf (name-decl (itype-name it)) c))
+      (register-aux-declaration st (itype-name it) c))
     (setf (cinfo-result-level c) (ist-result-level st))
     (if exported
       (check-exported-type-info st c i ntypes is-rec is-reflexive)
@@ -930,13 +940,34 @@
         st c it i (ist-lparams st) (ist-nparams st) is-rec))
     (setf (cinfo-added c) t)))
 
-(defun register-inductive-types (st types)
-  "Check and temporarily register original and nested inductive types."
+(defun check-original-constructor (st ctor rewritten)
+  "Check an exported constructor and preserve the parameter checks through rewriting."
+  (let ((type (cdr ctor)))
+    (ensure-sort (infer type nil))
+    (when rewritten
+      (dotimes (i (ist-nparams st))
+        (setf type (instantiate-constructor-parameter st type (car ctor) i))))))
+
+(defun check-original-constructors (st original)
+  "Check exported signatures before any auxiliary type declarations become visible."
+  (loop for it in original for extended across (ist-types st)
+    do (loop for ctor in (itype-ctors it)
+             for replacement in (itype-ctors extended)
+         do (check-original-constructor st ctor (not (eq ctor replacement))))))
+
+(defun register-inductive-types (st types original)
+  "Register original types, check exported constructors, then register nested types."
+  (declare (list types original))
   (let ((is-rec (block-is-rec st))
-        (is-reflexive (block-is-reflexive st)))
+        (is-reflexive (block-is-reflexive st))
+        (ntypes (length types)))
     (loop for it across (ist-types st)
-      for i of-type fixnum from 0
-      do (register-extended-type st types it i is-rec is-reflexive))))
+      for i of-type fixnum from 0 below ntypes
+      do (register-extended-type st types it i is-rec is-reflexive))
+    (when (< ntypes (length (ist-types st)))
+      (check-original-constructors st original))
+    (loop for i of-type fixnum from ntypes below (length (ist-types st))
+      do (register-extended-type st types (svref (ist-types st) i) i is-rec is-reflexive))))
 
 (defun constructor-field-count (type nparams)
   "Count constructor fields after shared parameters."
@@ -960,8 +991,7 @@
       (let ((c (make-cinfo :kind :ctor :name name :type type
                 :lparams (ist-lparams st) :induct (itype-name it) :cidx ci
                 :nparams (ist-nparams st) :nfields nfields)))
-        (when (name-decl name) (kfail "aux constructor name clash"))
-        (setf (name-decl name) c)))))
+        (register-aux-declaration st name c)))))
 
 (defun register-inductive-constructors (st ntypes)
   "Check and temporarily register every original and auxiliary constructor."
@@ -973,10 +1003,10 @@
          do (register-extended-constructor
               st it ci name type (< i ntypes)))))
 
-(defun prepare-inductive-state (st types)
+(defun prepare-inductive-state (st types original)
   "Check signatures, register types, and validate constructors."
   (check-inductive-types st)
-  (register-inductive-types st types)
+  (register-inductive-types st types original)
   (check-constructors st))
 
 (defun auxiliary-recursor-name (first-name idx)
@@ -1040,29 +1070,25 @@
           (compare-generated-recursors st gen final-names exported
             orig-names aux aux-rec-map aux-ctor-map))))))
 
-(defun remove-aux-declarations (st ntypes)
-  "Remove all temporary nested type and constructor declarations."
-  (declare (ind-state st) (fixnum ntypes))
-  (loop for i from ntypes below (length (ist-types st))
-    do (let ((it (svref (ist-types st) i)))
-         (setf (name-decl (itype-name it)) nil)
-         (dolist (ctor (itype-ctors it))
-           (setf (name-decl (car ctor)) nil)))))
+(defun remove-aux-declarations (st)
+  "Remove the temporary declarations that were installed during checking."
+  (dolist (name (ist-aux-declarations st))
+    (setf (name-decl name) nil)))
 
-(defun check-extended-block (blk types ext orig-names aux)
+(defun check-extended-block (blk types original ext orig-names aux)
   "Check an extended block, always removing its temporary declarations."
   (declare (list types orig-names aux) (simple-vector ext))
   (let ((st (make-block-state ext (cinfo-lparams (first types))
               (cinfo-nparams (first types)))))
     (unwind-protect
       (progn
-        (prepare-inductive-state st types)
+        (prepare-inductive-state st types original)
         (register-inductive-constructors st (length types))
         (init-elim-level st)
         (init-k-target st)
         (mk-rec-infos st)
         (check-generated-recursors st blk orig-names aux))
-      (remove-aux-declarations st (length types)))))
+      (remove-aux-declarations st))))
 
 (defun check-inductive-block (blk)
   "Validate an exported inductive block and all generated recursors."
@@ -1080,7 +1106,7 @@
       (multiple-value-bind (ext aux-fvars elim-as)
           (elim-nested itypes lparams nparams)
         (let ((aux (abstract-aux-applications aux-fvars elim-as)))
-          (check-extended-block blk types ext orig-names aux))))))
+          (check-extended-block blk types itypes ext orig-names aux))))))
 
 (defun recursor-minor-count (infos)
   "Count all minor premises in a recursor information vector."
