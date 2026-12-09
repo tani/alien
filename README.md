@@ -99,6 +99,12 @@ make profile-std STD=Std.ndjson
 declarations from a Std export and checks that each mutation is rejected.
 `make profile-std` writes an SBCL CPU profile to `out/alien-std.sprof.txt`.
 
+Native binary `Nat` reduction requires an exact match with a bundled prelude
+definition and its computational dependencies. Other definitions use ordinary
+kernel reduction. To refresh the bundled data, pass trusted `leanexport Init`
+exports and the output path `src/io/nat-reference.lisp` to
+`python3 tools/nat-reference.py`.
+
 ## Lean Kernel Arena
 
 The [Lean Kernel Arena](https://arena.lean-lang.org/) provides reference

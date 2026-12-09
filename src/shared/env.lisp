@@ -4,7 +4,8 @@
   (:import-from #:alien/src/shared/name #:name #:name-decl #:name-to-string)
   (:export #:*visible-limit* #:cinfo #:cinfo-added #:cinfo-all #:cinfo-block #:cinfo-cidx #:cinfo-ctors
     #:cinfo-has-value-p #:cinfo-hints #:cinfo-induct #:cinfo-is-rec #:cinfo-is-reflexive #:cinfo-k #:cinfo-kind
-    #:cinfo-lparams #:cinfo-name #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nnested
+    #:cinfo-lparams #:cinfo-name #:cinfo-native-nat-op #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors
+    #:cinfo-nmotives #:cinfo-nnested
     #:cinfo-nparams #:cinfo-pos #:cinfo-quot-kind #:cinfo-result-level #:cinfo-rules #:cinfo-trial-runs
     #:cinfo-trial-visits #:cinfo-trial-wins #:cinfo-type #:cinfo-value #:find-const #:get-const #:ind-block-ctors
     #:ind-block-recs #:ind-block-types #:is-structure-like #:make-cinfo #:make-ind-block #:make-rec-rule
@@ -47,6 +48,7 @@
   ;; block (for inductive declarations): the raw block record
   (block nil)
   ;; misc caches
+  (native-nat-op nil :type symbol)   ; when the reference definition and all its dependencies match
   (struct-like :unknown)
   ;; argument trials with this head: visits, trials run, successes
   (trial-visits 0 :type fixnum)

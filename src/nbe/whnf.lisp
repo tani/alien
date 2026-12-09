@@ -7,7 +7,7 @@
   (:import-from #:alien/src/shared/level #:*level-zero*)
   (:import-from #:alien/src/shared/expr #:truly-the)
   (:import-from #:alien/src/shared/env #:cinfo #:cinfo-ctors #:cinfo-hints #:cinfo-k #:cinfo-kind #:cinfo-lparams
-    #:cinfo-name #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams
+    #:cinfo-name #:cinfo-native-nat-op #:cinfo-nfields #:cinfo-nindices #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams
     #:cinfo-quot-kind #:cinfo-rules #:cinfo-value #:find-const #:is-structure-like #:rec-rule-ctor
     #:rec-rule-nfields #:rec-rule-rhs)
   (:import-from #:alien/src/inductive/tc #:rec-major-induct)
@@ -493,10 +493,20 @@ evaluate structurally where literal arithmetic declined."
         (let* ((x (nat-val (svref args 0))) (y (and x (nat-val (svref args 1)))))
           (when y (reduce-nat-binary op x y))))))
 
+(defun native-nat-operation (head)
+  "Return HEAD's verified binary Nat operation, or the constructor operation for Nat.succ."
+  (declare (type vconst head))
+  (let ((op (name-nat-op (vconst-name head))))
+    (when (and op (null (vconst-levels head)))
+      (if (eq op :succ)
+          op
+          (let ((c (const-declaration head)))
+            (when c (cinfo-native-nat-op c)))))))
+
 (defun reduce-nat (v)
   "Fold a fully applied supported Nat operation with literal arguments."
   (when (= (vkind v) +app+)
     (let ((args (vapp-args (truly-the vapp v))) (head (vapp-head (truly-the vapp v))))
       (when (and (<= (length args) 2) (= (vkind head) +const+))
-        (let ((op (name-nat-op (vconst-name (truly-the vconst head)))))
+        (let ((op (native-nat-operation (truly-the vconst head))))
           (when op (fold-nat-application op args)))))))
