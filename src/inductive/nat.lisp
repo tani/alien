@@ -8,8 +8,8 @@
   (:import-from #:alien/src/shared/env #:cinfo-all #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-name
     #:cinfo-native-nat-op #:cinfo-type #:cinfo-value #:find-const #:get-const)
   (:import-from #:alien/src/inductive/tc #:is-def-eq #:with-lparams)
-  (:import-from #:alien/src/inductive/primitive #:known-primitive-p)
-  (:export #:certify-nat-operation))
+  (:import-from #:alien/src/inductive/primitive #:verify-fuel-recursion)
+  (:export #:*checked-prefix-p* #:certify-nat-operation))
 
 (in-package #:alien/src/inductive/nat)
 
@@ -103,12 +103,15 @@
         (kfail "invalid defining equations for native Nat operation"))
       t)))
 
+(defvar *checked-prefix-p* nil
+  "True while every preceding declaration has been checked and accepted.")
+
 (defun certify-nat-operation (c)
   "Grant a binary folding rule only after checking C's body with no access to its own shortcut."
   (let ((op (name-nat-op (cinfo-name c))) (nat (constant-term *n-nat*)))
     (with-lparams (nil)
       (check-nat-signature c op nat)
       (when (case op
-              ((:div :mod :gcd :land :lor :xor) (known-primitive-p op c))
+              ((:div :mod :gcd :land :lor :xor) (and *checked-prefix-p* (verify-fuel-recursion op c)))
               (otherwise (verify-nat-equations op c nat)))
         (setf (cinfo-native-nat-op c) op)))))

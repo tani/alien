@@ -20,7 +20,7 @@
     #:*g-whnf-cache* #:*global-const-type-cache* #:*global-const-value-cache* #:*infer-cache* #:*infer-only-cache*
     #:*lparams* #:*materialize-cache* #:*occurs-cache* #:*prefix-cache* #:*rec-rhs-cache* #:*scope-tokens*
     #:*whnf-cache* #:*whnf-core-cache* #:make-materialize-cache #:reset-tc-caches)
-  (:import-from #:alien/src/inductive/nat #:certify-nat-operation)
+  (:import-from #:alien/src/inductive/nat #:*checked-prefix-p* #:certify-nat-operation)
   (:import-from #:alien/src/inductive/check #:check-special-decl #:mark-added)
   (:import-from #:alien/src/io/ndjson #:load-ndjson #:reset-keys)
   (:import-from #:alien/src/io/profile #:call-with-profiling #:write-perf-map)
@@ -113,7 +113,9 @@ declarations that take longer than this many seconds.")
     (finish-output *error-output*))
   (let ((msg (check-with-timing c)))
     (mark-added c)
-    (when msg (report-error c msg))
+    (when msg
+      (setf *checked-prefix-p* nil)
+      (report-error c msg))
     (null msg)))
 
 (defun report-progress (n start)
@@ -330,17 +332,22 @@ declarations that take longer than this many seconds.")
   (mark-added c)
   (acons pos c work))
 
+(defun skip-declaration (c)
+  "Make C visible without trusting this prefix for symbolic recursion checks."
+  (setf *checked-prefix-p* nil)
+  (mark-added c))
+
 (defun scan-declarations (decls only-names limit skip verbose progress start)
   "Check declarations in order, deferring the ordinary ones on large inputs."
   (declare (list decls) (type (or null fixnum) limit) (fixnum skip start))
-  (let ((prefix (sequential-prefix decls verbose))
+  (let ((*checked-prefix-p* t) (prefix (sequential-prefix decls verbose))
         (ok 0) (bad 0) (constants 0) (work '()))
     (declare (fixnum prefix ok bad constants))
     (loop for c in decls for pos of-type fixnum from 1
           while (or (null limit) (<= pos limit))
       do (set-decl-pos c pos)
          (cond
-           ((skipped-declaration-p c pos skip only-names) (mark-added c))
+           ((skipped-declaration-p c pos skip only-names) (skip-declaration c))
            ((and (> pos prefix) (not (special-declaration-p c)))
             (incf constants (decl-count c))
             (setf work (defer-declaration c pos work)))
@@ -546,6 +553,12 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (let ((n (and s (ignore-errors (parse-integer s)))))
     (if (typep n '(and fixnum unsigned-byte)) n (usage))))
 
+(defun profile-mode (value)
+  "Parse a profiling mode or report a usage error."
+  (cond ((string-equal value "cpu") :cpu)
+        ((string-equal value "alloc") :alloc)
+        (t (usage))))
+
 (defun parse-options (args)
   "Parse ARGS into the input path, selection, verbosity, and profiling options."
   (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu))
@@ -558,10 +571,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
              ((string= a "--skip") (setf skip (parse-count (pop args))))
              ((string= a "--profile") (setf profile (or (pop args) (usage))))
              ((string= a "--profile-mode")
-              (let ((value (or (pop args) (usage))))
-                (setf mode (cond ((string-equal value "cpu") :cpu)
-                                ((string-equal value "alloc") :alloc)
-                                (t (usage))))))
+              (setf mode (profile-mode (or (pop args) (usage)))))
              ((or file (and (> (length a) 0) (char= (char a 0) #\-))) (usage))
              (t (setf file a)))))
     (if file (values file only limit skip verbose profile mode) (usage))))

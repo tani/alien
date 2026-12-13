@@ -49,6 +49,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/std"
           elan run --install leanprover/lean4:v4.36.0 leanexport Std > "$RUNNER_TEMP/std/Std.ndjson"
 
+      - name: Check fuel recursion, helper mutations and large literal equations
+        run: |
+          elan run leanprover/lean4:v4.36.0 leanexport Init -- \
+            Nat.pred Nat.add Nat.sub Nat.mul Nat.pow Nat.beq Nat.ble \
+            Nat.div Nat.mod Nat.gcd Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight \
+            > "$RUNNER_TEMP/nat.ndjson"
+          python3 tests/nat_variants.py "$RUNNER_TEMP/nat.ndjson"
+
       - name: Check the complete Std export
         run: build/alien "$RUNNER_TEMP/std/Std.ndjson"
 
@@ -76,3 +84,44 @@ jobs:
         run: |
           python3 tests/arena.py "$RUNNER_TEMP/arena-round-2026-09/results.json" \
             --tarball "$RUNNER_TEMP/arena-round-2026-09/tests.tar.gz"
+
+      - name: Restore the Arena Reachability export
+        id: reachability
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/reachability.ndjson
+          key: reachability-31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065
+
+      - name: Get the Arena test definition
+        if: steps.reachability.outputs.cache-hit != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: leanprover/lean-kernel-arena
+          ref: 4347c1c6418df1bb74ca9a133b324e047eb6c9c6
+          path: arena-source
+          persist-credentials: false
+
+      - name: Export Reachability with Lean 4.34.1
+        if: steps.reachability.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/arena-venv"
+          py="$RUNNER_TEMP/arena-venv/bin/python"
+          "$py" -m pip install -q jinja2 jsonschema markdown pyyaml
+          nix develop -c elan toolchain install leanprover/lean4:v4.34.1
+          nix develop -c "$py" arena-source/lka.py build-test reachability
+          cp arena-source/_build/tests/reachability.ndjson "$RUNNER_TEMP"
+
+      - name: Check the exact Reachability input under the Arena time limit
+        run: |
+          input="$RUNNER_TEMP/reachability.ndjson"
+          echo "31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065  $input" | sha256sum -c -
+          GC_THREADS=0 /usr/bin/time -v timeout 220 build/alien "$input" 2>&1 | tee "$RUNNER_TEMP/reachability.log"
+          grep -F 'checked 4413 declarations (4846 constants), 0 failed' "$RUNNER_TEMP/reachability.log"
+
+      - name: Save the verified Reachability export
+        if: steps.reachability.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/reachability.ndjson
+          key: reachability-31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065
