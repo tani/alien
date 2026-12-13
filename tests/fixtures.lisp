@@ -4,16 +4,18 @@
 
 (defpackage #:alien/tests/fixtures
   (:use #:common-lisp)
+  (:import-from #:alien/src/shared/package #:kernel-error)
   (:import-from #:alien/src/shared/level #:*level-zero* #:mk-succ)
   (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name-decl)
-  (:import-from #:alien/src/shared/expr #:*prop* #:mk-bvar #:mk-const #:mk-lam #:mk-pi)
+  (:import-from #:alien/src/shared/expr #:*prop* #:app-cache-slot #:expr-hash #:expr-info #:get-app-num-args
+    #:mk-bvar #:mk-const #:mk-lam #:mk-pi #:raw-app #:shared-spine-p)
   (:import-from #:alien/src/shared/env #:cinfo-value #:make-cinfo)
   (:import-from #:alien/src/shared/sha256 #:sha256)
   (:import-from #:alien/src/inductive/primitive #:primitive-digest)
   (:import-from #:alien/src/nbe/eval #:ev)
   (:import-from #:alien/src/nbe/package #:infer #:vtype)
   (:import-from #:alien/src/nbe/value #:**app-memo** #:**empty-env** #:**id-sub** #:app-memo-index
-    #:env-push #:fresh-local #:mk-app #:mk-sort #:nbe-release #:nbe-reset #:with-budget)
+    #:env-push #:fresh-local #:mk-app #:mk-sort #:nbe-release #:nbe-reset #:vneu-wh #:with-budget)
   (:export #:run-fixtures))
 
 (in-package #:alien/tests/fixtures)
@@ -108,6 +110,76 @@
           (assert (eq (infer env **id-sub** application :check) argument))))
     (nbe-release)))
 
+(defun check-application-metadata ()
+  "Exercise both field boundaries and a token update on an already wide application."
+  (let* ((prop (alien/src/shared/expr:mk-sort *level-zero*))
+         (wide-arity (ash 1 alien/src/shared/expr::+arity-bits+))
+         (wide-token (ash 1 alien/src/shared/expr::+token-bits+)))
+    (dolist (arity (list 1 (1- wide-arity) wide-arity most-positive-fixnum))
+      (let ((app (alien/src/shared/expr::%mk-app 0 prop prop arity)))
+        (dolist (token (list 0 (1- wide-token) wide-token most-positive-fixnum 8))
+          (setf (app-cache-slot app) token)
+          (assert (= arity (get-app-num-args app)))
+          (assert (= token (app-cache-slot app))))))))
+
+(defun imported-application (f a)
+  "Construct one edge of an imported application DAG with the ordinary reuse hints."
+  (raw-app f (expr-info f) a (expr-info a)))
+
+(defun shared-applications (middle)
+  "Return two extensions of a shared prefix with MIDDLE as its second argument."
+  (let* ((x (mk-bvar 1))
+         (prefix (imported-application (imported-application (mk-bvar 0) x) middle))
+         (hash (expr-hash prefix))
+         (first (imported-application prefix x)))
+    (assert (not (shared-spine-p prefix)))
+    (let ((second (imported-application prefix (alien/src/shared/expr:mk-sort *level-zero*))))
+      (assert (shared-spine-p prefix))
+      (assert (= hash (expr-hash prefix)))
+      (values first second prefix))))
+
+(defun shared-prefix-env (x)
+  "Bind a local of type (A B C : Type) -> A at index zero and X at index one."
+  (let* ((u (alien/src/shared/expr:mk-sort (mk-succ *level-zero*)))
+         (type (mk-pi u (mk-pi u (mk-pi u (mk-bvar 2)))))
+         (f (fresh-local (ev **empty-env** **id-sub** type))))
+    (env-push (env-push **empty-env** x) f)))
+
+(defun check-shared-prefix ()
+  "Recheck prefixes on changed captures and never promote an unchecked argument."
+  (nbe-reset)
+  (unwind-protect
+      (let* ((x (mk-sort *level-zero*))
+             (y (fresh-local (mk-sort (mk-succ *level-zero*))))
+             (env (shared-prefix-env x)))
+        (multiple-value-bind (one two prefix) (shared-applications (mk-bvar 1))
+          (assert (eq x (infer env **id-sub** one :check)))
+          (assert (plusp (app-cache-slot prefix)))
+          (assert (eq x (infer env **id-sub** two :check)))
+          (assert (eq y (infer (shared-prefix-env y) **id-sub** two :check))))
+        (multiple-value-bind (one two) (shared-applications (mk-bvar 0))
+          (assert (eq x (infer env **id-sub** one :only)))
+          (assert
+           (handler-case (progn (infer env **id-sub** two :check) nil)
+             (kernel-error () t)))))
+    (nbe-release)))
+
+(defun check-cached-reductions ()
+  "Missing or different cached forms are inconclusive. Coincident forms prove equality."
+  (nbe-reset)
+  (unwind-protect
+      (let* ((x (mk-sort *level-zero*)) (y (mk-sort (mk-succ *level-zero*)))
+             (f (fresh-local x)) (a (mk-app f (vector x) 0 1)) (b (mk-app f (vector y) 0 1)))
+        (assert (not (alien/src/nbe/conv::cached-reduction-p a b)))
+        (setf (vneu-wh a) x (vneu-wh b) y)
+        (assert (not (alien/src/nbe/conv::cached-reduction-p a b)))
+        (setf (vneu-wh b) x)
+        (assert (alien/src/nbe/conv::cached-reduction-p a b))
+        (setf (vneu-wh b) a)
+        (assert (alien/src/nbe/conv::cached-reduction-p a b))
+        (assert (alien/src/nbe/conv::cached-reduction-p b a)))
+    (nbe-release)))
+
 (defun check-digest-vectors ()
   "Check SHA-256 padding and compression against independent standard test vectors."
   (flet ((check (text expected)
@@ -140,6 +212,9 @@
   (unless (probe-file (executable))
     (error "~A not found; build it first with (asdf:make :alien)" (executable)))
   (unless supplied-dir-p
+    (check-application-metadata)
+    (check-shared-prefix)
+    (check-cached-reductions)
     (check-digest-vectors)
     (check-primitive-dependencies)
     (check-spine-budget)
