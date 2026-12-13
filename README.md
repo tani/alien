@@ -41,6 +41,24 @@ rejection, or `2` if it declines to check an unsupported export or runs out
 of resources. A malformed invocation exits `64`; fatal input or checker
 errors use other nonzero statuses.
 
+## Native Nat reduction
+
+The checker verifies the defining equations of `Nat.add`, `sub`, `mul`,
+`pow`, `beq`, `ble`, `shiftLeft` and `shiftRight` on fresh variables before
+enabling their literal reductions. Right shift requires verified division.
+A reserved operation that fails its equation check is rejected.
+
+For `div`, `mod`, `gcd`, `land`, `lor` and `xor`, the checker recognizes the
+fuel-based and well-founded implementations from Lean 4.36.0 and 4.29.1
+by SHA-256 of their computational dependency graphs. These fingerprints
+are trusted data. Unknown graphs and right shifts without verified division
+use ordinary reduction, which can be very expensive for large literals.
+
+To inspect the fingerprints of a trusted export offline, run
+`sbcl --dynamic-space-size 16GB --script tools/primitive-digests.lisp Init.ndjson`.
+The tool only prints digests. Review the definitions and their dependencies
+before adding any new fingerprint to `src/inductive/primitive.lisp`.
+
 ## Checking Mathlib
 
 From the Alien checkout, download the matching Mathlib release and its

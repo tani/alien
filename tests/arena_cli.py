@@ -123,6 +123,18 @@ class ArenaCLITest(unittest.TestCase):
 
         self.assert_result(self.run_variant("forged-add.ndjson", rename), 0)
 
+    def test_unrecognized_division(self):
+        """An unrecognized Nat.div must compute by its body, including on literals."""
+        def projection(rows, expected):
+            next(r for r in rows if r.get("in") == 19)["str"]["str"] = "div"
+            by_id = {r["ie"]: r for r in rows if "ie" in r}
+            by_id[85]["natVal"] = str(expected)
+            by_id[87]["app"]["arg"] = 85
+
+        source = "forged-add.ndjson"
+        self.assert_result(self.run_variant(source, lambda rows: projection(rows, 1)), 0)
+        self.assert_result(self.run_variant(source, lambda rows: projection(rows, 0)), 1, "error: claim:")
+
     def test_recursive_add(self):
         """Accept an independent implementation by Nat.rec and compute a large literal by folding."""
         def repair(rows):
