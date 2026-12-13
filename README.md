@@ -59,6 +59,36 @@ There is no persistent cache. The mapping releases its file on process exit
 or when the REPL destroys the arena. This experiment depends on the pinned
 SBCL arena layout and can increase disk traffic and checking time.
 
+### Mathlib measurements
+
+The [Linux ARM64 comparison](https://github.com/tani/alien/actions/runs/49101369240/job/151040077666)
+used the same Neoverse-V3 core and Arena export for all three runs.
+Both Alien builds checked 721,845 declaration groups (739,167 constants)
+with zero failures. The import mapping covered 6,326,124,544 bytes.
+The figures include startup, import and checking, with `perf stat -e instructions:u`
+and `/usr/bin/time -v`. Each build ran once, with file-backed Alien first.
+
+| Checker | User instructions (billions) | Peak RSS | Wall time | Major faults |
+| --- | ---: | ---: | ---: | ---: |
+| [File-backed Alien](https://github.com/tani/alien/commit/a278c66f010b361b5f73c98d4ff1223d9d4995cd) | 298.947 | 12.33 GiB | 358.34 s | 56,284 |
+| [In-memory Alien](https://github.com/tani/alien/commit/92945503cb5a5b665a3be22d947c8a9c2448ca4f) | 299.596 | 14.60 GiB | 109.64 s | 8,696 |
+| nano-lean 0.4.7, one thread, cache disabled | 338.125 | 4.98 GiB | 86.73 s | 26 |
+
+Peak RSS fell by 2.27 GiB (15.6%). The file-backed run took 3.27 times as
+long and recorded 232,411,248 filesystem output blocks. The temporary
+file has a bounded size, but memo updates can dirty the same pages
+repeatedly. Use this branch where memory pressure justifies the I/O.
+RSS excludes file cache pages that the process has unmapped, and it does
+not impose an upper bound on system memory use.
+
+The [x86-64 job](https://github.com/tani/alien/actions/runs/49101369240/job/151040077729)
+also checked the full export with zero failures in both runs. Its hardware
+instruction counter was unavailable. With the default runner limits, peak
+RSS was 12.49 GiB and wall time was 556.56 s. With a systemd cgroup
+configured for `MemoryMax=12G` and `MemorySwapMax=0`, peak RSS was
+11.51 GiB and wall time was 776.93 s. Major faults rose from 9,486 to
+668,183. Both RSS measurements come from GNU time.
+
 ## Native Nat reduction
 
 The checker verifies the defining equations of `Nat.add`, `sub`, `mul`,
