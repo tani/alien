@@ -98,6 +98,24 @@ class ArenaCLITest(unittest.TestCase):
         for args in ((), ("--limit", "3")):
             self.assert_result(self.run_cli(*args, path), 1, "error: Nat.add: invalid defining equations")
 
+    def test_forged_add_via_helper(self):
+        """The candidate mentions both arguments, but its helper discards the second."""
+        def indirect(rows):
+            index = next(i for i, r in enumerate(rows) if "def" in r)
+            rows[index:index] = [
+                {"in": 22, "str": {"pre": 0, "str": "helper"}},
+                {"def": dict(rows[index]["def"], name=22, all=[22])},
+                {"ie": 91, "const": {"name": 22, "us": []}},
+                {"ie": 92, "app": {"fn": 91, "arg": 12}},
+                {"ie": 93, "app": {"fn": 92, "arg": 5}},
+                {"ie": 94, "lam": {"binderInfo": "default", "name": 20, "type": 1, "body": 93}},
+                {"ie": 95, "lam": {"binderInfo": "default", "name": 4, "type": 1, "body": 94}},
+            ]
+            rows[index + 7]["def"]["value"] = 95
+
+        result = self.run_variant("forged-add.ndjson", indirect)
+        self.assert_result(result, 1, "error: Nat.add: invalid defining equations")
+
     def test_ordinary_projection(self):
         """An ordinary projection can ignore the second argument and validate the same claim."""
         def rename(rows):
@@ -128,7 +146,15 @@ class ArenaCLITest(unittest.TestCase):
             by_id[85]["natVal"] = str(2**64 + 1)
             by_id[87]["app"]["arg"] = 85
 
-        self.assert_result(self.run_variant("forged-add.ndjson", repair), 0)
+        def batched(rows):
+            repair(rows)
+            # Cross the batch threshold and keep the large equality in the worker.
+            for i in range(100, 8300):
+                rows.append({"in": i, "num": {"pre": 0, "i": i}})
+                rows.append({"axiom": {"isUnsafe": False, "levelParams": [], "name": i, "type": 0}})
+
+        for transform in (repair, batched):
+            self.assert_result(self.run_variant("forged-add.ndjson", transform), 0)
 
     def test_bad_constructor_parameter(self):
         """The constructor must retain its own binder domain through elimination."""
