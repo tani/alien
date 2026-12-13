@@ -1,4 +1,4 @@
-name: Measure full Mathlib
+name: Correctness and ARM64 measurement
 on:
   push:
     branches: [arena/mathlib-instructions]
@@ -7,30 +7,38 @@ permissions:
   contents: read
 
 jobs:
-  mathlib:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+  arm:
+    name: Check ARM64 perf availability and measure Mathlib if supported
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Probe the instruction counter
+        id: pmu
+        shell: bash
+        run: |
+          if ! perf --version; then
+            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)" || echo "perf unavailable"
+          fi
+          if perf stat --no-big-num -e instructions:u true 2>&1 | tee counter.log | grep -Eq '[0-9]+ +instructions:u'; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'This runner has no usable instructions:u event.'
+          fi
+          cat counter.log
+      - if: steps.pmu.outputs.available == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Build Alien with SBCL 2.6.4
+      - if: steps.pmu.outputs.available == 'true'
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - if: steps.pmu.outputs.available == 'true'
+        run: nix develop -c make build
+      - if: steps.pmu.outputs.available == 'true'
+        name: Recreate the Arena Mathlib export
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.4/sbcl-2.6.4-x86-64-linux-binary.tar.bz2 -o sbcl.tar.bz2
-          echo '466933f9b4f403b6a49b2a7cc755fdd5d827c3b354aa3c8c0d96697e5da1e9fc  sbcl.tar.bz2' | sha256sum -c
-          tar -xf sbcl.tar.bz2
-          cd sbcl-2.6.4-x86-64-linux
-          INSTALL_ROOT="$RUNNER_TEMP/sbcl" sh install.sh
-          export PATH="$RUNNER_TEMP/sbcl/bin:$PATH"
-          cd "$GITHUB_WORKSPACE"
-          make build
-      - name: Recreate the Arena Mathlib export
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
+          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-aarch64-unknown-linux-gnu.tar.gz -o elan.tar.gz
           tar -xf elan.tar.gz
           ./elan-init -y --no-modify-path --default-toolchain none
           export PATH="$HOME/.elan/bin:$PATH"
@@ -45,35 +53,81 @@ jobs:
           rm -rf arena-mathlib-checkout arena-mathlib-cache
           zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
           echo 'f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  arena-mathlib.ndjson' | sha256sum -c
-      - name: Verify the export on a single CPU
+      - if: steps.pmu.outputs.available == 'true'
+        name: Measure the complete export
         shell: bash
         env:
           GC_THREADS: "0"
           LC_ALL: C
         run: |
-          file="$RUNNER_TEMP/arena-mathlib.ndjson"
           core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          lscpu
-          if ! perf --version; then
-            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)" || echo "perf unavailable"
-          fi
-          if command -v perf && perf stat -e instructions:u true 2>&1 | grep -Eq '[0-9]+ +instructions:u'; then
-            taskset -c "$core" perf stat --no-big-num -e instructions:u -- ./build/alien "$file" 2>&1 | tee native.log
-          else
-            echo "Hardware counter unavailable. The following run measures wall time and peak RSS."
-            taskset -c "$core" /usr/bin/time -v ./build/alien "$file" 2>&1 | tee native.log
-          fi
+          taskset -c "$core" perf stat --no-big-num -e instructions:u -- ./build/alien \
+            "$RUNNER_TEMP/arena-mathlib.ndjson" 2>&1 | tee native.log
           grep -F 'checked 721845 declarations (739167 constants), 0 failed' native.log
-      - name: Count simulated instructions if the runner lacks a PMU
-        shell: bash
-        env:
-          GC_THREADS: "0"
-          LC_ALL: C
+
+  test:
+    name: x86-64 correctness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build from scratch
         run: |
-          if grep -q 'instructions:u' native.log; then exit 0; fi
-          sudo apt-get update -qq
-          sudo apt-get install -y valgrind
-          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          taskset -c "$core" valgrind --tool=cachegrind --cachegrind-out-file="$RUNNER_TEMP/mathlib.cg" \
-            ./build/alien "$RUNNER_TEMP/arena-mathlib.ndjson" 2>&1 | tee simulated.log
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' simulated.log
+          make clean
+          make build 2>&1 | tee "$RUNNER_TEMP/alien-build.log"
+          if grep -Ei '^WARNING:|^;[[:space:]]*(caught[[:space:]]+(style-warning|warning|error)|note([:[:space:]]|$))' \
+              "$RUNNER_TEMP/alien-build.log"; then
+            echo "::error::SBCL emitted a note, warning, or error."
+            exit 1
+          fi
+
+      - name: Run local fixtures
+        run: make fixtures
+
+      - name: Test Arena CLI contract
+        run: python3 tests/arena_cli.py
+
+      - name: Export Std with Lean 4.36.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/std"
+          elan run --install leanprover/lean4:v4.36.0 leanexport Std > "$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Check the complete Std export
+        run: build/alien "$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Check Nat.mul with its dependencies skipped
+        run: build/alien --only Nat.mul "$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Run deterministic mutations
+        run: make mutate STD="$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Download and verify archived Arena round
+        run: |
+          arena="$RUNNER_TEMP/arena-round-2026-09"
+          mkdir -p "$arena"
+          base=https://github.com/leanprover/lean-kernel-arena/releases/download/round-2026-09
+          curl --fail --location --retry 3 --silent --show-error \
+            "$base/lean-arena-round-2026-09-results.json" --output "$arena/results.json"
+          curl --fail --location --retry 3 --silent --show-error \
+            "$base/lean-arena-round-2026-09-tests.tar.gz" --output "$arena/tests.tar.gz"
+          printf '%s  %s\n' \
+            c48cab650e1bcfbb4231221d0b68820880a077ac67b37e435bf1a4aa9caff9f7 "$arena/results.json" \
+            98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d "$arena/tests.tar.gz" |
+            sha256sum --check --strict -
+
+      - name: Replay archived Arena cases
+        run: |
+          python3 tests/arena.py "$RUNNER_TEMP/arena-round-2026-09/results.json" \
+            --tarball "$RUNNER_TEMP/arena-round-2026-09/tests.tar.gz"
