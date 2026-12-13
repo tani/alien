@@ -1,51 +1,28 @@
-name: Mathlib hardware counters
+name: Mathlib paired benchmark
 on:
   push:
     branches: [arena/mathlib-instructions]
-
 permissions:
   contents: read
-
+env:
+  EXPORT_SHA: f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec
 jobs:
-  counters:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: ubuntu-24.04-arm
-            arch: aarch64
-          - image: ubuntu-24.04
-            arch: x86_64
-    runs-on: ${{ matrix.image }}
-    timeout-minutes: 60
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - name: Probe the instruction counter
-        id: pmu
-        shell: bash
-        run: |
-          if ! perf --version; then
-            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)" || echo "perf unavailable"
-          fi
-          if sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true 2>&1 | tee counter.log | grep -Eq '[0-9]+ +instructions:u'; then
-            echo 'available=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'This runner has no usable instructions:u event.'
-          fi
-          cat counter.log
-      - if: steps.pmu.outputs.available == 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/cache/restore@v4
+        id: restore
         with:
-          persist-credentials: false
-      - if: steps.pmu.outputs.available == 'true'
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
-      - if: steps.pmu.outputs.available == 'true'
-        run: nix develop -c make build
-      - if: steps.pmu.outputs.available == 'true'
-        name: Recreate the Arena Mathlib export
+          lookup-only: true
+          key: mathlib-${{ env.EXPORT_SHA }}
+          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
+      - name: Recreate the Arena Mathlib export
+        if: steps.restore.outputs.cache-hit != 'true'
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-${{ matrix.arch }}-unknown-linux-gnu.tar.gz -o elan.tar.gz
+          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
           tar -xf elan.tar.gz
           ./elan-init -y --no-modify-path --default-toolchain none
           export PATH="$HOME/.elan/bin:$PATH"
@@ -58,19 +35,128 @@ jobs:
           lake env leanexport Mathlib | zstd -q -3 -T1 -o "$RUNNER_TEMP/arena-mathlib.ndjson.zst"
           cd "$RUNNER_TEMP"
           rm -rf arena-mathlib-checkout arena-mathlib-cache
-          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
-          echo 'f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  arena-mathlib.ndjson' | sha256sum -c
-      - if: steps.pmu.outputs.available == 'true'
-        name: Measure the complete export
+      - name: Check the export before saving
+        if: steps.restore.outputs.cache-hit != 'true'
         shell: bash
-        env:
-          GC_THREADS: "0"
-          LC_ALL: C
         run: |
+          zstd -qdc "$RUNNER_TEMP/arena-mathlib.ndjson.zst" | sha256sum | grep "^$EXPORT_SHA "
+      - uses: actions/cache/save@v4
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          key: mathlib-${{ env.EXPORT_SHA }}
+          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
+  measure:
+    runs-on: ubuntu-24.04-arm
+    needs: export
+    timeout-minutes: 45
+    env:
+      GC_THREADS: "0"
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the hardware counter
+        shell: bash
+        run: |
+          lscpu
+          if ! perf --version; then
+            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)"
+          fi
+          sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - name: Build checkers with the pinned SBCL
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/baseline" cc41e889ac7517d1284d40a811d3018bedef40c4
+          nix develop -c make -C "$RUNNER_TEMP/baseline" build
+          nix develop -c make fixtures
+      - uses: actions/cache/restore@v4
+        with:
+          key: mathlib-${{ env.EXPORT_SHA }}
+          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
+          fail-on-cache-miss: true
+      - name: Compare on a single CPU
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
+          echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
+          cat >measure <<'SH'
+          #!/bin/bash
+          set -euo pipefail
           core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          # Only perf needs privileges. Drop them before starting the checker.
-          taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
-            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups ./build/alien \
-            "$RUNNER_TEMP/arena-mathlib.ndjson" 2>&1 | tee native.log
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' native.log
-
+          echo "Measuring $* on CPU $core"
+          /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
+            "$@" "$RUNNER_TEMP/arena-mathlib.ndjson"
+          SH
+          chmod +x measure
+          ./measure "$GITHUB_WORKSPACE/build/alien" 2>&1 | tee candidate.log
+          grep -F 'checked 721845 declarations (739167 constants), 0 failed' candidate.log
+          ./measure "$RUNNER_TEMP/baseline/build/alien" 2>&1 | tee baseline.log
+          grep -F 'checked 721845 declarations (739167 constants), 0 failed' baseline.log
+      - name: Compare with nano-lean 0.4.7
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          git clone --depth=1 --branch v0.4.7 https://github.com/sdiehl/nano-lean.git nano
+          cd nano
+          test "$(git rev-parse HEAD)" = e2ebd9740da8b5e83b4acae5ab4323d4652c1087
+          scripts/pgo.sh
+          cd "$RUNNER_TEMP"
+          ./measure "$RUNNER_TEMP/nano/target/release/nl-fast" --no-cache -q --import-threads 1 -j 1 2>&1 | tee nano.log
+          grep -F 'ok 739167 declarations, 0 cached, 0 failed' nano.log
+  compare-sizes:
+    strategy:
+      fail-fast: false
+      matrix:
+        gib: [4, 5]
+    runs-on: ubuntu-24.04-arm
+    needs: export
+    timeout-minutes: 45
+    env:
+      GC_THREADS: "0"
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the hardware counter
+        shell: bash
+        run: |
+          lscpu
+          if ! perf --version; then
+            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)"
+          fi
+          sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - name: Build checkers with the pinned SBCL
+        run: |
+          sed -i 's/+worker-arena-budget+ (ash 3 30)/+worker-arena-budget+ (ash ${{ matrix.gib }} 30)/' src/cli/main.lisp
+          git diff
+          nix develop -c make fixtures
+      - uses: actions/cache/restore@v4
+        with:
+          key: mathlib-${{ env.EXPORT_SHA }}
+          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
+          fail-on-cache-miss: true
+      - name: Compare on a single CPU
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
+          echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
+          cat >measure <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          echo "Measuring $* on CPU $core"
+          /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
+            "$@" "$RUNNER_TEMP/arena-mathlib.ndjson"
+          SH
+          chmod +x measure
+          ./measure "$GITHUB_WORKSPACE/build/alien" 2>&1 | tee candidate.log
+          grep -F 'checked 721845 declarations (739167 constants), 0 failed' candidate.log
