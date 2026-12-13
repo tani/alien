@@ -1,0 +1,79 @@
+name: Measure full Mathlib
+on:
+  push:
+    branches: [arena/mathlib-instructions]
+
+permissions:
+  contents: read
+
+jobs:
+  mathlib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build Alien with SBCL 2.6.4
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.4/sbcl-2.6.4-x86-64-linux-binary.tar.bz2 -o sbcl.tar.bz2
+          echo '466933f9b4f403b6a49b2a7cc755fdd5d827c3b354aa3c8c0d96697e5da1e9fc  sbcl.tar.bz2' | sha256sum -c
+          tar -xf sbcl.tar.bz2
+          cd sbcl-2.6.4-x86-64-linux
+          INSTALL_ROOT="$RUNNER_TEMP/sbcl" sh install.sh
+          export PATH="$RUNNER_TEMP/sbcl/bin:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          make build
+      - name: Recreate the Arena Mathlib export
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
+          tar -xf elan.tar.gz
+          ./elan-init -y --no-modify-path --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install leanprover/lean4:v4.36.0
+          git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git arena-mathlib-checkout
+          cd arena-mathlib-checkout
+          test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+          export MATHLIB_CACHE_DIR="$RUNNER_TEMP/arena-mathlib-cache"
+          lake exe cache get
+          lake env leanexport Mathlib | zstd -q -3 -T1 -o "$RUNNER_TEMP/arena-mathlib.ndjson.zst"
+          cd "$RUNNER_TEMP"
+          rm -rf arena-mathlib-checkout arena-mathlib-cache
+          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
+          echo 'f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  arena-mathlib.ndjson' | sha256sum -c
+      - name: Verify the export on a single CPU
+        shell: bash
+        env:
+          GC_THREADS: "0"
+          LC_ALL: C
+        run: |
+          file="$RUNNER_TEMP/arena-mathlib.ndjson"
+          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          lscpu
+          if ! perf --version; then
+            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)" || echo "perf unavailable"
+          fi
+          if command -v perf && perf stat -e instructions:u true 2>&1 | grep -Eq '[0-9]+ +instructions:u'; then
+            taskset -c "$core" perf stat --no-big-num -e instructions:u -- ./build/alien "$file" 2>&1 | tee native.log
+          else
+            echo "Hardware counter unavailable. The following run measures wall time and peak RSS."
+            taskset -c "$core" /usr/bin/time -v ./build/alien "$file" 2>&1 | tee native.log
+          fi
+          grep -F 'checked 721845 declarations (739167 constants), 0 failed' native.log
+      - name: Count simulated instructions if the runner lacks a PMU
+        shell: bash
+        env:
+          GC_THREADS: "0"
+          LC_ALL: C
+        run: |
+          if grep -q 'instructions:u' native.log; then exit 0; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y valgrind
+          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          taskset -c "$core" valgrind --tool=cachegrind --cachegrind-out-file="$RUNNER_TEMP/mathlib.cg" \
+            ./build/alien "$RUNNER_TEMP/arena-mathlib.ndjson" 2>&1 | tee simulated.log
+          grep -F 'checked 721845 declarations (739167 constants), 0 failed' simulated.log
