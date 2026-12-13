@@ -7,7 +7,7 @@
   (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
   (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-expression-p #:app-fn #:binder-body #:binder-dom
     #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr
-    #:expr-hash #:get-app-num-args #:lam #:lam-expression-p #:lam-p #:let-e #:let-e-body #:let-e-p #:let-e-type
+    #:expr-hash #:get-app-num-args #:lam #:lam-expression-p #:let-e #:let-e-body #:let-e-type
     #:let-e-val #:natlit #:pi-p #:proj #:proj-idx #:proj-sname #:proj-struct #:shared-spine-p
     #:sort-level #:strlit #:truly-the)
   (:import-from #:alien/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams
@@ -29,7 +29,7 @@
     #:vproj-idx #:vproj-sname #:vproj-struct #:vsort-level #:with-args)
   (:import-from #:alien/src/nbe/eval #:agree #:apply-vec #:closed-expr-hash #:const-type #:do-proj #:env-prefix
     #:ev #:ev-closed-memo #:ev-memo #:ev-open-memo #:force #:inst #:inst-pi #:memo-expr-hash #:open-expr-hash
-    #:sub-prefix #:support #:trim #:uses-arg)
+    #:sub-prefix #:support #:uses-arg)
   (:import-from #:alien/src/nbe/whnf #:whnf)
   (:import-from #:alien/src/nbe/conv #:binder-local #:restoring-depth)
   (:export #:ensure-sort #:store-inferred #:subst-locals))
@@ -352,7 +352,7 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
             (stat :iproj-hit)
             (svref vec (+ row 5))))))))
 
-(declaim (ftype (function (env sub app t) val) infer-open-app-miss))
+(declaim (ftype (function (env sub app t fixnum) val) infer-open-app-miss))
 
 (declaim (inline infer-open-app))
 (defun infer-open-app (env sub e mode)
@@ -360,7 +360,7 @@ CHECK-PROBE and ONLY-PROBE are the corresponding table lookups."
   (declare (type env env) (type sub sub) (type app e))
   (let ((row (app-memo-index e)))
     (or (infer-row-type **app-memo** row env sub e mode)
-        (infer-open-app-miss env sub e mode))))
+        (infer-open-app-miss env sub e mode row))))
 
 (defmacro infer-open-memo (env sub e mode hash)
   "Check or infer open E; applications use their worker-local memo row."
@@ -585,6 +585,14 @@ intermediate domains."
         (consume-inference-spine env sub ty args start end :only cp op)))
   ty)
 
+(declaim (inline infer-spine-head))
+(defun infer-spine-head (env sub head mode redex first)
+  "Infer HEAD in MODE, consuming FIRST only for a checked lambda redex."
+  (if redex
+      (let ((lam (truly-the lam head)))
+        (infer-redex env sub (binder-dom lam) (binder-body lam) first))
+      (locally (declare (inline infer)) (infer env sub head mode))))
+
 (defun infer-app-long-spine (env sub e mode)
   "Infer a multi-argument spine through the shared argument stack."
   (declare (type env env) (type sub sub) (type app e))
@@ -592,10 +600,7 @@ intermediate domains."
     (multiple-value-bind (head offset) (collect-infer-arguments e args base end)
       (declare (fixnum offset))
       (let* ((redex (and (lam-expression-p head) (eq mode :check)))
-             (ty (if redex
-                (infer-redex env sub (binder-dom (truly-the lam head))
-                (binder-body (truly-the lam head)) (svref args offset))
-                (locally (declare (inline infer)) (infer env sub head mode))))
+             (ty (infer-spine-head env sub head mode redex (svref args offset)))
              (start (if redex (1+ offset) offset)))
         (infer-remaining-arguments env sub ty args start end mode)))))
 
@@ -618,10 +623,11 @@ intermediate domains."
             (binder-dom (truly-the lam f)) (binder-body (truly-the lam f)) a))
           (t (infer-unary-app env sub f a mode)))))
 
-(defun infer-open-app-miss (env sub e mode)
-  "Infer an open application's type on a row miss and record it in the row."
+(defun infer-open-app-miss (env sub e mode row)
+  "Fill the assigned ROW. Nested inference may replace the backing vector,
+so read the vector only after inferring the spine."
   (declare (type env env) (type sub sub) (type app e))
-  (let ((row (app-memo-index e)) (mark **scoped**))
+  (let ((mark **scoped**))
     (tick)
     (stat :infer-miss)
     (let* ((type (infer-app-spine env sub e mode)) (vec **app-memo**))
@@ -653,7 +659,7 @@ intermediate domains."
       (infer-open-put **infer-open** (open-expr-hash env sub e) e sub env mode entry)))
 
 (declaim (inline infer-const-expr infer-lambda-expr infer-pi-expr check-let-value infer-let-expr
-          infer-proj-expr infer-nonapplication inference-environment reuse-trimmed-type cache-inference-miss))
+          infer-proj-expr infer-nonapplication))
 (defun infer-const-expr (sub e check)
   "Look up a constant and instantiate its type after validating its universe arguments."
   (let ((constant (find-const (const-name e))) (levels (const-levels e)))
@@ -722,45 +728,16 @@ intermediate domains."
       (bvar (vtype (env-get env (bvar-idx e))))
       (t (kfail "unexpected term in a declaration")))))
 
-(defun inference-environment (env e closed)
-  "Select the empty or trimmed environment for a compound inference miss."
-  (cond (closed **empty-env**)
-        ((or (lam-p e) (pi-p e) (let-e-p e)) (trim env e))
-        (t env)))
-
-(defun reuse-trimmed-type (env raw sub e mode hash trimmed-hash)
-  "Reuse a memo under the trimmed environment, also caching it under RAW."
-  (declare (type (and fixnum unsigned-byte) hash trimmed-hash))
-  (let* ((entry (infer-open-get **infer-open** trimmed-hash e sub env :check))
-         (type (and entry (admit entry))))
-    (unless type
-      (when (eq mode :only)
-        (let ((only (infer-open-get **infer-open** trimmed-hash e sub env :only)))
-          (when only (setf entry only type (car only))))))
-    (when type (infer-open-put **infer-open** hash e sub raw mode entry))
-    type))
-
-(defun cache-inference-miss (ty env raw sub e mode closed hash trimmed-hash mark)
-  "Store TY with its universe scope and both raw and trimmed keys where needed."
-  (declare (type (and fixnum unsigned-byte) hash trimmed-hash) (fixnum mark))
-  (let ((entry (cons ty (when (and (eq mode :check) (/= **scoped** mark)) **uparams**))))
-    (cond (closed (infer-closed-put **infer-closed** hash e sub mode entry))
-          ((eq env raw) (infer-open-put **infer-open** hash e sub env mode entry))
-          (t
-           (infer-open-put **infer-open** trimmed-hash e sub env mode entry)
-           (infer-open-put **infer-open** hash e sub raw mode entry))))
-  ty)
-
 (defun infer-slow (env sub e mode closed hash)
-  "Infer non-application E on a raw memo miss."
+  "Infer non-application E once under its original key. Open syntax uses
+the actual environment. Only closed syntax can discard it here."
   (declare (type (and fixnum unsigned-byte) hash))
   (tick)
   (stat :infer-miss)
-  (let* ((raw env)
-         (env (inference-environment raw e closed))
-         (trimmed (and (not closed) (not (eq env raw))))
-         (trimmed-hash (if trimmed (open-expr-hash env sub e) hash))
-         (mark **scoped**))
-    (or (and trimmed (reuse-trimmed-type env raw sub e mode hash trimmed-hash))
-        (let ((type (infer-nonapplication env sub e mode)))
-          (cache-inference-miss type env raw sub e mode closed hash trimmed-hash mark)))))
+  (let* ((mark **scoped**)
+         (ty (infer-nonapplication (if closed **empty-env** env) sub e mode))
+         (scope (when (and (eq mode :check) (/= **scoped** mark)) **uparams**)))
+    (if closed
+        (infer-closed-put **infer-closed** hash e sub mode (cons ty scope))
+        (infer-open-put **infer-open** hash e sub env mode (cons ty scope)))
+    ty))

@@ -224,8 +224,13 @@ declarations that take longer than this many seconds.")
             (progn (set-nursery-size bytes) (funcall fn))
           (set-nursery-size old)))))
 
-;;; Bound the retained checking arena; begin a fresh session at the boundary.
-(defconstant +worker-arena-budget+ (ash 3 30))
+;;; The worker retains values and memo tables until a batch boundary.
+;;; Keep smaller inputs at the old 2 GiB budget. Long queues benefit from
+;;; fewer cold starts, but beyond 5 GiB the extra page faults are expensive.
+(defun worker-arena-budget (count)
+  "Allow 8 KiB per deferred declaration, bounded between 2 and 5 GiB."
+  (declare (type (and fixnum unsigned-byte) count))
+  (ash (max (ash 2 17) (min count (ash 5 17))) 13))
 
 (defun check-worker-item (item results next)
   "Check one positioned declaration and save any error in RESULTS outside the worker arena."
@@ -237,9 +242,9 @@ declarations that take longer than this many seconds.")
               (sb-vm:in-same-arena (results "worker diagnostic")
                 (copy-seq (the string msg))))))))
 
-(defun check-worker-batch (work results next arena progress completed start)
+(defun check-worker-batch (work results next arena budget progress completed start)
   "Check a batch starting at NEXT, stopping at the arena budget or end of WORK."
-  (declare (simple-vector work results) (fixnum next completed start))
+  (declare (simple-vector work results) (fixnum next budget completed start))
   (with-worker-state
     (loop for step of-type fixnum from 0
           while (< next (length work))
@@ -247,14 +252,14 @@ declarations that take longer than this many seconds.")
          (incf next)
          (when progress (report-progress (fx+ completed next) start))
       when (and arena (zerop (logand step 7))
-                (> (the sb-ext:word (sb-vm:arena-bytes-used arena)) +worker-arena-budget+))
+                (> (the sb-ext:word (sb-vm:arena-bytes-used arena)) budget))
         do (return))
     next))
 
-(defun check-worker-in-arena (arena work results progress completed start)
+(defun check-worker-in-arena (arena budget work results progress completed start)
   "Check WORK in ARENA, rewinding it between completed NbE sessions."
   (declare (type sb-vm:arena arena) (simple-vector work results)
-           (fixnum completed start))
+           (fixnum budget completed start))
   (let ((start-address (the (and fixnum unsigned-byte) (slot-value arena 'sb-vm::first-block)))
         (length (the (and fixnum unsigned-byte) (slot-value arena 'sb-vm::original-size))))
     (advise-huge-pages start-address length))
@@ -262,7 +267,7 @@ declarations that take longer than this many seconds.")
       (loop with next of-type fixnum = 0
         do (with-wide-support-batch
              (sb-vm:with-arena (arena)
-               (setf next (check-worker-batch work results next arena progress completed start))))
+               (setf next (check-worker-batch work results next arena budget progress completed start))))
            until (= next (length work))
             do (sb-sys:without-gcing (sb-vm:rewind-arena arena)))
     (sb-sys:without-gcing (sb-vm:destroy-arena arena))))
@@ -272,9 +277,10 @@ declarations that take longer than this many seconds.")
   (declare (simple-vector work) (fixnum completed start))
   (let* ((n (length work)) (results (make-array n :initial-element nil)))
     (if (> n 8192)
-        (let ((arena (sb-vm:new-arena (+ +worker-arena-budget+ (ash 1 25)) (ash 1 26) 256 :hidable t)))
-          (check-worker-in-arena arena work results progress completed start))
-        (check-worker-batch work results 0 nil progress completed start))
+        (let* ((budget (worker-arena-budget n))
+               (arena (sb-vm:new-arena (+ budget (ash 1 25)) (ash 1 26) 256 :hidable t)))
+          (check-worker-in-arena arena budget work results progress completed start))
+        (check-worker-batch work results 0 nil 0 progress completed start))
     results))
 
 ;;; The imported terms, names and declarations live as long as the run, so

@@ -119,6 +119,7 @@
                 (raw-info name levels &aux (info (kind-info raw-info +const-kind+)))) (:copier nil))
   (name nil :type name)
   (levels nil :type list))
+
 (defun permanent-copy (v)
   "A copy of the vector V that lives as long as the imported terms: in the
 import arena, which the collector does not trace (so a heap object that
