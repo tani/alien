@@ -28,5 +28,16 @@
           (and (zerop bad) (= 6 (length rules)))))
     (nbe-release)))
 
+(defun check-partial-export (path)
+  "Selecting just the six operations must not certify loops over unchecked declarations."
+  (let ((only '("Nat.div" "Nat.mod" "Nat.gcd" "Nat.land" "Nat.lor" "Nat.xor")))
+    (alien/src/cli/main::reset-state)
+    (unwind-protect
+        (multiple-value-bind (bad ok) (alien/src/cli/main::check-file path :only only :progress nil)
+          (assert (and (zerop bad) (= ok (length only))))
+          (assert (null (enabled-rules))))
+      (nbe-release))))
+
+(check-partial-export (first (uiop:command-line-arguments)))
 (unless (every #'identity (mapcar #'inspect-export (uiop:command-line-arguments)))
   (sb-ext:exit :code 1))

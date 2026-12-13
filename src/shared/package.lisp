@@ -71,7 +71,3 @@ about it are muffled."
       (let ((r `(the fixnum ,(first args))))
         (dolist (a (rest args) r)
           (setf r `(the fixnum (+ ,r (the fixnum ,a))))))))
-
-(defmacro while (test &body body)
-  "Evaluate BODY repeatedly while TEST is true."
-  `(loop (unless ,test (return)) ,@body))

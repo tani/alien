@@ -17,7 +17,7 @@
     #:mk-proj-head #:mk-sub #:nargs #:neutral-p #:rec-inducts-get #:rec-inducts-put #:rec-rules-get
     #:rec-rules-put #:stat #:tick #:val #:vapp #:vapp-args #:vapp-head #:vconst #:vconst-body #:vconst-delta
     #:vconst-hot #:vconst-rec-kind #:const-declaration #:vconst-levels #:vconst-name #:vkind #:vlocal
-    #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf #:vneu-wc #:vneu-wh #:vopen #:vproj #:vproj-idx
+    #:vlocal-value #:vnat #:vnat-n #:vneu #:vneu-uf #:vneu-wc #:vneu-wh #:vopen #:vproj-idx
     #:vproj-struct #:vstr #:vstr-s)
   (:import-from #:alien/src/nbe/eval #:apply-args #:apply-vec #:apply1 #:do-proj #:ev)
   (:export #:*derive-checking* #:const-body #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
