@@ -50,16 +50,36 @@ A reserved operation that fails its equation check is rejected. When
 `--only` or `--skip` leaves a prerequisite unchecked, dependent operations
 are typechecked without enabling the corresponding shortcut.
 
-For `div`, `mod`, `gcd`, `land`, `lor` and `xor`, the checker recognizes the
-fuel-based and well-founded implementations from Lean 4.36.0 and 4.29.1
-by SHA-256 of their computational dependency graphs. These fingerprints
-are trusted data. Unknown graphs and right shifts without verified division
-use ordinary reduction, which can be very expensive for large literals.
+For `div`, `mod`, `gcd`, `land`, `lor` and `xor`, the checker symbolically
+executes the checked body up to a fuel recursion and inspects its successor
+branch. It checks all required cases on rigid operands. Only operators
+already certified in the current environment can act as primitives.
+A recursive call must use the same recursor with the same motive, base,
+step and state representation, applied to the previous fuel and the
+expected smaller state. A fresh neutral represents the trailing proof.
+Forcing it, exceeding the search budget, or missing a case disables the
+shortcut. Ordinary reduction can be expensive for large literals.
 
-To inspect the fingerprints of a trusted export offline, run
-`sbcl --dynamic-space-size 16GB --script tools/primitive-digests.lisp Init.ndjson`.
-The tool only prints digests. Review the definitions and their dependencies
-before adding any new fingerprint to `src/inductive/primitive.lisp`.
+The initial fuel is the first operand plus one. With fuel `k+1 > a`,
+each recursive edge must have next state `a' < a`, so `k > a'`.
+This makes zero fuel unreachable. Division and modulus use `a-d` for
+`0 < d <= a`, Euclid uses `b % a` for positive `a`, and binary operations
+use `a / 2` for positive `a`. The latter also check the four low-bit cases.
+These induction schemas and the symbolic evaluator are trusted checker
+code. A new algorithm may require a new schema. Skipping or failing any
+earlier declaration disables these six shortcuts for the remaining input.
+
+Run the targeted regression suite with Lean 4.36.0 and SBCL:
+
+```sh
+leanexport Init -- Nat.pred Nat.add Nat.sub Nat.mul Nat.pow Nat.beq Nat.ble \
+  Nat.div Nat.mod Nat.gcd Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight > nat.ndjson
+python3 tests/nat_variants.py nat.ndjson
+```
+
+For other exports use `--claims-only` to skip the 4.36-specific helper
+mutations. The tests check installation of the shortcuts separately from
+the verdict on large and deliberately wrong equations.
 
 ## Checking Mathlib
 
@@ -73,7 +93,7 @@ git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mat
 build/alien Mathlib.ndjson
 ```
 
-## Single-core benchmark
+## Single-core benchmark before structural Nat verification
 
 [Alien `22dfec4`][optimized] verified all 721,845 declaration groups
 (739,167 constants) in the [Lean Kernel Arena Mathlib export][arena-mathlib].
@@ -150,6 +170,11 @@ make profile-std STD=Std.ndjson
 declarations from a Std export and checks that each mutation is rejected.
 `make profile-std` writes an SBCL CPU profile to `out/alien-std.sprof.txt`.
 
+For statistics on speculative comparisons in the inductive checker,
+run `ALIEN_SPECLOG=trials.jsonl build/alien Std.ndjson` and then
+`python3 tools/speclog.py Std=trials.jsonl`. Regular checks use the
+argument budgets without allocating the diagnostic table.
+
 ## Lean Kernel Arena
 
 The [Lean Kernel Arena](https://arena.lean-lang.org/) provides reference
@@ -170,7 +195,9 @@ and passes the Arena's `$IN` filename directly to `build/alien`.
 
 The [CI workflow](.github/workflows/ci.yml) builds on x86-64 Linux and
 checks local fixtures, CLI exit statuses, Std mutations, and the complete
-downloadable accept/reject suite from Arena round 2026-09. It does not run
-the full Mathlib export or measure instructions on the Arena's runner.
+downloadable accept/reject suite from Arena round 2026-09. It also checks
+the Lean 4.34.1 Reachability export against the Arena input checksum and
+runs the checker with the 220-second limit. The full Mathlib benchmark
+runs separately.
 
 [arena-branch]: https://github.com/tani/lean-kernel-arena/tree/add-alien-checker
