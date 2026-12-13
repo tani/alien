@@ -19,7 +19,8 @@
     #:pi-p #:proj #:proj-idx #:proj-p #:proj-sname #:proj-struct #:sort-level #:sort-p #:stab #:stab-clear
     #:stab-get #:stab-put #:strlit #:strlit-p #:strlit-val #:with-memo)
   (:import-from #:alien/src/shared/env #:cinfo-added #:cinfo-ctors #:cinfo-has-value-p #:cinfo-hints
-    #:cinfo-induct #:cinfo-k #:cinfo-kind #:cinfo-lparams #:cinfo-name #:cinfo-nfields #:cinfo-nindices
+    #:cinfo-induct #:cinfo-k #:cinfo-kind #:cinfo-lparams #:cinfo-name #:cinfo-native-nat-op #:cinfo-nfields
+    #:cinfo-nindices
     #:cinfo-nminors #:cinfo-nmotives #:cinfo-nparams #:cinfo-quot-kind #:cinfo-result-level #:cinfo-rules
     #:cinfo-trial-runs #:cinfo-trial-visits #:cinfo-trial-wins #:cinfo-type #:cinfo-value #:find-const #:get-const
     #:is-structure-like #:rec-rule-ctor #:rec-rule-nfields #:rec-rule-rhs)
@@ -1283,7 +1284,7 @@ materialising its constructor arguments."
   "Expand definition unfolding, literal arithmetic and suspension inside RUN-HEAD."
   `(cond ((and (eq mode :ctor) ,c (cinfo-has-value-p ,c)
            (= (length (cinfo-lparams ,c)) (length (const-levels e))))
-          (when (and (name-nat-op (const-name e)) (= (length stack) 2))
+          (when (and (cinfo-native-nat-op ,c) (= (length stack) 2))
             (let ((v (reduce-nat (materialize-head-state base base-env base-rest e env stack))))
               (when v (return-from run-head v))))
           (moved)
@@ -1410,17 +1411,22 @@ and the result is a SUSP when it is again an application of a definition."
       (:pow (when (and (<= y (expt 2 24)) (<= (* (integer-length x) y) (expt 2 26)))
              (mk-natlit (expt x y)))))))
 
+(defun native-nat-operation (f)
+  "Return F's verified binary Nat operation when its declaration is visible."
+  (when (and (const-p f) (name-nat-op (const-name f)) (null (const-levels f)))
+    (let ((c (find-const (const-name f))))
+      (when c (cinfo-native-nat-op c)))))
+
 (defun reduce-nat-binary (e)
-  "Reduce a binary Nat operation after exposing both arguments from left to right."
-  (let ((f (app-fn (app-fn e))))
-    (when (const-p f)
-      (let ((op (name-nat-op (const-name f))))
-        (when (and op (not (eq op :succ)))
-          (let ((a (whnf (app-arg (app-fn e)))))
-            (when (nat-lit-ext-p a)
-              (let ((b (whnf (app-arg e))))
-                (when (nat-lit-ext-p b)
-                (reduce-nat-primitive op (nat-lit-ext-val a) (nat-lit-ext-val b)))))))))))
+  "Reduce a verified binary Nat operation on two exposed literals."
+  (let* ((left (app-fn e))
+         (op (native-nat-operation (app-fn left))))
+    (when op
+      (let ((a (whnf (app-arg left))))
+        (when (nat-lit-ext-p a)
+          (let ((b (whnf (app-arg e))))
+            (when (nat-lit-ext-p b)
+              (reduce-nat-primitive op (nat-lit-ext-val a) (nat-lit-ext-val b)))))))))
 
 (defun reduce-nat (e)
   "Literal arithmetic: E is Nat.succ or a binary Nat operation applied to

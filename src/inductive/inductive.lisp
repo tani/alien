@@ -1,7 +1,7 @@
 (defpackage #:alien/src/inductive/inductive
   (:use #:common-lisp)
   (:import-from #:alien/src/shared/package #:fx+ #:kfail)
-  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name #:name-append-index #:name-decl
+  (:import-from #:alien/src/shared/name #:*anonymous* #:*name-counter* #:mk-name #:name #:name-append-index #:name-decl
     #:name-replace-prefix #:name-to-string)
   (:import-from #:alien/src/shared/level #:*level-zero* #:level-a #:level-equiv #:level-geq #:level-not-zero-p
     #:level-param-p #:level-zero-p #:mk-param)
@@ -42,6 +42,7 @@
   (params #() :type simple-vector)      ; param fvars
   (ind-consts #() :type simple-vector)  ; const exprs
   (nindices #() :type simple-vector)    ; of fixnum
+  (aux-declarations nil :type list)
   result-level is-not-zero elim-level k-target
   (rec-infos #() :type simple-vector))
 
@@ -577,11 +578,16 @@
       (nested-aux-constructor jname aux-name (get-const name) levels np args as))
     (cinfo-ctors info)))
 
+(defun fresh-nested-name (ns)
+  "Allocate a name that cannot occur in the imported DAG, even in projection metadata."
+  (let ((first *name-counter*))
+    (loop for name = (mk-name (ns-prefix ns) (format nil "_nested_~D" (incf (ns-counter ns))))
+      when (> *name-counter* first) return name)))
+
 (defun register-nested-type (ns jname iname levels np args as)
   "Create one nested auxiliary type and return its replacement when requested."
   (let* ((info (get-const jname))
-         (aux-name (mk-name (ns-prefix ns)
-                (format nil "_nested_~D" (incf (ns-counter ns)))))
+         (aux-name (fresh-nested-name ns))
          (type (nested-aux-type info levels np args as))
          (key (mk-app-vec (mk-const jname levels) args 0 np)))
     (setf (ns-aux ns) (append (ns-aux ns) (list (cons key aux-name))))
@@ -682,14 +688,28 @@
         (setf ty (binder-body ty))))
     (nreverse as)))
 
+(defun close-constructor-parameters (type params body)
+  "Close BODY over PARAMS with the exported domains, including dependencies on earlier parameters."
+  (declare (simple-vector params))
+  (let ((prefix nil) (result (abstract-fvars body params)))
+    (dotimes (i (length params))
+      (push type prefix)
+      (setf type (binder-body type)))
+    (dolist (binder prefix result)
+      (setf result (mk-pi (binder-dom binder) result (binder-bname binder) (binder-bi binder))))))
+
 (defun elim-nested-constructor (ns as asv nparams ctor)
-  "Replace nested applications throughout one constructor signature."
-  (let* ((type (instantiate-pi-params (cdr ctor) nparams asv))
-         (type (replace-pre type
-                (lambda (e d)
-                (declare (ignore d))
-                (ns-replace-if-nested ns as e)))))
-    (cons (car ctor) (mk-pi-fvars as type))))
+  "Only rewrite the body below the constructor's own parameter telescope."
+  (let ((body (instantiate-pi-params (cdr ctor) nparams asv)) (changed nil))
+    (flet ((rewrite (e depth)
+             (declare (ignore depth))
+             (let ((replacement (ns-replace-if-nested ns as e)))
+               (when replacement (setf changed t))
+               replacement)))
+      (let ((result (replace-pre body #'rewrite)))
+        (if changed
+          (cons (car ctor) (close-constructor-parameters (cdr ctor) asv result))
+          ctor)))))
 
 (defun elim-nested-type (ns as asv nparams i)
   "Replace nested applications throughout extended block type I."
@@ -912,6 +932,12 @@
     (cinfo-ctors c) (mapcar #'car (itype-ctors it))
     (cinfo-is-rec c) is-rec))
 
+(defun register-aux-declaration (st name declaration)
+  "Install a temporary declaration and remember its binding for cleanup."
+  (when (name-decl name) (kfail "auxiliary declaration name clash"))
+  (push name (ist-aux-declarations st))
+  (setf (name-decl name) declaration))
+
 (defun register-extended-type (st types it i is-rec is-reflexive)
   "Make one original or auxiliary inductive type visible during checking."
   (declare (ind-state st) (list types) (fixnum i))
@@ -922,7 +948,7 @@
               (make-cinfo :kind :induct :name (itype-name it)
                 :type (itype-type it)))))
     (unless exported
-      (setf (name-decl (itype-name it)) c))
+      (register-aux-declaration st (itype-name it) c))
     (setf (cinfo-result-level c) (ist-result-level st))
     (if exported
       (check-exported-type-info st c i ntypes is-rec is-reflexive)
@@ -930,13 +956,22 @@
         st c it i (ist-lparams st) (ist-nparams st) is-rec))
     (setf (cinfo-added c) t)))
 
-(defun register-inductive-types (st types)
-  "Check and temporarily register original and nested inductive types."
+(defun check-nested-applications (st aux)
+  "Check each erased parameter application in the original scope, before installing auxiliaries."
+  ;; An indexed family applied to its parameters can still have a Pi type.
+  (dolist (entry aux)
+    (infer (instantiate-rev (car entry) (ist-params st)) nil)))
+
+(defun register-inductive-types (st types aux)
+  "Expose the original family, check the nested applications, then expose auxiliary types."
+  (declare (list types aux))
   (let ((is-rec (block-is-rec st))
-        (is-reflexive (block-is-reflexive st)))
+        (is-reflexive (block-is-reflexive st))
+        (ntypes (length types)))
     (loop for it across (ist-types st)
       for i of-type fixnum from 0
-      do (register-extended-type st types it i is-rec is-reflexive))))
+      do (when (= i ntypes) (check-nested-applications st aux))
+         (register-extended-type st types it i is-rec is-reflexive))))
 
 (defun constructor-field-count (type nparams)
   "Count constructor fields after shared parameters."
@@ -960,8 +995,7 @@
       (let ((c (make-cinfo :kind :ctor :name name :type type
                 :lparams (ist-lparams st) :induct (itype-name it) :cidx ci
                 :nparams (ist-nparams st) :nfields nfields)))
-        (when (name-decl name) (kfail "aux constructor name clash"))
-        (setf (name-decl name) c)))))
+        (register-aux-declaration st name c)))))
 
 (defun register-inductive-constructors (st ntypes)
   "Check and temporarily register every original and auxiliary constructor."
@@ -973,10 +1007,10 @@
          do (register-extended-constructor
               st it ci name type (< i ntypes)))))
 
-(defun prepare-inductive-state (st types)
+(defun prepare-inductive-state (st types aux)
   "Check signatures, register types, and validate constructors."
   (check-inductive-types st)
-  (register-inductive-types st types)
+  (register-inductive-types st types aux)
   (check-constructors st))
 
 (defun auxiliary-recursor-name (first-name idx)
@@ -1040,14 +1074,10 @@
           (compare-generated-recursors st gen final-names exported
             orig-names aux aux-rec-map aux-ctor-map))))))
 
-(defun remove-aux-declarations (st ntypes)
-  "Remove all temporary nested type and constructor declarations."
-  (declare (ind-state st) (fixnum ntypes))
-  (loop for i from ntypes below (length (ist-types st))
-    do (let ((it (svref (ist-types st) i)))
-         (setf (name-decl (itype-name it)) nil)
-         (dolist (ctor (itype-ctors it))
-           (setf (name-decl (car ctor)) nil)))))
+(defun remove-aux-declarations (st)
+  "Remove the temporary declarations that were installed during checking."
+  (dolist (name (ist-aux-declarations st))
+    (setf (name-decl name) nil)))
 
 (defun check-extended-block (blk types ext orig-names aux)
   "Check an extended block, always removing its temporary declarations."
@@ -1056,13 +1086,13 @@
               (cinfo-nparams (first types)))))
     (unwind-protect
       (progn
-        (prepare-inductive-state st types)
+        (prepare-inductive-state st types aux)
         (register-inductive-constructors st (length types))
         (init-elim-level st)
         (init-k-target st)
         (mk-rec-infos st)
         (check-generated-recursors st blk orig-names aux))
-      (remove-aux-declarations st (length types)))))
+      (remove-aux-declarations st))))
 
 (defun check-inductive-block (blk)
   "Validate an exported inductive block and all generated recursors."

@@ -4,7 +4,7 @@
   (:import-from #:alien/src/shared/package #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration
     #:kernel-error #:kernel-error-message #:unsupported-export)
   (:import-from #:alien/src/shared/name #:*anonymous* #:*name-count* #:*name-counter* #:*name-table*
-    #:init-builtin-names #:name-decl #:name-to-string)
+    #:init-builtin-names #:name-decl #:name-nat-op #:name-to-string)
   (:import-from #:alien/src/shared/level #:*input-levels* #:*leq-cache* #:*level-table* #:*level-zero*
     #:*normalize-cache*)
   (:import-from #:alien/src/shared/expr #:*const-tab* #:*fvar-counter* #:*fvar-depth* #:*intern-perm*
@@ -20,6 +20,7 @@
     #:*g-whnf-cache* #:*global-const-type-cache* #:*global-const-value-cache* #:*infer-cache* #:*infer-only-cache*
     #:*lparams* #:*materialize-cache* #:*occurs-cache* #:*prefix-cache* #:*rec-rhs-cache* #:*scope-tokens*
     #:*whnf-cache* #:*whnf-core-cache* #:make-materialize-cache #:reset-tc-caches)
+  (:import-from #:alien/src/inductive/nat #:certify-nat-operation)
   (:import-from #:alien/src/inductive/check #:check-special-decl #:mark-added)
   (:import-from #:alien/src/io/ndjson #:load-ndjson #:reset-keys)
   (:import-from #:alien/src/io/profile #:call-with-profiling #:write-perf-map)
@@ -53,21 +54,28 @@
   "Whether C needs the inductive or quotient checker rather than NbE."
   (member (cinfo-kind c) '(:induct :quot)))
 
+(defun binary-nat-candidate-p (c)
+  "Identify reserved arithmetic names without granting any reduction rules."
+  (let ((op (name-nat-op (cinfo-name c))))
+    (and op (not (eq op :succ)))))
+
+(defun check-and-certify (c)
+  "Check C in the preceding environment, then verify any native equations before publication."
+  (let ((special (special-declaration-p c)) (native (binary-nat-candidate-p c)))
+    (unless special (check-ordinary c))
+    (when (or special native)
+      (let ((*intern-perm* nil) (*fvar-depth* 0))
+        (reset-tc-caches)
+        (reset-temp-tab)
+        (when special (check-special-decl c))
+        (when native (certify-nat-operation c))))))
+
 (defun check-decl-result (c)
   "Check C; return NIL when it is accepted, else the error message."
-  (let ((special (special-declaration-p c)))
-    (handler-case
-        (progn
-          (if special
-              (let ((*intern-perm* nil) (*fvar-depth* 0))
-                (reset-tc-caches)
-                (reset-temp-tab)
-                (check-special-decl c))
-              (check-ordinary c))
-          nil)
-      (kernel-error (e)
-        (when special (setf *scope-tokens* (make-hash-table :test 'equal)))
-        (kernel-error-message e)))))
+  (handler-case (progn (check-and-certify c) nil)
+    (kernel-error (e)
+      (setf *scope-tokens* (make-hash-table :test 'equal))
+      (kernel-error-message e))))
 
 (defun report-error (c msg)
   "Print the rejection message MSG with C's declaration name."
@@ -301,25 +309,40 @@ declarations that take longer than this many seconds.")
   (or (<= pos skip)
       (and only-names (not (gethash (name-to-string (cinfo-name c)) only-names)))))
 
+(defun sequential-prefix (decls verbose)
+  "Check every dependency of a native candidate in order before batching ordinary declarations."
+  (declare (list decls))
+  (if (or verbose (<= (length decls) 8192))
+      most-positive-fixnum
+      (loop with last of-type fixnum = 0
+        for c in decls for pos of-type fixnum from 1
+        when (binary-nat-candidate-p c) do (setf last pos)
+        finally (return last))))
+
+(defun defer-declaration (c pos work)
+  "Make C visible and retain its position so the worker can hide later declarations."
+  (mark-added c)
+  (acons pos c work))
+
 (defun scan-declarations (decls only-names limit skip verbose progress start)
   "Check declarations in order, deferring the ordinary ones on large inputs."
   (declare (list decls) (type (or null fixnum) limit) (fixnum skip start))
-  (let ((batch-ordinary (and (> (length decls) 8192) (not verbose)))
+  (let ((prefix (sequential-prefix decls verbose))
         (ok 0) (bad 0) (constants 0) (work '()))
-    (declare (fixnum ok bad constants))
+    (declare (fixnum prefix ok bad constants))
     (loop for c in decls for pos of-type fixnum from 1
           while (or (null limit) (<= pos limit))
       do (set-decl-pos c pos)
          (cond
            ((skipped-declaration-p c pos skip only-names) (mark-added c))
-           ((and batch-ordinary (not (special-declaration-p c)))
+           ((and (> pos prefix) (not (special-declaration-p c)))
             (incf constants (decl-count c))
-            (mark-added c)
-            (push (cons pos c) work))
+            (setf work (defer-declaration c pos work)))
            (t
             (incf constants (decl-count c))
             (if (check-one c :verbose verbose) (incf ok) (incf bad))
-            (when progress (report-progress (fx+ ok bad) start)))))
+            (when progress (report-progress (fx+ ok bad) start))))
+         (when (= pos prefix) (nbe-release)))
     (values work constants ok bad)))
 
 (defun check-batched-declarations (work progress ok bad start)

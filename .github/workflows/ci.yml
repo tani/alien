@@ -49,6 +49,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/std"
           elan run --install leanprover/lean4:v4.36.0 leanexport Std > "$RUNNER_TEMP/std/Std.ndjson"
 
+      - name: Check the complete Std export
+        run: build/alien "$RUNNER_TEMP/std/Std.ndjson"
+
+      - name: Check Nat.mul with its dependencies skipped
+        run: build/alien --only Nat.mul "$RUNNER_TEMP/std/Std.ndjson"
+
       - name: Run deterministic mutations
         run: make mutate STD="$RUNNER_TEMP/std/Std.ndjson"
 
