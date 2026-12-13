@@ -1,4 +1,4 @@
-name: Check Mathlib and compare instructions on ARM64
+name: Compare file-backed and anonymous import arenas
 on:
   push:
     branches: [arena/mathlib-instructions]
@@ -68,7 +68,7 @@ jobs:
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
       - name: Build checkers with the pinned SBCL
         run: |
-          git worktree add --detach "$RUNNER_TEMP/baseline" cc41e889ac7517d1284d40a811d3018bedef40c4
+          git worktree add --detach "$RUNNER_TEMP/baseline" 92945503cb5a5b665a3be22d947c8a9c2448ca4f
           nix develop -c make -C "$RUNNER_TEMP/baseline" build
           nix develop -c make fixtures 2>&1 | tee "$RUNNER_TEMP/alien-build.log"
           if grep -Ei '^WARNING:|^;[[:space:]]*(caught[[:space:]]+(style-warning|warning|error)|note([:[:space:]]|$))' \
@@ -87,6 +87,8 @@ jobs:
           cd "$RUNNER_TEMP"
           zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
           echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
+          rm arena-mathlib.ndjson.zst
+          df -h .
           free -h
           cat >measure <<'SH'
           #!/bin/bash
@@ -95,7 +97,7 @@ jobs:
           echo "Measuring $* on CPU $core"
           # Drop privileges before running the measured program.
           /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
-            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C TMPDIR="$RUNNER_TEMP" \
             "$@" "$RUNNER_TEMP/arena-mathlib.ndjson"
           SH
           chmod +x measure
@@ -139,8 +141,10 @@ jobs:
               for name, (count, peak) in readings.items():
                   print(f"| {name} | {count:,} | {peak / 2**20:.3f} |", file=f)
           print(readings)
+          assert "file-backed import arena:" in Path("candidate.log").read_text()
           assert readings["candidate"][0] <= 300_000_000_000
-          assert readings["candidate"][0] < min(readings["baseline"][0], readings["nano"][0])
+          assert readings["candidate"][0] < readings["nano"][0]
+          assert readings["candidate"][1] < readings["baseline"][1]
           PY
 
   mathlib-x86:
@@ -167,19 +171,37 @@ jobs:
           cd "$RUNNER_TEMP"
           zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
           echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
+          rm arena-mathlib.ndjson.zst
+          df -h .
+          export TMPDIR="$RUNNER_TEMP"
           core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
           if ! perf --version; then
             sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)" || echo "perf unavailable"
           fi
           if sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true 2>&1 | tee counter.log | grep -Eq '[0-9]+ +instructions:u'; then
             /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
-              setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
+              setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C TMPDIR="$RUNNER_TEMP" \
               "$GITHUB_WORKSPACE/build/alien" arena-mathlib.ndjson 2>&1 | tee native.log
           else
             cat counter.log
             /usr/bin/time -v taskset -c "$core" "$GITHUB_WORKSPACE/build/alien" arena-mathlib.ndjson 2>&1 | tee native.log
           fi
           grep -F 'checked 721845 declarations (739167 constants), 0 failed' native.log
+          grep -F "file-backed import arena:" native.log
+
+      - name: Verify with a 12 GiB cgroup and no swap
+        if: success()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          if test -f /sys/fs/cgroup/cgroup.controllers && test -d /run/systemd/system; then
+            core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+            sudo systemd-run --wait --pipe --uid="$(id -u)" --gid="$(id -g)" \
+              -p MemoryMax=12G -p MemorySwapMax=0 --setenv=TMPDIR="$RUNNER_TEMP" --setenv=GC_THREADS=0 \
+              /usr/bin/time -v /usr/bin/taskset -c "$core" "$GITHUB_WORKSPACE/build/alien" \
+              "$RUNNER_TEMP/arena-mathlib.ndjson" 2>&1 | tee limited.log
+            grep -F 'checked 721845 declarations (739167 constants), 0 failed' limited.log
+          fi
 
   test:
     name: x86-64 correctness
