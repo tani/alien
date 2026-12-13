@@ -75,36 +75,67 @@ build/alien Mathlib.ndjson
 
 ## Single-core benchmark
 
-Both checkers verified the same [Lean Kernel Arena Mathlib export][arena-mathlib]
-in one single-threaded run each on the same ARM64 Linux core. Both checked
-739,167 constants with no failures. `perf stat -e instructions:u` counted
-retired user-space instructions from startup through import and verification.
-[nano-lean main `c0b4239`][nano-main] was built with the Arena's [PGO script][nano-pgo]
-and ran with `--no-cache --import-threads 1 -j 1`. Both processes ran under a
-12,000,000,000-byte cgroup memory limit with no swap. These are local
-measurements, not results from the Arena's x86-64 runner.
-
-[arena-mathlib]: https://github.com/leanprover/lean-kernel-arena/blob/215fcdc44eb1cbb871a580e2221575608044eb18/tests/mathlib.yaml
-[nano-main]: https://github.com/sdiehl/nano-lean/commit/c0b4239d0ab38f9e2bbaad3ef1cd75a782c98c03
-[nano-pgo]: https://github.com/sdiehl/nano-lean/blob/c0b4239d0ab38f9e2bbaad3ef1cd75a782c98c03/scripts/pgo.sh
+[Alien `22dfec4`][optimized] verified all 721,845 declaration groups
+(739,167 constants) in the [Lean Kernel Arena Mathlib export][arena-mathlib].
+The [paired run][paired] used one core of an Arm Neoverse-N2 on Linux ARM64
+with SBCL 2.6.4. Each checker ran once on the same file and core. The command
+`perf stat -e instructions:u` counted user instructions for startup, import
+and checking, including the small `setpriv` and `env` wrappers used to run
+the checkers as the unprivileged runner user. nano-lean used its release
+PGO script and ran with caching disabled and one thread for each phase.
 
 | Checker | Instructions (billions) | Wall time | Peak RSS |
 | --- | ---: | ---: | ---: |
-| Alien | 323.003 | 90.07 s | 10.76 GiB |
-| nano-lean main `c0b4239` | 338.495 | 68.26 s | 5.04 GiB |
+| Alien `22dfec4` | 299.565 | 189.90 s | 14.35 GiB |
+| [Alien `cc41e88`][baseline] | 324.051 | 148.17 s | 12.32 GiB |
+| [nano-lean 0.4.7][nano-release] | 337.113 | 103.09 s | 5.03 GiB |
 
-Alien retired 4.58% fewer instructions; nano-lean finished sooner and used less memory.
-Alien's cgroup peaked at 11.55 GB (11,548,950,528 bytes), with no OOM events.
-The previous Alien revision on the same core, under a 16 GB cap, retired
-310.255G instructions at 13.90 GiB peak RSS.
+Alien retired 7.56% fewer instructions than `cc41e88` and 11.14% fewer than
+nano-lean. Wall time increased by about 42 s over the previous Alien run.
+The runner recorded 183,404 major page faults for the optimized binary
+and 283 for the baseline. The margin below 300 billion instructions was
+0.435 billion in this run. Counts can vary across builds and hosts.
 
-[Alien `76b6f97` passed full Mathlib on Arena's x86-64 runner][arena-alien-run]
-with peak RSS of 13.08 GiB. The local ARM64 result does not establish the
-current revision's x86-64 peak.
-Arena marks full Mathlib `skip-on-ci`, so a correctness CI pass is not
-evidence of full Mathlib fitting on the benchmark runner.
+The checker reuses the inferred types of shared application prefixes
+and specializes evaluation of constant-headed applications. Most
+application nodes store the arity and memo row token in a single slot.
 
-[arena-alien-run]: https://github.com/leanprover/lean-kernel-arena/actions/runs/47503897364/job/145624064039
+The worker retains values across declarations and resets its memo tables
+between batches. The budget scales from 2 to 5 GiB with the number of
+queued declarations. It excludes the imported terms and the Lisp heap.
+A declaration can take the worker past its budget.
+
+The [x86-64 check][x86-check] verified the same file in 139.60 s with
+14.40 GiB peak RSS. That runner did not expose the hardware instruction
+counter. Both runs used more memory than the [earlier 12 GB
+configuration][low-memory].
+
+[arena-mathlib]: https://github.com/leanprover/lean-kernel-arena/blob/215fcdc44eb1cbb871a580e2221575608044eb18/tests/mathlib.yaml
+[low-memory]: https://github.com/tani/alien/tree/13cd627417c91985ff593a705c3945602a09f19d#single-core-benchmark
+[optimized]: https://github.com/tani/alien/commit/22dfec4d739d79f1076c34ef45c47e3421c58085
+[baseline]: https://github.com/tani/alien/commit/cc41e889ac7517d1284d40a811d3018bedef40c4
+[paired]: https://github.com/tani/alien/actions/runs/49092318295/job/151011445024
+[x86-check]: https://github.com/tani/alien/actions/runs/49092318295/job/151011444987
+[nano-release]: https://github.com/sdiehl/nano-lean/tree/e2ebd9740da8b5e83b4acae5ab4323d4652c1087
+
+To repeat the comparison on a Linux host with user access to the hardware
+counters, run the following from the Alien checkout after preparing
+`Mathlib.ndjson` as above. Select one available CPU for all runs.
+
+```sh
+echo 'f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  Mathlib.ndjson' | sha256sum -c -
+nix develop -c make build
+git worktree add --detach baseline cc41e889ac7517d1284d40a811d3018bedef40c4
+nix develop -c make -C baseline build
+git clone --depth 1 --branch v0.4.7 https://github.com/sdiehl/nano-lean.git nano-lean
+(cd nano-lean && scripts/pgo.sh)
+core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+export GC_THREADS=0 LC_ALL=C
+taskset -c "$core" perf stat --no-big-num -e instructions:u -- build/alien Mathlib.ndjson
+taskset -c "$core" perf stat --no-big-num -e instructions:u -- baseline/build/alien Mathlib.ndjson
+taskset -c "$core" perf stat --no-big-num -e instructions:u -- \
+  nano-lean/target/release/nl-fast --no-cache -q --import-threads 1 -j 1 Mathlib.ndjson
+```
 
 ## Development
 
