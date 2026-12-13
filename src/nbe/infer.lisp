@@ -7,7 +7,7 @@
   (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
   (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-expression-p #:app-fn #:binder-body #:binder-dom
     #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr
-    #:expr-hash #:get-app-num-args #:lam #:lam-expression-p #:let-e #:let-e-body #:let-e-type
+    #:get-app-num-args #:lam #:lam-expression-p #:let-e #:let-e-body #:let-e-type
     #:let-e-val #:natlit #:pi-p #:proj #:proj-idx #:proj-sname #:proj-struct #:shared-spine-p
     #:sort-level #:strlit #:truly-the)
   (:import-from #:alien/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams

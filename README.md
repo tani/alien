@@ -93,7 +93,7 @@ git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mat
 build/alien Mathlib.ndjson
 ```
 
-## Single-core benchmark
+## Single-core benchmark before structural Nat verification
 
 [Alien `22dfec4`][optimized] verified all 721,845 declaration groups
 (739,167 constants) in the [Lean Kernel Arena Mathlib export][arena-mathlib].
@@ -170,6 +170,11 @@ make profile-std STD=Std.ndjson
 declarations from a Std export and checks that each mutation is rejected.
 `make profile-std` writes an SBCL CPU profile to `out/alien-std.sprof.txt`.
 
+For statistics on speculative comparisons in the inductive checker,
+run `ALIEN_SPECLOG=trials.jsonl build/alien Std.ndjson` and then
+`python3 tools/speclog.py Std=trials.jsonl`. Regular checks use the
+argument budgets without allocating the diagnostic table.
+
 ## Lean Kernel Arena
 
 The [Lean Kernel Arena](https://arena.lean-lang.org/) provides reference
@@ -190,7 +195,9 @@ and passes the Arena's `$IN` filename directly to `build/alien`.
 
 The [CI workflow](.github/workflows/ci.yml) builds on x86-64 Linux and
 checks local fixtures, CLI exit statuses, Std mutations, and the complete
-downloadable accept/reject suite from Arena round 2026-09. It does not run
-the full Mathlib export or measure instructions on the Arena's runner.
+downloadable accept/reject suite from Arena round 2026-09. It also checks
+the Lean 4.34.1 Reachability export against the Arena input checksum and
+runs the checker with the 220-second limit. The full Mathlib benchmark
+runs separately.
 
 [arena-branch]: https://github.com/tani/lean-kernel-arena/tree/add-alien-checker

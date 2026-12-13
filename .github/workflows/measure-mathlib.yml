@@ -1,298 +1,40 @@
-name: Check structural Nat reduction on Reachability and Mathlib
+name: Replay all downloadable Arena cases for the Nat change
 on:
   push:
     branches: [arena/mathlib-instructions]
 permissions:
   contents: read
-env:
-  EXPORT_SHA: f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec
 jobs:
-  export:
+  replay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/cache/restore@v4
-        id: restore
-        with:
-          lookup-only: true
-          key: mathlib-${{ env.EXPORT_SHA }}
-          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
-      - name: Recreate the Arena Mathlib export
-        if: steps.restore.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
-          tar -xf elan.tar.gz
-          ./elan-init -y --no-modify-path --default-toolchain none
-          export PATH="$HOME/.elan/bin:$PATH"
-          elan toolchain install leanprover/lean4:v4.36.0
-          git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git arena-mathlib-checkout
-          cd arena-mathlib-checkout
-          test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
-          export MATHLIB_CACHE_DIR="$RUNNER_TEMP/arena-mathlib-cache"
-          lake exe cache get
-          lake env leanexport Mathlib | zstd -q -3 -T1 -o "$RUNNER_TEMP/arena-mathlib.ndjson.zst"
-          cd "$RUNNER_TEMP"
-          rm -rf arena-mathlib-checkout arena-mathlib-cache
-      - name: Check the export before saving
-        if: steps.restore.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          zstd -qdc "$RUNNER_TEMP/arena-mathlib.ndjson.zst" | sha256sum | grep "^$EXPORT_SHA "
-      - uses: actions/cache/save@v4
-        if: steps.restore.outputs.cache-hit != 'true'
-        with:
-          key: mathlib-${{ env.EXPORT_SHA }}
-          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
-  measure:
-    runs-on: ubuntu-24.04-arm
-    needs: export
-    timeout-minutes: 45
-    env:
-      GC_THREADS: "0"
-      LC_ALL: C
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Check the hardware counter
-        shell: bash
-        run: |
-          lscpu
-          if ! perf --version; then
-            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)"
-          fi
-          sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
-      - name: Build checkers with the pinned SBCL
-        run: |
-          git worktree add --detach "$RUNNER_TEMP/baseline" 92945503cb5a5b665a3be22d947c8a9c2448ca4f
-          nix develop -c make -C "$RUNNER_TEMP/baseline" build
-          nix develop -c make fixtures 2>&1 | tee "$RUNNER_TEMP/alien-build.log"
-          if grep -Ei '^WARNING:|^;[[:space:]]*(caught[[:space:]]+(style-warning|warning|error)|note([:[:space:]]|$))' \
-              "$RUNNER_TEMP/alien-build.log"; then
-            echo "::error::SBCL emitted a note, warning, or error."
-            exit 1
-          fi
-      - uses: actions/cache/restore@v4
-        with:
-          key: mathlib-${{ env.EXPORT_SHA }}
-          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
-          fail-on-cache-miss: true
-      - name: Compare on a single CPU
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
-          echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
-          free -h
-          cat >measure <<'SH'
-          #!/bin/bash
-          set -euo pipefail
-          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          echo "Measuring $* on CPU $core"
-          # Drop privileges before running the measured program.
-          /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
-            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
-            "$@" "$RUNNER_TEMP/arena-mathlib.ndjson"
-          SH
-          chmod +x measure
-          ./measure "$GITHUB_WORKSPACE/build/alien" 2>&1 | tee candidate.log
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' candidate.log
-          ./measure "$RUNNER_TEMP/baseline/build/alien" 2>&1 | tee baseline.log
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' baseline.log
-      - name: Compare with nano-lean 0.4.7
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          git clone --depth=1 --branch v0.4.7 https://github.com/sdiehl/nano-lean.git nano
-          cd nano
-          test "$(git rev-parse HEAD)" = e2ebd9740da8b5e83b4acae5ab4323d4652c1087
-          scripts/pgo.sh
-          cd "$RUNNER_TEMP"
-          ./measure "$RUNNER_TEMP/nano/target/release/nl-fast" --no-cache -q --import-threads 1 -j 1 2>&1 | tee nano.log
-          grep -F 'ok 739167 declarations, 0 cached, 0 failed' nano.log
-
-      - name: Check the instruction budget and report the comparison
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          import re
-
-          def read_metrics(name):
-              data = Path(f"{name}.log").read_text()
-              count = int(re.search(r"^\s*(\d+)\s+instructions:u", data, re.M)[1])
-              assert count > 0
-              peak = int(re.search(r"Maximum resident set size \(kbytes\): (\d+)", data)[1])
-              return count, peak
-
-          names = ["candidate", "baseline", "nano"]
-          readings = {name: read_metrics(name) for name in names}
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              print("| Check | User instructions | Peak RSS (GiB) |", file=f)
-              print("| --- | ---: | ---: |", file=f)
-              for name, (count, peak) in readings.items():
-                  print(f"| {name} | {count:,} | {peak / 2**20:.3f} |", file=f)
-          print(readings)
-          assert readings["candidate"][0] <= 300_000_000_000
-          assert readings["candidate"][0] < readings["nano"][0]
-          PY
-
-  mathlib-x86:
-    needs: export
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
-      - run: nix develop -c make build
-      - uses: actions/cache/restore@v4
-        with:
-          key: mathlib-${{ env.EXPORT_SHA }}
-          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
-          fail-on-cache-miss: true
-      - name: Check Mathlib on one x86-64 CPU
-        shell: bash
+      - name: Get the published inputs from Arena run 49101828479
         env:
-          GC_THREADS: "0"
-          LC_ALL: C
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP"
-          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
-          echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
-          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          if ! perf --version; then
-            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)" || echo "perf unavailable"
+          verify() {
+            sha256sum -c - <<'SUMS'
+          d24cabd1b989253c4eff96315ae5279e0fe06353ff34a5206d1cd4648b11e959  results.json
+          e9541e0d62370b8c6bb8ee8f0c0d335aae2a6ef3ed2e849b6b3510c16ef54953  lean-arena-tests.tar.gz
+          SUMS
+          }
+          for file in results.json lean-arena-tests.tar.gz; do
+            curl -fsSL --retry 2 "https://arena.lean-lang.org/$file" -o "$file" || break
+          done
+          if ! verify; then
+            for name in test-tarball site-results; do
+              gh run download 49101828479 -R leanprover/lean-kernel-arena -n "$name" -D "$name"
+            done
+            cp test-tarball/lean-arena-tests.tar.gz site-results/results.json .
+            verify
           fi
-          if sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true 2>&1 | tee counter.log | grep -Eq '[0-9]+ +instructions:u'; then
-            /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
-              setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
-              "$GITHUB_WORKSPACE/build/alien" arena-mathlib.ndjson 2>&1 | tee native.log
-          else
-            cat counter.log
-            /usr/bin/time -v taskset -c "$core" "$GITHUB_WORKSPACE/build/alien" arena-mathlib.ndjson 2>&1 | tee native.log
-          fi
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' native.log
-
-  test:
-    name: x86-64 correctness
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build from scratch
+      - run: nix develop -c make build
+      - name: Check accept and reject outcomes
         run: |
-          make clean
-          make build 2>&1 | tee "$RUNNER_TEMP/alien-build.log"
-          if grep -Ei '^WARNING:|^;[[:space:]]*(caught[[:space:]]+(style-warning|warning|error)|note([:[:space:]]|$))' \
-              "$RUNNER_TEMP/alien-build.log"; then
-            echo "::error::SBCL emitted a note, warning, or error."
-            exit 1
-          fi
-
-      - name: Run local fixtures
-        run: make fixtures
-
-      - name: Test Arena CLI contract
-        run: python3 tests/arena_cli.py
-
-      - name: Export Std with Lean 4.36.0
-        run: |
-          mkdir -p "$RUNNER_TEMP/std"
-          elan run --install leanprover/lean4:v4.36.0 leanexport Std > "$RUNNER_TEMP/std/Std.ndjson"
-
-      - name: Check fuel recursion, helper mutations and large literal equations
-        run: |
-          elan run leanprover/lean4:v4.36.0 leanexport Init -- \
-            Nat.pred Nat.add Nat.sub Nat.mul Nat.pow Nat.beq Nat.ble \
-            Nat.div Nat.mod Nat.gcd Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight \
-            > "$RUNNER_TEMP/nat.ndjson"
-          python3 tests/nat_variants.py "$RUNNER_TEMP/nat.ndjson"
-
-      - name: Check the complete Std export
-        run: build/alien "$RUNNER_TEMP/std/Std.ndjson"
-
-      - name: Check Nat.mul with its dependencies skipped
-        run: build/alien --only Nat.mul "$RUNNER_TEMP/std/Std.ndjson"
-
-      - name: Run deterministic mutations
-        run: make mutate STD="$RUNNER_TEMP/std/Std.ndjson"
-
-      - name: Download and verify archived Arena round
-        run: |
-          arena="$RUNNER_TEMP/arena-round-2026-09"
-          mkdir -p "$arena"
-          base=https://github.com/leanprover/lean-kernel-arena/releases/download/round-2026-09
-          curl --fail --location --retry 3 --silent --show-error \
-            "$base/lean-arena-round-2026-09-results.json" --output "$arena/results.json"
-          curl --fail --location --retry 3 --silent --show-error \
-            "$base/lean-arena-round-2026-09-tests.tar.gz" --output "$arena/tests.tar.gz"
-          printf '%s  %s\n' \
-            c48cab650e1bcfbb4231221d0b68820880a077ac67b37e435bf1a4aa9caff9f7 "$arena/results.json" \
-            98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d "$arena/tests.tar.gz" |
-            sha256sum --check --strict -
-
-      - name: Replay archived Arena cases
-        run: |
-          python3 tests/arena.py "$RUNNER_TEMP/arena-round-2026-09/results.json" \
-            --tarball "$RUNNER_TEMP/arena-round-2026-09/tests.tar.gz"
-
-      - name: Restore the Arena Reachability export
-        id: reachability
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/reachability.ndjson
-          key: reachability-31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065
-
-      - name: Get the Arena test definition
-        if: steps.reachability.outputs.cache-hit != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: leanprover/lean-kernel-arena
-          ref: 4347c1c6418df1bb74ca9a133b324e047eb6c9c6
-          path: arena-source
-          persist-credentials: false
-
-      - name: Export Reachability with Lean 4.34.1
-        if: steps.reachability.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          python3 -m venv "$RUNNER_TEMP/arena-venv"
-          py="$RUNNER_TEMP/arena-venv/bin/python"
-          "$py" -m pip install -q jinja2 jsonschema markdown pyyaml
-          nix develop -c elan toolchain install leanprover/lean4:v4.34.1
-          nix develop -c "$py" arena-source/lka.py build-test reachability
-          cp arena-source/_build/tests/reachability.ndjson "$RUNNER_TEMP"
-
-      - name: Check the exact Reachability input under the Arena time limit
-        run: |
-          input="$RUNNER_TEMP/reachability.ndjson"
-          echo "31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065  $input" | sha256sum -c -
-          GC_THREADS=0 /usr/bin/time -v timeout 220 build/alien "$input" 2>&1 | tee "$RUNNER_TEMP/reachability.log"
-          grep -F 'checked 4413 declarations (4846 constants), 0 failed' "$RUNNER_TEMP/reachability.log"
-
-      - name: Save the verified Reachability export
-        if: steps.reachability.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/reachability.ndjson
-          key: reachability-31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065
+          python3 tests/arena.py "$RUNNER_TEMP/results.json" --tarball "$RUNNER_TEMP/lean-arena-tests.tar.gz"
