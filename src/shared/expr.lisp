@@ -1,7 +1,7 @@
 (defpackage #:alien/src/shared/expr
   (:use #:common-lisp)
   (:shadow #:pi #:sort)
-  (:import-from #:alien/src/shared/package #:generic-arithmetic #:kfail #:mix #:nat=)
+  (:import-from #:alien/src/shared/package #:*import-arena* #:generic-arithmetic #:kfail #:mix #:nat=)
   (:import-from #:alien/src/shared/name #:name #:name-hash #:name-to-string)
   (:import-from #:alien/src/shared/level #:level #:level-a #:level-has-param #:level-hash #:level-instantiate
     #:level-param-p #:level-to-string)
@@ -21,7 +21,8 @@
     #:make-subst-cache #:make-subst-tags #:mk-app #:mk-app-list #:mk-app-vec #:mk-binding-fvars #:mk-bvar
     #:mk-const #:mk-fvar #:mk-lam #:mk-lambda-fvars #:mk-let #:mk-local #:mk-natlit #:mk-pi #:mk-pi-fvars
     #:mk-proj #:mk-sort #:mk-strlit #:natlit #:natlit-p #:natlit-val #:pi #:pi-p #:proj #:proj-hash #:proj-idx
-    #:proj-p #:proj-sname #:proj-struct #:raw-app #:raw-lam #:raw-node #:raw-pi #:reset-temp-tab #:sort
+    #:permanent-copy #:shared-spine-p #:proj-p #:proj-sname #:proj-struct #:raw-app #:raw-lam
+    #:raw-node #:raw-pi #:reset-temp-tab #:sort
     #:sort-level #:sort-p #:stab #:stab-clear #:stab-get #:stab-put #:strlit #:strlit-p #:strlit-val
     #:to-character-string #:truly-the #:with-memo #:with-support))
 
@@ -46,7 +47,7 @@
 
 ;;; Every node keeps a four-bit kind, a 29-bit hash, its loose bound
 ;;; variable range (24 bits; Lean itself limits it to 20), its flags (4
-;;; bits) and, for binders, the binder info (2 bits) in one signed fixnum.
+;;; bits) and two bits for binder info or application reuse in one signed fixnum.
 
 (defconstant +bvr-limit+ (ash 1 24))
 (defconstant +bvar-kind+ 0)
@@ -118,15 +119,67 @@
                 (raw-info name levels &aux (info (kind-info raw-info +const-kind+)))) (:copier nil))
   (name nil :type name)
   (levels nil :type list))
+(defun permanent-copy (v)
+  "A copy of the vector V that lives as long as the imported terms: in the
+import arena, which the collector does not trace (so a heap object that
+only a term points to would be collected), or in the heap without one."
+  (declare (simple-vector v))
+  (let ((imp *import-arena*))
+    (if (typep imp 'sb-vm:arena)
+        ;; SBCL switches between an arena and the heap only.
+        (let ((cur (sb-vm::thread-current-arena)))
+          (sb-vm:unuse-arena)
+          (sb-vm:switch-to-arena imp)
+          (unwind-protect (copy-seq v)
+            (sb-vm:unuse-arena)
+            (when (sb-vm::arena-p cur) (sb-vm:switch-to-arena cur))))
+        (sb-vm:without-arena (copy-seq v)))))
+
+;; The arity and the worker's absolute row token share one slot. On 64-bit
+;; SBCL this saves 16 bytes per application after object alignment. Very
+;; large arities or tokens fall back to a pair with the same fixnum range.
+(defconstant +arity-bits+ 20)
+(defconstant +token-bits+ (- (integer-length most-positive-fixnum) +arity-bits+))
+
+(declaim (inline app-metadata-for))
+(defun app-metadata-for (arity token)
+  "Encode ARITY and TOKEN without truncating either field."
+  (declare (type (and fixnum unsigned-byte) arity token))
+  (if (and (typep arity '(unsigned-byte #.+arity-bits+))
+           (typep token '(unsigned-byte #.+token-bits+)))
+      (logior arity (ash token +arity-bits+))
+      (vector arity token)))
+
 (defstruct (app (:include expr)
                 (:constructor %mk-app
-                (raw-info fn arg arity &optional checked-type &aux (info (kind-info raw-info +app-kind+))))
+                (raw-info fn arg arity &optional checked-type
+                &aux (info (kind-info raw-info +app-kind+)) (metadata (app-metadata-for arity 0))))
                 (:copier nil))
   (fn nil :type expr)
   (arg nil :type expr)
-  (arity 1 :type fixnum :read-only t)
-  ;; An absolute dense-row token, never a pointer into a checking arena.
-  (cache-slot 0 :type (and fixnum unsigned-byte)))
+  (metadata 1 :type (or (and fixnum unsigned-byte) simple-vector)))
+
+(declaim (inline app-arity app-cache-slot))
+(defun app-arity (e)
+  "Return the argument count of E, independently of its worker token."
+  (let ((m (app-metadata e)))
+    (if (typep m 'fixnum) (ldb (byte #.+arity-bits+ 0) m) (the fixnum (svref m 0)))))
+
+(defun app-cache-slot (e)
+  "Read an absolute row token, never a pointer into the worker arena."
+  (let ((m (app-metadata e)))
+    (if (typep m 'fixnum) (ash m (- +arity-bits+)) (the fixnum (svref m 1)))))
+
+(declaim (inline (setf app-cache-slot)))
+(defun (setf app-cache-slot) (token e)
+  "Update E's row token while retaining its arity and allocation lifetime."
+  (declare (type (and fixnum unsigned-byte) token))
+  (let ((old (app-metadata e)))
+    (if (simple-vector-p old)
+        (setf (svref old 1) token)
+        (let ((m (app-metadata-for (app-arity e) token)))
+          (setf (app-metadata e) (if (simple-vector-p m) (permanent-copy m) m)))))
+  token)
 
 (declaim (ftype (function (t) (values fixnum &optional)) get-app-num-args)
          (inline get-app-num-args app-expression-p bvar-expression-p lam-expression-p))
@@ -431,6 +484,21 @@ there is none, put MAKE's value in the empty slot the search ended at."
        (when ,s (setf (expr-checked-type ,e) (the (and fixnum unsigned-byte) ,s)))
        ,e)))
 
+;; Bits 4 and 5 are binder annotations only on binders. On an application
+;; they count uses as a function in the imported DAG, saturating at two.
+;; This hint never participates in equality or in a cache key.
+(declaim (inline note-spine-use shared-spine-p))
+(defun note-spine-use (f info)
+  "Record one use of application F as a longer spine's prefix."
+  (declare (type app f) (fixnum info))
+  (unless (logbitp 5 info)
+    (setf (expr-info f) (the fixnum (+ info (ash 1 4))))))
+
+(defun shared-spine-p (prefix)
+  "Whether application PREFIX branches into at least two longer spines."
+  (declare (type app prefix))
+  (logbitp 5 (expr-info prefix)))
+
 (declaim (inline raw-app raw-lam raw-pi))
 (defun raw-app (f fi a ai)
   "Construct an uninterned application from children F, A and their info FI, AI."
@@ -438,6 +506,7 @@ there is none, put MAKE's value in the empty slot the search ended at."
   (let* ((bvr (max (info-bvr fi) (info-bvr ai)))
          (support (combined-support bvr (f fi) (a ai)))
          (arity (if (= (info-kind fi) +app-kind+) (1+ (app-arity (truly-the app f))) 1)))
+    (when (> arity 2) (note-spine-use (truly-the app f) fi))
     (raw-node (lambda (info) (%mk-app info f a arity support))
       (app-hash (info-hash fi) (info-hash ai)) bvr
       (logior (info-flags fi) (info-flags ai)))))

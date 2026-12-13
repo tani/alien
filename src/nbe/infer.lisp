@@ -8,7 +8,8 @@
   (:import-from #:alien/src/shared/expr #:app #:app-arg #:app-expression-p #:app-fn #:binder-body #:binder-dom
     #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name #:const-p #:expr #:expr-bvr
     #:expr-hash #:get-app-num-args #:lam #:lam-expression-p #:lam-p #:let-e #:let-e-body #:let-e-p #:let-e-type
-    #:let-e-val #:natlit #:pi-p #:proj #:proj-idx #:proj-sname #:proj-struct #:sort-level #:strlit #:truly-the)
+    #:let-e-val #:natlit #:pi-p #:proj #:proj-idx #:proj-sname #:proj-struct #:shared-spine-p
+    #:sort-level #:strlit #:truly-the)
   (:import-from #:alien/src/shared/env #:cinfo-ctors #:cinfo-kind #:cinfo-lparams #:cinfo-nindices #:cinfo-nparams
     #:find-const)
   (:import-from #:alien/src/nbe/package #:def-eq #:infer #:is-prop #:vtype)
@@ -547,13 +548,20 @@ intermediate domains."
         (setf wrapper body)))))
 
 (declaim (inline collect-infer-arguments infer-remaining-arguments infer-unary-app))
+;; Restrict recursive splits to a bounded prefix, even on extremely deep
+;; spines. Probes keep the original grouping and fuel accounting.
+(defconstant +max-shared-prefix+ 32)
+
 (defun collect-infer-arguments (e args base end)
-  "Fill ARGS from the outside of E's spine and return the head expression."
+  "Return the head or a reusable prefix and the first argument index after it."
   (declare (simple-vector args) (fixnum base end))
   (loop for i of-type fixnum downfrom (1- end) to base
     do (raw-set args i (app-arg (truly-the app e)))
-       (setf e (app-fn (truly-the app e))))
-  e)
+       (setf e (app-fn (truly-the app e)))
+       (when (and (<= 2 (- i base) +max-shared-prefix+)
+                (shared-spine-p (truly-the app e)) (not **probing**))
+         (return-from collect-infer-arguments (values e i))))
+  (values e base))
 
 (defmacro consume-inference-spine (env sub ty args start end mode cp op)
   "Iterate in one checking mode, using Pi fusion when admissible."
@@ -561,7 +569,7 @@ intermediate domains."
     `(loop for ,i of-type fixnum = ,start then ,i while (< ,i ,end)
       do (let* ((,p (function-pi ,ty)) (,body (vpi-body ,p))
               (,arg (checked-spine-value ,env ,sub (svref ,args ,i) ,mode (vpi-dom ,p) ,body ,cp ,op)))
-           (if (and (< (the fixnum (+ ,i 2)) ,end) (not (vpi-typed ,p))
+           (if (and (< (the fixnum (+ ,i 1)) ,end) (not (vpi-typed ,p))
                 (pi-p ,body) (not **probing**) (cold-pi-at ,p ,arg))
                (multiple-value-setq (,ty ,i)
                 (infer-cold-chain ,env ,sub ,p ,body ,arg ,args
@@ -581,16 +589,15 @@ intermediate domains."
   "Infer a multi-argument spine through the shared argument stack."
   (declare (type env env) (type sub sub) (type app e))
   (with-args (args base end (get-app-num-args e))
-    (let* ((head (collect-infer-arguments e args base end))
-           (redex (and (lam-expression-p head) (eq mode :check)))
-           (ty
-             (cond
-               (redex
+    (multiple-value-bind (head offset) (collect-infer-arguments e args base end)
+      (declare (fixnum offset))
+      (let* ((redex (and (lam-expression-p head) (eq mode :check)))
+             (ty (if redex
                 (infer-redex env sub (binder-dom (truly-the lam head))
-                (binder-body (truly-the lam head)) (svref args base)))
-               (t (locally (declare (inline infer)) (infer env sub head mode)))))
-           (start (if redex (1+ base) base)))
-      (infer-remaining-arguments env sub ty args start end mode))))
+                (binder-body (truly-the lam head)) (svref args offset))
+                (locally (declare (inline infer)) (infer env sub head mode))))
+             (start (if redex (1+ offset) offset)))
+        (infer-remaining-arguments env sub ty args start end mode)))))
 
 (defun infer-unary-app (env sub f a mode)
   "Infer the head and consume one argument without reserving stack slots."

@@ -47,9 +47,8 @@
 
 
 (defun key-name (k)
-  "Return K's case-sensitive JSON spelling when it differs from lowercasing."
-  ;; JSON keys are case sensitive; map from the canonical spelling.
-  (ecase k
+  "Return K's case-sensitive JSON spelling, defaulting to lowercase."
+  (case k
     (:forallE "forallE") (:letE "letE") (:binderInfo "binderInfo")
     (:typeName "typeName") (:natVal "natVal") (:strVal "strVal")
     (:levelParams "levelParams") (:isUnsafe "isUnsafe")
@@ -59,7 +58,8 @@
     (:isReflexive "isReflexive") (:numNested "numNested")
     (:isImpredicative "isImpredicative") (:isK "isK")
     (:hasProjections "hasProjections") (:hasEta "hasEta")
-    (:hasLargeElim "hasLargeElim")))
+    (:hasLargeElim "hasLargeElim")
+    (otherwise (string-downcase (symbol-name k)))))
 
 ;;; Keys are resolved to their index in *KEYS* straight from the input
 ;;; buffer: a small open-addressed table compared byte by byte, so looking
@@ -93,8 +93,7 @@
 
 (defun init-key-slot (k idx)
   "Install K at scanner index IDX in the byte-comparing hash table."
-  (let* ((s (handler-case (key-name k)
-              (error () (string-downcase (symbol-name k)))))
+  (let* ((s (key-name k))
          (b (sb-ext:string-to-octets s :external-format :utf-8))
          (slot (key-hash b 0 (length b))))
     (loop while (svref *key-slot-bytes* slot)

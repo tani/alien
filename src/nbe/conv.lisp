@@ -17,7 +17,7 @@
     #:lazy-env #:lazy-expr #:lazy-sub #:levels= #:memo-pointer-pair #:mk-nat #:nargs #:stat #:tick #:val #:vapp-args
     #:vapp-head #:vconst-levels #:vconst-name #:vconst-nonproof-arity #:verdicts-get #:verdicts-put #:vid
     #:vkind #:vlam-body #:vlam-dom
-    #:vlam-env #:vlam-sub #:vlam-typed #:vlocal-type #:vnat-n #:vopen #:vpi-body #:vpi-dom #:vpi-env #:vpi-sub
+    #:vlam-env #:vlam-sub #:vlam-typed #:vlocal-type #:vnat-n #:vneu-wh #:vopen #:vpi-body #:vpi-dom #:vpi-env #:vpi-sub
     #:vpi-typed #:vproj-idx #:vproj-sname #:vproj-struct #:vsort-level #:vstr-s #:with-budget)
   (:import-from #:alien/src/nbe/eval #:apply1 #:do-proj #:force #:inst #:support #:support-list #:uses-arg)
   (:import-from #:alien/src/nbe/whnf #:ctor-info #:delta-hint #:rec-induct #:reduce-nat #:str-to-ctor
@@ -689,9 +689,17 @@ arguments (at least one)."
       (multiple-value-bind (decided result) (string-expand a b)
         (if decided result (unit-like a b)))))
 
+(declaim (inline cached-reduction-p))
+(defun cached-reduction-p (a b)
+  "Prove equality from previously computed weak-head forms. A miss says nothing."
+  (and (= (vkind a) +app+) (= (vkind b) +app+)
+       (let ((x (vneu-wh a)) (y (vneu-wh b)))
+         (or (eq x b) (eq y a) (and x (eq x y))))))
+
 (defun def-eq-reduce (a b)
   "Compare A and B when the cheap cases have not decided their equality."
-  (when (or (evaluates-to-true-p a b) (equal-app-probe-p a b)) (return-from def-eq-reduce t))
+  (when (or (cached-reduction-p a b) (evaluates-to-true-p a b) (equal-app-probe-p a b))
+    (return-from def-eq-reduce t))
   (unless (statically-not-proof a)
     (multiple-value-bind (decided result) (proof-irrel a b)
       (when decided (return-from def-eq-reduce result))))

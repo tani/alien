@@ -6,7 +6,8 @@
   (:import-from #:alien/src/shared/expr #:+app-kind+ #:+bvar-kind+ #:app #:app-arg #:app-fn #:binder
     #:binder-body #:binder-dom #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name
     #:expr #:expr-bvr #:expr-checked-type #:expr-info #:get-app-num-args #:info-bvr #:info-kind #:lam
-    #:lam-expression-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit #:natlit-val #:proj #:proj-idx
+    #:lam-expression-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit #:natlit-val #:permanent-copy
+    #:proj #:proj-idx
     #:proj-sname #:proj-struct #:sort-level #:strlit #:strlit-val #:truly-the)
   (:import-from #:alien/src/shared/env #:cinfo-kind #:cinfo-lparams #:cinfo-nparams #:cinfo-type)
   (:import-from #:alien/src/nbe/package #:infer)
@@ -158,22 +159,6 @@
      (unwind-protect (progn ,@body)
        (when *pending-wide-supports*
          (promote-wide-supports *import-arena* *pending-wide-supports*)))))
-
-(defun permanent-copy (v)
-  "A copy of the vector V that lives as long as the imported terms: in the
-import arena, which the collector does not trace (so a heap object that
-only a term points to would be collected), or in the heap without one."
-  (declare (simple-vector v))
-  (let ((imp *import-arena*))
-    (if (typep imp 'sb-vm:arena)
-        ;; SBCL switches between an arena and the heap only.
-        (let ((cur (sb-vm::thread-current-arena)))
-          (sb-vm:unuse-arena)
-          (sb-vm:switch-to-arena imp)
-          (unwind-protect (copy-seq v)
-            (sb-vm:unuse-arena)
-            (when (sb-vm::arena-p cur) (sb-vm:switch-to-arena cur))))
-        (sb-vm:without-arena (copy-seq v)))))
 
 (defun store-support (e)
   "Compute E's support, retaining it after the current checking arena is reclaimed."
@@ -507,9 +492,11 @@ cursor (environment and its index) to continue from."
     (mk-lam (mk-lazy env sub (binder-dom e)) env sub (binder-body e) nil)))
 
 (defun ev-pi (env sub e)
-  "Evaluate a Pi domain and close its codomain over its supported environment."
-  (let* ((env (trim env e)) (domain (ev env sub (binder-dom e))))
-    (mk-pi domain env sub (binder-body e) nil)))
+  "Compute the domain now and share the environment with the codomain.
+Only the codomain survives as syntax. If it reads at most its new binder,
+there is no need to retain the outer environment at all."
+  (let* ((domain (ev env sub (binder-dom e))) (body (binder-body e)))
+    (mk-pi domain (if (< (expr-bvr body) 2) **empty-env** env) sub body nil)))
 
 (defun ev-miss (env sub e)
   "Evaluate uncached expression E, trimming binder environments as needed."

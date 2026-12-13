@@ -708,10 +708,10 @@ or (VARIABLE COMPARATOR TYPE); the default comparator is EQ."
 (define-lossy lams 18 dom env sub body typed)
 (define-mtab subs (params levels=) (levels levels=))
 (define-lossy lazies 18 expr env sub)
-(define-lossy eval-closed 22 expr sub)
-(define-lossy infer-closed 21 expr sub mode)
-(define-lossy infer-open 21 expr sub env mode)
-(define-lossy verdicts 22 a b)
+(define-lossy eval-closed 20 expr sub)
+(define-lossy infer-closed 19 expr sub mode)
+(define-lossy infer-open 18 expr sub env mode)
+(define-lossy verdicts 21 a b)
 (define-mtab (fails :log t) a b)
 (define-mtab conv-locals depth dom)
 (define-mtab arg-masks name count)
@@ -1304,6 +1304,7 @@ budgets share the outermost one."
     (copy-env-slots env buf 1)
     (mk-frame buf n (or (vopen v) (env-open env)))))
 
+(declaim (inline env-push-miss))
 (defun env-push-miss (env v h)
   "Build and memoize a pushed environment, collapsing a full run if needed."
   (declare (type env env) (type val v) (type (and fixnum unsigned-byte) h))
