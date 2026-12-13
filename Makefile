@@ -6,7 +6,7 @@ STD ?= $(ROOT)/reference/nano-lean/.local/std-v4.34.1.ndjson
 NANO_LEAN ?= $(ROOT)/reference/nano-lean/target/release/nl-fast
 OUT ?= $(ROOT)/out
 
-.PHONY: all build test fixtures mutate check-std profile-std perf-nano-lean clean
+.PHONY: all build test test-build fixtures mutate check-std profile-std perf-nano-lean clean
 
 all: build
 
@@ -15,7 +15,7 @@ all: build
 # which would otherwise be saved into the executable as zero pages.
 build: $(BIN)
 
-$(BIN): $(wildcard $(ROOT)/src/shared/*.lisp) $(wildcard $(ROOT)/src/inductive/*.lisp) $(wildcard $(ROOT)/src/io/*.lisp) $(wildcard $(ROOT)/src/cli/*.lisp) $(wildcard $(ROOT)/src/nbe/*.lisp) $(ROOT)/alien.asd
+$(BIN): $(wildcard $(ROOT)/src/*/*.lisp) $(ROOT)/src/cli/Build.lean $(ROOT)/alien.asd
 	@mkdir -p $(ROOT)/build
 	$(SBCL) --non-interactive --eval '(require :asdf)' \
 	  --eval '(asdf:load-asd #p"$(ROOT)/alien.asd")' \
@@ -26,6 +26,9 @@ $(BIN): $(wildcard $(ROOT)/src/shared/*.lisp) $(wildcard $(ROOT)/src/inductive/*
 	@test -x $(BIN)
 
 test: fixtures mutate
+
+test-build: build
+	python3 $(ROOT)/tests/build.py -v
 
 # Golden verdicts from nano-lean's test fixtures.
 fixtures: build

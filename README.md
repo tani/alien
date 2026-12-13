@@ -36,10 +36,38 @@ make build
 build/alien Init.ndjson
 ```
 
-The CLI requires an input filename. It exits `0` for acceptance, `1` for
+In checker mode, the CLI requires an input filename. It exits `0` for acceptance, `1` for
 rejection, or `2` if it declines to check an unsupported export or runs out
 of resources. A malformed invocation exits `64`; fatal input or checker
 errors use other nonzero statuses.
+
+## Build a Lean project
+
+Use the official Lean 4.36.0 toolchain. From the Alien checkout, run
+
+```sh
+make build
+export PATH="$PWD/build:$PATH"
+cd /path/to/your/lean-project
+alien build
+```
+
+`alien build` uses Lake to build the selected targets with the official
+elaborator and compiler. It then checks the resulting declarations and
+their dependencies with Alien, including on cache hits. A failure in
+either phase fails the command. Run this only in trusted workspaces.
+
+```sh
+alien build MyLib
+alien build +MyLib.Basic:olean
+alien build --no-build
+alien build --help
+```
+
+The [build implementation and feature inventory](docs/build.md) describe
+what runs in Lake, which declarations Alien checks, and the remaining
+work for an in-process elaborator. Run `make test-build` with Lean 4.36.0
+on the path to exercise the project workflow.
 
 ## Native Nat reduction
 

@@ -1,6 +1,7 @@
 (defpackage #:alien/src/cli/main
   (:use #:common-lisp)
   (:nicknames #:alien)
+  (:import-from #:alien/src/cli/build #:build-project)
   (:import-from #:alien/src/shared/package #:*import-arena* #:fx+ #:generic-arithmetic #:invalid-declaration
     #:kernel-error #:kernel-error-message #:unsupported-export)
   (:import-from #:alien/src/shared/name #:*anonymous* #:*name-count* #:*name-counter* #:*name-table*
@@ -546,6 +547,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (format *error-output* "usage: alien ~A ~A FILE.ndjson~%"
     "[--only NAME]... [--limit N] [--skip N] [--verbose]"
     "[--profile OUT] [--profile-mode cpu|alloc]")
+  (format *error-output* "       alien build [LAKE OPTIONS] [TARGET ...]~%")
   (sb-ext:exit :code 64))
 
 (defun parse-count (s)
@@ -597,6 +599,8 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
 
 (defun main (&optional (args (uiop:command-line-arguments)))
   "Configure and run a CLI check, then exit with its verdict."
+  (when (equal (first args) "build")
+    (sb-ext:exit :code (build-project (rest args) #'check) :abort t))
   (multiple-value-bind (file only limit skip verbose profile mode) (parse-options args)
     (init-cli-diagnostics)
     (tune-gc)

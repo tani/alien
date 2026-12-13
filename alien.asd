@@ -14,6 +14,7 @@
 
 (register-system-packages "alien/src/cli/main" '(:lean))
 (register-system-packages "sb-sprof" '(:sb-sprof))
+(register-system-packages "sb-posix" '(:sb-posix))
 
 (defsystem "alien"
   :class :package-inferred-system

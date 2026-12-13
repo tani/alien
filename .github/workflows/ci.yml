@@ -49,6 +49,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/std"
           elan run --install leanprover/lean4:v4.36.0 leanexport Std > "$RUNNER_TEMP/std/Std.ndjson"
 
+      - name: Build and recheck Lean projects
+        run: elan run leanprover/lean4:v4.36.0 make test-build
+
       - name: Check fuel recursion, helper mutations and large literal equations
         run: |
           elan run leanprover/lean4:v4.36.0 leanexport Init -- \
