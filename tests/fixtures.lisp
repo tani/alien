@@ -126,6 +126,34 @@
   "Construct one edge of an imported application DAG with the ordinary reuse hints."
   (raw-app f (expr-info f) a (expr-info a)))
 
+(defun check-constant-spine ()
+  "Evaluation and incremental application must intern the same spine, in argument order."
+  (declare (notinline ev))
+  (alien/src/cli/main::reset-state)
+  (nbe-reset)
+  (unwind-protect
+      (let* ((f (mk-const (mk-name *anonymous* "f") nil))
+             (head (ev **empty-env** **id-sub** f))
+             (x (mk-sort *level-zero*))
+             (y (fresh-local x))
+             (env (env-push (env-push **empty-env** x) y))
+             (term (imported-application (imported-application f (mk-bvar 1)) (mk-bvar 0)))
+             (value (ev env **id-sub** term))
+             (prefix (mk-app head (vector x) 0 1)))
+        (assert (eq value (mk-app head (vector x y) 0 2)))
+        (assert (eq value (mk-app prefix (vector y) 0 1)))
+        (assert (not (eq value (mk-app head (vector y x) 0 2))))
+        (assert (alien/src/nbe/value:vopen value)))
+    (nbe-release)
+    (alien/src/cli/main::reset-state)))
+
+(defun check-worker-budget ()
+  "Check both clamps and an interior point of the worker size policy."
+  (flet ((budget (n) (alien/src/cli/main::worker-arena-budget n)))
+    (assert (= (budget 8193) (ash 2 30)))
+    (assert (= (budget (ash 3 17)) (ash 3 30)))
+    (assert (= (budget most-positive-fixnum) (ash 5 30)))))
+
 (defun shared-applications (middle)
   "Return two extensions of a shared prefix with MIDDLE as its second argument."
   (let* ((x (mk-bvar 1))
@@ -207,18 +235,23 @@
           (assert (not (equal original (primitive-digest root))))))
     (alien/src/cli/main::reset-state)))
 
+(defun check-kernel-invariants ()
+  "Run the in-process regression checks before the CLI fixtures."
+  (check-worker-budget)
+  (check-constant-spine)
+  (check-application-metadata)
+  (check-shared-prefix)
+  (check-cached-reductions)
+  (check-digest-vectors)
+  (check-primitive-dependencies)
+  (check-spine-budget)
+  (check-infer-app-memo-growth))
+
 (defun run-fixtures (&key (dir (fixture-dir) supplied-dir-p) (verbose t))
   "Return T when every fixture under DIR gets the reference verdict."
   (unless (probe-file (executable))
     (error "~A not found; build it first with (asdf:make :alien)" (executable)))
-  (unless supplied-dir-p
-    (check-application-metadata)
-    (check-shared-prefix)
-    (check-cached-reductions)
-    (check-digest-vectors)
-    (check-primitive-dependencies)
-    (check-spine-budget)
-    (check-infer-app-memo-growth))
+  (unless supplied-dir-p (check-kernel-invariants))
   (let ((pass 0) (fail 0))
     (dolist (verdict (verdict-files dir supplied-dir-p))
       (let ((input (make-pathname :type "ndjson" :defaults verdict)))
