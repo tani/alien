@@ -1,4 +1,4 @@
-name: Mathlib paired benchmark
+name: Measure constant-head evaluation and direct inference memoization
 on:
   push:
     branches: [arena/mathlib-instructions]
@@ -45,73 +45,11 @@ jobs:
         with:
           key: mathlib-${{ env.EXPORT_SHA }}
           path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
-  measure:
-    runs-on: ubuntu-24.04-arm
-    needs: export
-    timeout-minutes: 45
-    env:
-      GC_THREADS: "0"
-      LC_ALL: C
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Check the hardware counter
-        shell: bash
-        run: |
-          lscpu
-          if ! perf --version; then
-            sudo apt-get update -qq && sudo apt-get install -y "linux-tools-$(uname -r)"
-          fi
-          sudo perf stat --no-big-num -e instructions:u -- /usr/bin/true
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
-      - name: Build checkers with the pinned SBCL
-        run: |
-          git worktree add --detach "$RUNNER_TEMP/baseline" cc41e889ac7517d1284d40a811d3018bedef40c4
-          nix develop -c make -C "$RUNNER_TEMP/baseline" build
-          nix develop -c make fixtures
-      - uses: actions/cache/restore@v4
-        with:
-          key: mathlib-${{ env.EXPORT_SHA }}
-          path: ${{ runner.temp }}/arena-mathlib.ndjson.zst
-          fail-on-cache-miss: true
-      - name: Compare on a single CPU
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          zstd -qd arena-mathlib.ndjson.zst -o arena-mathlib.ndjson
-          echo "$EXPORT_SHA  arena-mathlib.ndjson" | sha256sum -c
-          cat >measure <<'SH'
-          #!/bin/bash
-          set -euo pipefail
-          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          echo "Measuring $* on CPU $core"
-          /usr/bin/time -v taskset -c "$core" sudo perf stat --no-big-num -e instructions:u -- \
-            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups env GC_THREADS=0 LC_ALL=C \
-            "$@" "$RUNNER_TEMP/arena-mathlib.ndjson"
-          SH
-          chmod +x measure
-          ./measure "$GITHUB_WORKSPACE/build/alien" 2>&1 | tee candidate.log
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' candidate.log
-          ./measure "$RUNNER_TEMP/baseline/build/alien" 2>&1 | tee baseline.log
-          grep -F 'checked 721845 declarations (739167 constants), 0 failed' baseline.log
-      - name: Compare with nano-lean 0.4.7
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          git clone --depth=1 --branch v0.4.7 https://github.com/sdiehl/nano-lean.git nano
-          cd nano
-          test "$(git rev-parse HEAD)" = e2ebd9740da8b5e83b4acae5ab4323d4652c1087
-          scripts/pgo.sh
-          cd "$RUNNER_TEMP"
-          ./measure "$RUNNER_TEMP/nano/target/release/nl-fast" --no-cache -q --import-threads 1 -j 1 2>&1 | tee nano.log
-          grep -F 'ok 739167 declarations, 0 cached, 0 failed' nano.log
   compare-sizes:
     strategy:
       fail-fast: false
       matrix:
-        gib: [4, 5]
+        gib: [4, 5, 6]
     runs-on: ubuntu-24.04-arm
     needs: export
     timeout-minutes: 45

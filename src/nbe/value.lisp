@@ -22,7 +22,7 @@
     #:**lambda-checks** #:fresh-local #:hash2 #:hash3 #:head-of #:hfin #:hfold #:hfold-k
     #:infer-closed-get #:infer-closed-put #:infer-open-get #:infer-open-put #:inst-cache-get
     #:inst-cache-put #:lambda-checks-get #:lambda-checks-put #:const-declaration #:konst #:lazy #:lazy-env
-    #:lazy-expr #:lazy-sub #:lazy-val #:levels-hash #:levels= #:mk-app #:mk-frame #:vconst-rec-kind
+    #:lazy-expr #:lazy-sub #:lazy-val #:levels-hash #:levels= #:mk-app #:mk-const-app #:mk-frame #:vconst-rec-kind
     #:memo-address #:memo-pointer-pair
     #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:nargs
     #:nbe-declaration-reset #:nbe-release #:nbe-reset #:nbe-start #:neutral-p #:prune-cache-get #:prune-cache-put
@@ -1230,6 +1230,15 @@ budgets share the outermost one."
            (return entry)))
         (stat :app-probe)))))
 
+(declaim (inline mk-const-app))
+(defun mk-const-app (head args start end)
+  "Intern a nonempty spine starting at a known constant."
+  (declare (type vconst head) (simple-vector args) (type (and fixnum unsigned-byte) start end))
+  (stat :app)
+  (with-hk (k)
+    (let ((bits (val-bits head)))
+      (intern-spined-app head #() args start end (hfold-k 0 bits k) bits k))))
+
 (defun mk-app (f args start end)
   "Intern F applied to ARGS[START, END), reusing an existing application prefix."
   (declare (type vneu f) (simple-vector args) (type (and fixnum unsigned-byte) start end))
@@ -1313,7 +1322,7 @@ budgets share the outermost one."
     (env-cache-put **env-cache** h v env
       (if (>= depth +run+)
           (env-collapse env v)
-          (let ((bits (if (or (vopen v) (env-open env)) 1 0))
+          (let ((bits (logand 1 (logior (val-bits v) (env-bits env))))
                 (base (if (= depth 0) env (enode-base (truly-the enode env)))))
             (%enode bits (1+ depth) v env base))))))
 

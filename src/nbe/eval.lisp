@@ -4,7 +4,7 @@
   (:import-from #:alien/src/shared/name #:name-to-string)
   (:shadowing-import-from #:alien/src/shared/expr #:pi #:sort)
   (:import-from #:alien/src/shared/expr #:+app-kind+ #:+bvar-kind+ #:app #:app-arg #:app-fn #:binder
-    #:binder-body #:binder-dom #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-levels #:const-name
+    #:binder-body #:binder-dom #:bvar #:bvar-expression-p #:bvar-idx #:const #:const-p #:const-levels #:const-name
     #:expr #:expr-bvr #:expr-checked-type #:expr-info #:get-app-num-args #:info-bvr #:info-kind #:lam
     #:lam-expression-p #:let-e #:let-e-body #:let-e-type #:let-e-val #:natlit #:natlit-val #:permanent-copy
     #:proj #:proj-idx
@@ -16,7 +16,7 @@
     #:eframe-vals #:enode #:enode-base #:enode-head #:enode-tail #:env #:env-depth #:env-get #:env-push
     #:env-run-node #:env-size #:eval-closed-get #:eval-closed-put #:eval-open-get #:eval-open-put #:expr-case
     #:head-of #:memo-address
-    #:hfin #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-frame
+    #:hfin #:hfold-k #:konst #:lazy #:lazy-env #:lazy-expr #:lazy-sub #:lazy-val #:mk-app #:mk-const-app #:mk-frame
     #:mk-frame-hashed #:mk-lam #:mk-lazy #:mk-nat #:mk-pi #:mk-proj-head #:mk-sort #:mk-str #:mk-sub #:neutral-p
     #:prune-cache-get #:prune-cache-put #:raw-set #:stat #:sub #:subst-level #:subst-levels #:tick
     #:unbound-bvar #:val #:val-bits #:val-ty #:vconst #:vconst-levels #:vconst-name #:vkind #:vlam #:vlam-body
@@ -456,9 +456,11 @@ cursor (environment and its index) to continue from."
   (declare (type app e))
   (with-args (stk base end (get-app-num-args e))
     (let* ((cp (sub-prefix sub)) (op (env-prefix cp env))
-           (head (evaluate-spine-arguments env sub e stk base end cp op))
-           (value (ev-inline env sub head cp op)))
-      (if (neutral-p value) (mk-app value stk base end) (apply-args value stk base end)))))
+           (head (evaluate-spine-arguments env sub e stk base end cp op)))
+      (if (const-p head)
+          (mk-const-app (ev-closed-memo sub head (memo-expr-hash cp head)) stk base end)
+          (let ((value (ev-inline env sub head cp op)))
+            (if (neutral-p value) (mk-app value stk base end) (apply-args value stk base end)))))))
 
 (defun eval-open-app (env sub e)
   "Reuse an application under an environment that agrees on its support."
