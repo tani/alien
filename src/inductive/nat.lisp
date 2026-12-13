@@ -46,12 +46,16 @@
                 (expr-equal (cinfo-type c) (mk-pi nat (mk-pi nat result))))
       (kfail "invalid native Nat signature"))))
 
-(defun certified-operation (suffix op)
-  "Refer only to an earlier operation whose equations have already been checked."
-  (let ((name (mk-name *n-nat* suffix)))
-    (unless (eq (cinfo-native-nat-op (get-const name)) op)
-      (kfail "unverified Nat dependency ~A" name))
-    (constant-term name)))
+(defun step-dependency (op)
+  "Return the verified operator needed by the step, :INDEPENDENT, or NIL if unavailable."
+  (let* ((suffix (case op
+                (:mul "add")
+                ((:pow :shl) "mul")
+                (:shr "div")))
+         (name (when suffix (mk-name *n-nat* suffix)))
+         (c (when name (find-const name))))
+    (cond ((null suffix) :independent)
+          ((and c (cinfo-native-nat-op c)) (constant-term name)))))
 
 (defun check-subtraction (f x y zero)
   "Verify predecessor as well as both subtraction equations."
@@ -74,37 +78,37 @@
          (is-def-eq (binary f sx zero) no)
          (is-def-eq (binary f sx sy) (binary f x y)))))
 
-(defun nat-equations-p (op f x y)
+(defun nat-equations-p (op f x y dependency)
   "Check the base and successor cases on rigid variables, with F still folded only by its body."
   (let* ((zero (constant-term *n-nat-zero*)) (one (successor zero)) (two (successor one))
          (base (binary f x zero)) (step (binary f x (successor y))) (previous (binary f x y)))
     (case op
       (:add (and (is-def-eq base x) (is-def-eq step (successor previous))))
       (:mul (and (is-def-eq base zero)
-                (is-def-eq step (binary (certified-operation "add" :add) previous x))))
+                (is-def-eq step (binary dependency previous x))))
       (:pow (and (is-def-eq base one)
-                (is-def-eq step (binary (certified-operation "mul" :mul) previous x))))
+                (is-def-eq step (binary dependency previous x))))
       (:sub (check-subtraction f x y zero))
       ((:ble :beq) (check-comparison op f x y zero))
       (:shl (and (is-def-eq base x)
-                (is-def-eq step (binary f (binary (certified-operation "mul" :mul) two x) y))))
+                (is-def-eq step (binary f (binary dependency two x) y))))
       (:shr (and (is-def-eq base x)
-                (is-def-eq step (binary (certified-operation "div" :div) previous two)))))))
+                (is-def-eq step (binary dependency previous two)))))))
 
-(defun certified-div-p ()
-  "A shift-right step is justified only if the division rule has also been verified."
-  (let ((c (find-const (mk-name *n-nat* "div"))))
-    (and c (eq (cinfo-native-nat-op c) :div))))
+(defun verify-nat-equations (op c nat)
+  "Decline the shortcut if a prerequisite was skipped. Reject a failed equation."
+  (let ((dependency (step-dependency op)))
+    (when dependency
+      (unless (nat-equations-p op (cinfo-value c) (mk-fvar nat) (mk-fvar nat) dependency)
+        (kfail "invalid defining equations for native Nat operation"))
+      t)))
 
 (defun certify-nat-operation (c)
   "Grant a binary folding rule only after checking C's body with no access to its own shortcut."
   (let ((op (name-nat-op (cinfo-name c))) (nat (constant-term *n-nat*)))
     (with-lparams (nil)
       (check-nat-signature c op nat)
-      (cond
-        ((member op '(:div :mod :gcd :land :lor :xor))
-         (when (known-primitive-p op c) (setf (cinfo-native-nat-op c) op)))
-        ((and (eq op :shr) (not (certified-div-p))) nil)
-        ((nat-equations-p op (cinfo-value c) (mk-fvar nat) (mk-fvar nat))
-         (setf (cinfo-native-nat-op c) op))
-        (t (kfail "invalid defining equations for native Nat operation"))))))
+      (when (case op
+              ((:div :mod :gcd :land :lor :xor) (known-primitive-p op c))
+              (otherwise (verify-nat-equations op c nat)))
+        (setf (cinfo-native-nat-op c) op)))))

@@ -46,7 +46,9 @@ errors use other nonzero statuses.
 The checker verifies the defining equations of `Nat.add`, `sub`, `mul`,
 `pow`, `beq`, `ble`, `shiftLeft` and `shiftRight` on fresh variables before
 enabling their literal reductions. Right shift requires verified division.
-A reserved operation that fails its equation check is rejected.
+A reserved operation that fails its equation check is rejected. When
+`--only` or `--skip` leaves a prerequisite unchecked, dependent operations
+are typechecked without enabling the corresponding shortcut.
 
 For `div`, `mod`, `gcd`, `land`, `lor` and `xor`, the checker recognizes the
 fuel-based and well-founded implementations from Lean 4.36.0 and 4.29.1

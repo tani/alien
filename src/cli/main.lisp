@@ -319,6 +319,11 @@ declarations that take longer than this many seconds.")
         when (binary-nat-candidate-p c) do (setf last pos)
         finally (return last))))
 
+(defun defer-declaration (c pos work)
+  "Make C visible and retain its position so the worker can hide later declarations."
+  (mark-added c)
+  (acons pos c work))
+
 (defun scan-declarations (decls only-names limit skip verbose progress start)
   "Check declarations in order, deferring the ordinary ones on large inputs."
   (declare (list decls) (type (or null fixnum) limit) (fixnum skip start))
@@ -332,8 +337,7 @@ declarations that take longer than this many seconds.")
            ((skipped-declaration-p c pos skip only-names) (mark-added c))
            ((and (> pos prefix) (not (special-declaration-p c)))
             (incf constants (decl-count c))
-            (mark-added c)
-            (push (cons pos c) work))
+            (setf work (defer-declaration c pos work)))
            (t
             (incf constants (decl-count c))
             (if (check-one c :verbose verbose) (incf ok) (incf bad))
