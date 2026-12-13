@@ -41,24 +41,6 @@ rejection, or `2` if it declines to check an unsupported export or runs out
 of resources. A malformed invocation exits `64`; fatal input or checker
 errors use other nonzero statuses.
 
-## Experimental file-backed imports
-
-On Linux x86-64 and AArch64, Alien reserves an unnamed temporary file for
-exports of at least 64 MiB. It backs the first import block with a shared
-mapping, up to the input size rounded down to 64 KiB or 6 GiB, whichever
-is smaller. The worker drops the mapping's resident pages at the start of
-each batch and every 8,192 declarations. Later reads fault the data back
-in, including any memo updates. The kernel can reclaim the file cache
-under memory pressure. The active worker and indexes still use RAM.
-
-Set `TMPDIR` to a writable directory on a local disk if the default
-temporary directory is on tmpfs. Look for `file-backed import arena` on
-stderr to confirm the reservation. On tmpfs, ramfs, unsupported filesystems
-or insufficient space the checker uses its ordinary in-memory arena.
-There is no persistent cache. The mapping releases its file on process exit
-or when the REPL destroys the arena. This experiment depends on the pinned
-SBCL arena layout and can increase disk traffic and checking time.
-
 ## Native Nat reduction
 
 The checker verifies the defining equations of `Nat.add`, `sub`, `mul`,
@@ -68,16 +50,36 @@ A reserved operation that fails its equation check is rejected. When
 `--only` or `--skip` leaves a prerequisite unchecked, dependent operations
 are typechecked without enabling the corresponding shortcut.
 
-For `div`, `mod`, `gcd`, `land`, `lor` and `xor`, the checker recognizes the
-fuel-based and well-founded implementations from Lean 4.36.0 and 4.29.1
-by SHA-256 of their computational dependency graphs. These fingerprints
-are trusted data. Unknown graphs and right shifts without verified division
-use ordinary reduction, which can be very expensive for large literals.
+For `div`, `mod`, `gcd`, `land`, `lor` and `xor`, the checker symbolically
+executes the checked body up to a fuel recursion and inspects its successor
+branch. It checks all required cases on rigid operands. Only operators
+already certified in the current environment can act as primitives.
+A recursive call must use the same recursor with the same motive, base,
+step and state representation, applied to the previous fuel and the
+expected smaller state. A fresh neutral represents the trailing proof.
+Forcing it, exceeding the search budget, or missing a case disables the
+shortcut. Ordinary reduction can be expensive for large literals.
 
-To inspect the fingerprints of a trusted export offline, run
-`sbcl --dynamic-space-size 16GB --script tools/primitive-digests.lisp Init.ndjson`.
-The tool only prints digests. Review the definitions and their dependencies
-before adding any new fingerprint to `src/inductive/primitive.lisp`.
+The initial fuel is the first operand plus one. With fuel `k+1 > a`,
+each recursive edge must have next state `a' < a`, so `k > a'`.
+This makes zero fuel unreachable. Division and modulus use `a-d` for
+`0 < d <= a`, Euclid uses `b % a` for positive `a`, and binary operations
+use `a / 2` for positive `a`. The latter also check the four low-bit cases.
+These induction schemas and the symbolic evaluator are trusted checker
+code. A new algorithm may require a new schema. Skipping or failing any
+earlier declaration disables these six shortcuts for the remaining input.
+
+Run the targeted regression suite with Lean 4.36.0 and SBCL:
+
+```sh
+leanexport Init -- Nat.pred Nat.add Nat.sub Nat.mul Nat.pow Nat.beq Nat.ble \
+  Nat.div Nat.mod Nat.gcd Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight > nat.ndjson
+python3 tests/nat_variants.py nat.ndjson
+```
+
+For other exports use `--claims-only` to skip the 4.36-specific helper
+mutations. The tests check installation of the shortcuts separately from
+the verdict on large and deliberately wrong equations.
 
 ## Checking Mathlib
 
@@ -91,7 +93,7 @@ git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mat
 build/alien Mathlib.ndjson
 ```
 
-## Single-core benchmark before file-backed imports
+## Single-core benchmark
 
 [Alien `22dfec4`][optimized] verified all 721,845 declaration groups
 (739,167 constants) in the [Lean Kernel Arena Mathlib export][arena-mathlib].

@@ -4,15 +4,11 @@
 
 (defpackage #:alien/tests/fixtures
   (:use #:common-lisp)
-  (:import-from #:alien/src/io/offload #:release-import-pages)
   (:import-from #:alien/src/shared/package #:kernel-error)
   (:import-from #:alien/src/shared/level #:*level-zero* #:mk-succ)
-  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name-decl)
-  (:import-from #:alien/src/shared/expr #:*prop* #:app-cache-slot #:expr-hash #:expr-info #:get-app-num-args
-    #:mk-bvar #:mk-const #:mk-lam #:mk-pi #:raw-app #:shared-spine-p)
-  (:import-from #:alien/src/shared/env #:cinfo-value #:make-cinfo)
-  (:import-from #:alien/src/shared/sha256 #:sha256)
-  (:import-from #:alien/src/inductive/primitive #:primitive-digest)
+  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name)
+  (:import-from #:alien/src/shared/expr #:app-cache-slot #:expr-hash #:expr-info #:get-app-num-args
+    #:mk-bvar #:mk-const #:mk-pi #:raw-app #:shared-spine-p)
   (:import-from #:alien/src/nbe/eval #:ev)
   (:import-from #:alien/src/nbe/package #:infer #:vtype)
   (:import-from #:alien/src/nbe/value #:**app-memo** #:**empty-env** #:**id-sub** #:app-memo-index
@@ -209,66 +205,13 @@
         (assert (alien/src/nbe/conv::cached-reduction-p b a)))
     (nbe-release)))
 
-(defun check-digest-vectors ()
-  "Check SHA-256 padding and compression against independent standard test vectors."
-  (flet ((check (text expected)
-           (assert (equal (sha256 (sb-ext:string-to-octets text :external-format :utf-8)) expected))))
-    (check "" "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-    (check "abc" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    (check "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")))
-
-(defun check-primitive-dependencies ()
-  "Changing a referenced helper must invalidate a rule even if the root body stays identical."
-  (alien/src/cli/main::reset-state)
-  (unwind-protect
-      (let* ((helper (mk-name *anonymous* "helper"))
-             (type (mk-pi *prop* *prop*))
-             (dependency (make-cinfo :kind :def :added t :name helper :type type
-                :value (mk-lam *prop* (mk-bvar 0))))
-             (root (make-cinfo :kind :def :name (mk-name *anonymous* "root")
-                :type type :value (mk-const helper nil))))
-        (setf (name-decl helper) dependency)
-        (let ((original (primitive-digest root)))
-          (assert (stringp original))
-          (assert (equal original (primitive-digest root)))
-          (setf (cinfo-value dependency) (mk-lam *prop* (mk-pi (mk-bvar 0) (mk-bvar 1))))
-          (assert (not (equal original (primitive-digest root))))))
-    (alien/src/cli/main::reset-state)))
-
-#+(and linux (or x86-64 arm64))
-(defun allocate-test-page ()
-  "Allocate past the initial guard pages using objects below the separate allocation threshold."
-  (loop repeat 128 for page = (make-array 4096 :element-type '(unsigned-byte 8))
-        finally (return page)))
-
-#+(and linux (or x86-64 arm64))
-(defun check-file-arena ()
-  "Verify that repeated page releases preserve both imported and subsequently modified data."
-  (let* ((directory (uiop:native-namestring (uiop:temporary-directory)))
-         (arena (alien/src/io/offload::file-arena directory (ash 1 23))))
-    (assert (null (alien/src/io/offload::file-arena "/dev/null" (ash 1 23))))
-    (unless arena (return-from check-file-arena :unavailable))
-    (unwind-protect
-        (let ((last (sb-vm:with-arena (arena) (allocate-test-page)))
-              (start (alien/src/io/offload::backing-start arena)))
-          (assert (< start (sb-kernel:get-lisp-obj-address last) (+ start (ash 1 23))))
-          (dolist (value '(42 153))
-            (fill last value)
-            (assert (release-import-pages arena))
-            (assert (every (lambda (x) (= value x)) last))))
-      (sb-sys:without-gcing (sb-vm:destroy-arena arena)))))
-
 (defun check-kernel-invariants ()
   "Run the in-process regression checks before the CLI fixtures."
-  #+(and linux (or x86-64 arm64)) (check-file-arena)
   (check-worker-budget)
   (check-constant-spine)
   (check-application-metadata)
   (check-shared-prefix)
   (check-cached-reductions)
-  (check-digest-vectors)
-  (check-primitive-dependencies)
   (check-spine-budget)
   (check-infer-app-memo-growth))
 

@@ -20,10 +20,9 @@
     #:*g-whnf-cache* #:*global-const-type-cache* #:*global-const-value-cache* #:*infer-cache* #:*infer-only-cache*
     #:*lparams* #:*materialize-cache* #:*occurs-cache* #:*prefix-cache* #:*rec-rhs-cache* #:*scope-tokens*
     #:*whnf-cache* #:*whnf-core-cache* #:make-materialize-cache #:reset-tc-caches)
-  (:import-from #:alien/src/inductive/nat #:certify-nat-operation)
+  (:import-from #:alien/src/inductive/nat #:*checked-prefix-p* #:certify-nat-operation)
   (:import-from #:alien/src/inductive/check #:check-special-decl #:mark-added)
   (:import-from #:alien/src/io/ndjson #:load-ndjson #:reset-keys)
-  (:import-from #:alien/src/io/offload #:new-import-arena #:release-import-pages)
   (:import-from #:alien/src/io/profile #:call-with-profiling #:write-perf-map)
   (:import-from #:alien/src/nbe/eval #:with-wide-support-batch)
   (:import-from #:alien/src/nbe/value #:nbe-release #:nbe-reset #:nbe-start #:report-stats)
@@ -114,7 +113,9 @@ declarations that take longer than this many seconds.")
     (finish-output *error-output*))
   (let ((msg (check-with-timing c)))
     (mark-added c)
-    (when msg (report-error c msg))
+    (when msg
+      (setf *checked-prefix-p* nil)
+      (report-error c msg))
     (null msg)))
 
 (defun report-progress (n start)
@@ -249,8 +250,7 @@ declarations that take longer than this many seconds.")
   (with-worker-state
     (loop for step of-type fixnum from 0
           while (< next (length work))
-      do (when (zerop (logand step 8191)) (release-import-pages *import-arena*))
-         (check-worker-item (svref work next) results next)
+      do (check-worker-item (svref work next) results next)
          (incf next)
          (when progress (report-progress (fx+ completed next) start))
       when (and arena (zerop (logand step 7))
@@ -284,6 +284,13 @@ declarations that take longer than this many seconds.")
           (check-worker-in-arena arena budget work results progress completed start))
         (check-worker-batch work results 0 nil 0 progress completed start))
     results))
+
+;;; The imported terms, names and declarations live as long as the run, so
+;;; they go to an arena of their own, which the collector does not trace.
+;;; MAIN keeps it until the process exits; CHECK frees it after the run.
+(defun new-import-arena ()
+  "Reserve a shared arena for the names and expressions of an imported file."
+  (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
 
 (defun leave-arena-on-error (condition)
   "Leave the import arena before an error handler can retain objects."
@@ -325,17 +332,22 @@ declarations that take longer than this many seconds.")
   (mark-added c)
   (acons pos c work))
 
+(defun skip-declaration (c)
+  "Make C visible without trusting this prefix for symbolic recursion checks."
+  (setf *checked-prefix-p* nil)
+  (mark-added c))
+
 (defun scan-declarations (decls only-names limit skip verbose progress start)
   "Check declarations in order, deferring the ordinary ones on large inputs."
   (declare (list decls) (type (or null fixnum) limit) (fixnum skip start))
-  (let ((prefix (sequential-prefix decls verbose))
+  (let ((*checked-prefix-p* t) (prefix (sequential-prefix decls verbose))
         (ok 0) (bad 0) (constants 0) (work '()))
     (declare (fixnum prefix ok bad constants))
     (loop for c in decls for pos of-type fixnum from 1
           while (or (null limit) (<= pos limit))
       do (set-decl-pos c pos)
          (cond
-           ((skipped-declaration-p c pos skip only-names) (mark-added c))
+           ((skipped-declaration-p c pos skip only-names) (skip-declaration c))
            ((and (> pos prefix) (not (special-declaration-p c)))
             (incf constants (decl-count c))
             (setf work (defer-declaration c pos work)))
@@ -392,8 +404,6 @@ declarations that take longer than this many seconds.")
 (defun prepare-check-input (path)
   "Import PATH and move the frequently probed indexes to the heap."
   (prog1 (load-check-input path)
-    (when (and (sb-vm:arena-p *import-arena*) (sb-vm:arena-userdata *import-arena*))
-      (format *error-output* "~&file-backed import arena: ~D bytes~%" (sb-vm:arena-userdata *import-arena*)))
     ;; Move the frequently probed indexes from the import arena to the heap.
     (dolist (tab (list *perm-tab* *const-tab*))
       (setf (htab-vec tab) (copy-seq (htab-vec tab))
@@ -525,7 +535,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (check-type skip (and fixnum unsigned-byte))
   (check-type only list)
   (advise-dynamic-space)
-  (let* ((file (truename path)) (arena (new-import-arena file)))
+  (let ((file (truename path)) (arena (new-import-arena)))
     (unwind-protect
         (eql 0 (check-from-repl file arena only limit skip verbose progress))
       (release-repl-state arena))))
@@ -543,6 +553,12 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (let ((n (and s (ignore-errors (parse-integer s)))))
     (if (typep n '(and fixnum unsigned-byte)) n (usage))))
 
+(defun profile-mode (value)
+  "Parse a profiling mode or report a usage error."
+  (cond ((string-equal value "cpu") :cpu)
+        ((string-equal value "alloc") :alloc)
+        (t (usage))))
+
 (defun parse-options (args)
   "Parse ARGS into the input path, selection, verbosity, and profiling options."
   (let ((only '()) (limit nil) (skip 0) (verbose nil) (file nil) (profile nil) (mode :cpu))
@@ -555,10 +571,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
              ((string= a "--skip") (setf skip (parse-count (pop args))))
              ((string= a "--profile") (setf profile (or (pop args) (usage))))
              ((string= a "--profile-mode")
-              (let ((value (or (pop args) (usage))))
-                (setf mode (cond ((string-equal value "cpu") :cpu)
-                                ((string-equal value "alloc") :alloc)
-                                (t (usage))))))
+              (setf mode (profile-mode (or (pop args) (usage)))))
              ((or file (and (> (length a) 0) (char= (char a 0) #\-))) (usage))
              (t (setf file a)))))
     (if file (values file only limit skip verbose profile mode) (usage))))
@@ -588,7 +601,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
     (init-cli-diagnostics)
     (tune-gc)
     (advise-dynamic-space)
-    (let* ((*import-arena* (new-import-arena file))
+    (let* ((*import-arena* (new-import-arena))
            (bad (check-cli-file file only limit skip verbose profile mode)))
       (sb-ext:exit :code (if (eql bad 0) 0 1) :abort nil))))
 

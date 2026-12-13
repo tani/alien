@@ -6,7 +6,7 @@
     #:*n-quot-lift* #:*n-quot-mk* #:*n-string* #:*n-string-oflist* #:*name-count* #:*name-counter* #:*name-table*
     #:init-builtin-names #:mk-name #:mk-name-with-hash #:part-hash #:name #:name-append-index #:name-decl
     #:name-hash #:name-id #:name-nat-op
-    #:name-part #:name-prefix #:name-replace-prefix #:name-table-reserve #:name-to-string))
+    #:name-prefix #:name-replace-prefix #:name-table-reserve #:name-to-string))
 
 (in-package #:alien/src/shared/name)
 (declaim (optimize (speed 3) (safety 0) (debug 0)
