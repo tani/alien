@@ -1,7 +1,7 @@
 (defpackage #:alien/src/inductive/inductive
   (:use #:common-lisp)
   (:import-from #:alien/src/shared/package #:fx+ #:kfail)
-  (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name #:name-append-index #:name-decl
+  (:import-from #:alien/src/shared/name #:*anonymous* #:*name-counter* #:mk-name #:name #:name-append-index #:name-decl
     #:name-replace-prefix #:name-to-string)
   (:import-from #:alien/src/shared/level #:*level-zero* #:level-a #:level-equiv #:level-geq #:level-not-zero-p
     #:level-param-p #:level-zero-p #:mk-param)
@@ -578,11 +578,16 @@
       (nested-aux-constructor jname aux-name (get-const name) levels np args as))
     (cinfo-ctors info)))
 
+(defun fresh-nested-name (ns)
+  "Allocate a name that cannot occur in the imported DAG, even in projection metadata."
+  (let ((first *name-counter*))
+    (loop for name = (mk-name (ns-prefix ns) (format nil "_nested_~D" (incf (ns-counter ns))))
+      when (> *name-counter* first) return name)))
+
 (defun register-nested-type (ns jname iname levels np args as)
   "Create one nested auxiliary type and return its replacement when requested."
   (let* ((info (get-const jname))
-         (aux-name (mk-name (ns-prefix ns)
-                (format nil "_nested_~D" (incf (ns-counter ns)))))
+         (aux-name (fresh-nested-name ns))
          (type (nested-aux-type info levels np args as))
          (key (mk-app-vec (mk-const jname levels) args 0 np)))
     (setf (ns-aux ns) (append (ns-aux ns) (list (cons key aux-name))))
@@ -683,17 +688,28 @@
         (setf ty (binder-body ty))))
     (nreverse as)))
 
+(defun close-constructor-parameters (type params body)
+  "Close BODY over PARAMS with the exported domains, including dependencies on earlier parameters."
+  (declare (simple-vector params))
+  (let ((prefix nil) (result (abstract-fvars body params)))
+    (dotimes (i (length params))
+      (push type prefix)
+      (setf type (binder-body type)))
+    (dolist (binder prefix result)
+      (setf result (mk-pi (binder-dom binder) result (binder-bname binder) (binder-bi binder))))))
+
 (defun elim-nested-constructor (ns as asv nparams ctor)
-  "Replace nested applications throughout one constructor signature."
-  (let* ((type (instantiate-pi-params (cdr ctor) nparams asv))
-         (changed nil)
-         (replacement (replace-pre type
-                        (lambda (e d)
-                          (declare (ignore d))
-                          (let ((nested (ns-replace-if-nested ns as e)))
-                            (when nested (setf changed t))
-                            nested)))))
-    (if changed (cons (car ctor) (mk-pi-fvars as replacement)) ctor)))
+  "Only rewrite the body below the constructor's own parameter telescope."
+  (let ((body (instantiate-pi-params (cdr ctor) nparams asv)) (changed nil))
+    (flet ((rewrite (e depth)
+             (declare (ignore depth))
+             (let ((replacement (ns-replace-if-nested ns as e)))
+               (when replacement (setf changed t))
+               replacement)))
+      (let ((result (replace-pre body #'rewrite)))
+        (if changed
+          (cons (car ctor) (close-constructor-parameters (cdr ctor) asv result))
+          ctor)))))
 
 (defun elim-nested-type (ns as asv nparams i)
   "Replace nested applications throughout extended block type I."
@@ -940,34 +956,22 @@
         st c it i (ist-lparams st) (ist-nparams st) is-rec))
     (setf (cinfo-added c) t)))
 
-(defun check-original-constructor (st ctor rewritten)
-  "Check an exported constructor and preserve the parameter checks through rewriting."
-  (let ((type (cdr ctor)))
-    (ensure-sort (infer type nil))
-    (when rewritten
-      (dotimes (i (ist-nparams st))
-        (setf type (instantiate-constructor-parameter st type (car ctor) i))))))
+(defun check-nested-applications (st aux)
+  "Check each erased parameter application in the original scope, before installing auxiliaries."
+  ;; An indexed family applied to its parameters can still have a Pi type.
+  (dolist (entry aux)
+    (infer (instantiate-rev (car entry) (ist-params st)) nil)))
 
-(defun check-original-constructors (st original)
-  "Check exported signatures before any auxiliary type declarations become visible."
-  (loop for it in original for extended across (ist-types st)
-    do (loop for ctor in (itype-ctors it)
-             for replacement in (itype-ctors extended)
-         do (check-original-constructor st ctor (not (eq ctor replacement))))))
-
-(defun register-inductive-types (st types original)
-  "Register original types, check exported constructors, then register nested types."
-  (declare (list types original))
+(defun register-inductive-types (st types aux)
+  "Expose the original family, check the nested applications, then expose auxiliary types."
+  (declare (list types aux))
   (let ((is-rec (block-is-rec st))
         (is-reflexive (block-is-reflexive st))
         (ntypes (length types)))
     (loop for it across (ist-types st)
-      for i of-type fixnum from 0 below ntypes
-      do (register-extended-type st types it i is-rec is-reflexive))
-    (when (< ntypes (length (ist-types st)))
-      (check-original-constructors st original))
-    (loop for i of-type fixnum from ntypes below (length (ist-types st))
-      do (register-extended-type st types (svref (ist-types st) i) i is-rec is-reflexive))))
+      for i of-type fixnum from 0
+      do (when (= i ntypes) (check-nested-applications st aux))
+         (register-extended-type st types it i is-rec is-reflexive))))
 
 (defun constructor-field-count (type nparams)
   "Count constructor fields after shared parameters."
@@ -1003,10 +1007,10 @@
          do (register-extended-constructor
               st it ci name type (< i ntypes)))))
 
-(defun prepare-inductive-state (st types original)
+(defun prepare-inductive-state (st types aux)
   "Check signatures, register types, and validate constructors."
   (check-inductive-types st)
-  (register-inductive-types st types original)
+  (register-inductive-types st types aux)
   (check-constructors st))
 
 (defun auxiliary-recursor-name (first-name idx)
@@ -1075,14 +1079,14 @@
   (dolist (name (ist-aux-declarations st))
     (setf (name-decl name) nil)))
 
-(defun check-extended-block (blk types original ext orig-names aux)
+(defun check-extended-block (blk types ext orig-names aux)
   "Check an extended block, always removing its temporary declarations."
   (declare (list types orig-names aux) (simple-vector ext))
   (let ((st (make-block-state ext (cinfo-lparams (first types))
               (cinfo-nparams (first types)))))
     (unwind-protect
       (progn
-        (prepare-inductive-state st types original)
+        (prepare-inductive-state st types aux)
         (register-inductive-constructors st (length types))
         (init-elim-level st)
         (init-k-target st)
@@ -1106,7 +1110,7 @@
       (multiple-value-bind (ext aux-fvars elim-as)
           (elim-nested itypes lparams nparams)
         (let ((aux (abstract-aux-applications aux-fvars elim-as)))
-          (check-extended-block blk types itypes ext orig-names aux))))))
+          (check-extended-block blk types ext orig-names aux))))))
 
 (defun recursor-minor-count (infos)
   "Count all minor premises in a recursor information vector."

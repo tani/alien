@@ -1,7 +1,7 @@
 (defpackage #:alien/src/shared/name
   (:use #:common-lisp)
   (:import-from #:alien/src/shared/package #:fx+ #:generic-arithmetic #:mix #:nat=)
-  (:export #:*anonymous* #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat* #:*n-eq* #:*n-eq-refl*
+  (:export #:*anonymous* #:*n-bool* #:*n-bool-false* #:*n-bool-true* #:*n-char* #:*n-char-ofnat* #:*n-eq* #:*n-eq-refl*
     #:*n-list-cons* #:*n-list-nil* #:*n-nat* #:*n-nat-succ* #:*n-nat-zero* #:*n-quot* #:*n-quot-ind*
     #:*n-quot-lift* #:*n-quot-mk* #:*n-string* #:*n-string-oflist* #:*name-count* #:*name-counter* #:*name-table*
     #:init-builtin-names #:mk-name #:mk-name-with-hash #:part-hash #:name #:name-append-index #:name-decl

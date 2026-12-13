@@ -48,7 +48,7 @@
   ;; block (for inductive declarations): the raw block record
   (block nil)
   ;; misc caches
-  (native-nat-op nil :type symbol)   ; when the reference definition and all its dependencies match
+  (native-nat-op nil :type symbol)   ; verified binary reduction rule
   (struct-like :unknown)
   ;; argument trials with this head: visits, trials run, successes
   (trial-visits 0 :type fixnum)
