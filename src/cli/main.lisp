@@ -23,6 +23,7 @@
   (:import-from #:alien/src/inductive/nat #:certify-nat-operation)
   (:import-from #:alien/src/inductive/check #:check-special-decl #:mark-added)
   (:import-from #:alien/src/io/ndjson #:load-ndjson #:reset-keys)
+  (:import-from #:alien/src/io/offload #:new-import-arena #:release-import-pages)
   (:import-from #:alien/src/io/profile #:call-with-profiling #:write-perf-map)
   (:import-from #:alien/src/nbe/eval #:with-wide-support-batch)
   (:import-from #:alien/src/nbe/value #:nbe-release #:nbe-reset #:nbe-start #:report-stats)
@@ -248,7 +249,8 @@ declarations that take longer than this many seconds.")
   (with-worker-state
     (loop for step of-type fixnum from 0
           while (< next (length work))
-      do (check-worker-item (svref work next) results next)
+      do (when (zerop (logand step 8191)) (release-import-pages *import-arena*))
+         (check-worker-item (svref work next) results next)
          (incf next)
          (when progress (report-progress (fx+ completed next) start))
       when (and arena (zerop (logand step 7))
@@ -282,13 +284,6 @@ declarations that take longer than this many seconds.")
           (check-worker-in-arena arena budget work results progress completed start))
         (check-worker-batch work results 0 nil 0 progress completed start))
     results))
-
-;;; The imported terms, names and declarations live as long as the run, so
-;;; they go to an arena of their own, which the collector does not trace.
-;;; MAIN keeps it until the process exits; CHECK frees it after the run.
-(defun new-import-arena ()
-  "Reserve a shared arena for the names and expressions of an imported file."
-  (sb-vm:new-arena (ash 1 23) (ash 1 24) (ash 1 24) :hidable t))
 
 (defun leave-arena-on-error (condition)
   "Leave the import arena before an error handler can retain objects."
@@ -397,6 +392,8 @@ declarations that take longer than this many seconds.")
 (defun prepare-check-input (path)
   "Import PATH and move the frequently probed indexes to the heap."
   (prog1 (load-check-input path)
+    (when (and (sb-vm:arena-p *import-arena*) (sb-vm:arena-userdata *import-arena*))
+      (format *error-output* "~&file-backed import arena: ~D bytes~%" (sb-vm:arena-userdata *import-arena*)))
     ;; Move the frequently probed indexes from the import arena to the heap.
     (dolist (tab (list *perm-tab* *const-tab*))
       (setf (htab-vec tab) (copy-seq (htab-vec tab))
@@ -528,7 +525,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
   (check-type skip (and fixnum unsigned-byte))
   (check-type only list)
   (advise-dynamic-space)
-  (let ((file (truename path)) (arena (new-import-arena)))
+  (let* ((file (truename path)) (arena (new-import-arena file)))
     (unwind-protect
         (eql 0 (check-from-repl file arena only limit skip verbose progress))
       (release-repl-state arena))))
@@ -591,7 +588,7 @@ Rejections, progress and a summary are printed to *ERROR-OUTPUT*.
     (init-cli-diagnostics)
     (tune-gc)
     (advise-dynamic-space)
-    (let* ((*import-arena* (new-import-arena))
+    (let* ((*import-arena* (new-import-arena file))
            (bad (check-cli-file file only limit skip verbose profile mode)))
       (sb-ext:exit :code (if (eql bad 0) 0 1) :abort nil))))
 

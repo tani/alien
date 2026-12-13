@@ -4,6 +4,7 @@
 
 (defpackage #:alien/tests/fixtures
   (:use #:common-lisp)
+  (:import-from #:alien/src/io/offload #:release-import-pages)
   (:import-from #:alien/src/shared/package #:kernel-error)
   (:import-from #:alien/src/shared/level #:*level-zero* #:mk-succ)
   (:import-from #:alien/src/shared/name #:*anonymous* #:mk-name #:name-decl)
@@ -235,8 +236,32 @@
           (assert (not (equal original (primitive-digest root))))))
     (alien/src/cli/main::reset-state)))
 
+#+(and linux (or x86-64 arm64))
+(defun allocate-test-page ()
+  "Allocate past the initial guard pages using objects below the separate allocation threshold."
+  (loop repeat 128 for page = (make-array 4096 :element-type '(unsigned-byte 8))
+        finally (return page)))
+
+#+(and linux (or x86-64 arm64))
+(defun check-file-arena ()
+  "Verify that repeated page releases preserve both imported and subsequently modified data."
+  (let* ((directory (uiop:native-namestring (uiop:temporary-directory)))
+         (arena (alien/src/io/offload::file-arena directory (ash 1 23))))
+    (assert (null (alien/src/io/offload::file-arena "/dev/null" (ash 1 23))))
+    (unless arena (return-from check-file-arena :unavailable))
+    (unwind-protect
+        (let ((last (sb-vm:with-arena (arena) (allocate-test-page)))
+              (start (alien/src/io/offload::backing-start arena)))
+          (assert (< start (sb-kernel:get-lisp-obj-address last) (+ start (ash 1 23))))
+          (dolist (value '(42 153))
+            (fill last value)
+            (assert (release-import-pages arena))
+            (assert (every (lambda (x) (= value x)) last))))
+      (sb-sys:without-gcing (sb-vm:destroy-arena arena)))))
+
 (defun check-kernel-invariants ()
   "Run the in-process regression checks before the CLI fixtures."
+  #+(and linux (or x86-64 arm64)) (check-file-arena)
   (check-worker-budget)
   (check-constant-spine)
   (check-application-metadata)

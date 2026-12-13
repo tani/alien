@@ -41,6 +41,24 @@ rejection, or `2` if it declines to check an unsupported export or runs out
 of resources. A malformed invocation exits `64`; fatal input or checker
 errors use other nonzero statuses.
 
+## Experimental file-backed imports
+
+On Linux x86-64 and AArch64, Alien reserves an unnamed temporary file for
+exports of at least 64 MiB. It backs the first import block with a shared
+mapping, up to the input size rounded down to 64 KiB or 6 GiB, whichever
+is smaller. The worker drops the mapping's resident pages at the start of
+each batch and every 8,192 declarations. Later reads fault the data back
+in, including any memo updates. The kernel can reclaim the file cache
+under memory pressure. The active worker and indexes still use RAM.
+
+Set `TMPDIR` to a writable directory on a local disk if the default
+temporary directory is on tmpfs. Look for `file-backed import arena` on
+stderr to confirm the reservation. On tmpfs, ramfs, unsupported filesystems
+or insufficient space the checker uses its ordinary in-memory arena.
+There is no persistent cache. The mapping releases its file on process exit
+or when the REPL destroys the arena. This experiment depends on the pinned
+SBCL arena layout and can increase disk traffic and checking time.
+
 ## Native Nat reduction
 
 The checker verifies the defining equations of `Nat.add`, `sub`, `mul`,
@@ -73,7 +91,7 @@ git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mat
 build/alien Mathlib.ndjson
 ```
 
-## Single-core benchmark
+## Single-core benchmark before file-backed imports
 
 [Alien `22dfec4`][optimized] verified all 721,845 declaration groups
 (739,167 constants) in the [Lean Kernel Arena Mathlib export][arena-mathlib].
